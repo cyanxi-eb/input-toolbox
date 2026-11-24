@@ -17,15 +17,19 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - run: dotnet build -c Release
+      - run: dotnet build -c Release Tests/KeyboardTyper.Checks.csproj
+      - run: dotnet build -c Release Cli/InputToolbox.Cli.csproj
+      - name: Verify macro engine, command runner and local interfaces
+        run: '& ./Tests/bin/Release/net48/KeyboardTyper.Checks.exe --control ./Cli/bin/Release/net48/InputToolbox.Cli.exe'
       - name: Package app
         run: |
           New-Item -ItemType Directory -Path dist
-          Compress-Archive -Path bin/Release/net48/KeyboardTyper.exe,bin/Release/net48/KeyboardTyper.exe.config,README.md -DestinationPath dist/InputToolbox-windows.zip
+          $asset = if ($env:GITHUB_REF_TYPE -eq 'tag') { "InputToolbox-$env:GITHUB_REF_NAME-windows.zip" } else { "InputToolbox-windows.zip" }
+          Compress-Archive -Path bin/Release/net48/KeyboardTyper.exe,bin/Release/net48/KeyboardTyper.exe.config,Cli/bin/Release/net48/InputToolbox.Cli.exe,Cli/bin/Release/net48/InputToolbox.Cli.exe.config,README.md,docs -DestinationPath "dist/$asset"
       - uses: actions/upload-artifact@v4
         with:
           name: InputToolbox-windows
-          path: dist/InputToolbox-windows.zip
+          path: dist/*.zip
           if-no-files-found: error
 
   release:
@@ -44,9 +48,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           TOOLBOX_TAG: ${{ github.ref_name }}
         run: |
-          gh release view $env:TOOLBOX_TAG --repo $env:GH_REPO
+          $asset = "InputToolbox-$env:TOOLBOX_TAG-windows.zip"
+          $existingAssets = gh release view $env:TOOLBOX_TAG --repo $env:GH_REPO --json assets --jq '.assets[].name'
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TOOLBOX_TAG InputToolbox-windows.zip --repo $env:GH_REPO
+            if ($existingAssets -notcontains $asset) {
+              gh release upload $env:TOOLBOX_TAG $asset --repo $env:GH_REPO
+            }
           } else {
-            gh release create $env:TOOLBOX_TAG InputToolbox-windows.zip --repo $env:GH_REPO --verify-tag --generate-notes
+            gh release create $env:TOOLBOX_TAG $asset --repo $env:GH_REPO --verify-tag --generate-notes
           }

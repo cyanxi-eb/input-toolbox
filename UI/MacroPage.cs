@@ -2,87 +2,235 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace KeyboardTyper;
 
 internal sealed class MacroPage : UserControl
 {
-    private readonly MacroLibrary storage = new();
-    private readonly List<MacroRecipe> library;
-    private readonly ComboBox presets = new()
+    private readonly MacroLibrary storage;
+    private MacroWorkspace workspace;
+    private readonly ComboBox schemes = Picker("宏方案");
+    private readonly ListBox presets = new()
     {
-        DropDownStyle = ComboBoxStyle.DropDownList, Width = 145, AccessibleName = "已保存的宏",
+        Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None, AccessibleName = "宏库",
     };
-    private readonly TextBox name = new() { Width = 130, MaxLength = 100, AccessibleName = "宏名称" };
+    private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "宏名称" };
+    private readonly MacroSequence sequence = new();
+    private readonly MacroTimeline timeline = new();
     private readonly ListView stepsView = new()
     {
         Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false,
         HeaderStyle = ColumnHeaderStyle.Nonclickable, HideSelection = false, AccessibleName = "宏步骤",
-        BorderStyle = BorderStyle.FixedSingle, Margin = new Padding(0, 10, 0, 12),
+        BorderStyle = BorderStyle.FixedSingle, Visible = false,
     };
+    private readonly Panel board = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 7, 0, 7) };
+    private readonly Panel timelinePane = new() { Dock = DockStyle.Fill, BackColor = Theme.Background, Visible = false };
     private readonly Button play = Theme.Button("运行宏", primary: true);
+    private readonly Button stop = Theme.Button("停止");
+    private readonly Button save = Theme.Button("保存");
     private readonly Button edit = Theme.Button("编辑");
-    private readonly Button remove = Theme.Button("移除步骤");
-    private readonly Button up = Theme.Button("上移");
-    private readonly Button down = Theme.Button("下移");
-    private readonly Button delete = Theme.Button("删除宏");
+    private readonly Button copy = Theme.Button("复制");
+    private readonly Button remove = Theme.Button("移除");
+    private readonly Button up = Theme.Button("提前");
+    private readonly Button down = Theme.Button("延后");
+    private readonly Button undo = Theme.Button("撤销");
+    private readonly Button redo = Theme.Button("重做");
+    private readonly ToolStripMenuItem delete = new("删除当前宏");
     private readonly Label state = Theme.Label("");
+    private readonly Label detail = Theme.Label("");
+    private readonly Label inlineUnit = Theme.Label("");
+    private readonly NumericUpDown inlineValue = new() { Width = 102, AccessibleName = "等待量或循环次数" };
+    private readonly FlowLayoutPanel inlineEditor;
+    private readonly TableLayoutPanel inlineRow;
+    private readonly FlowLayoutPanel palette = Theme.Row();
+    private readonly Label paletteLocation = Theme.Label("");
+    private readonly TableLayoutPanel paletteArea;
+    private readonly RadioButton sequenceView = ViewOption("序列");
+    private readonly RadioButton timelineView = ViewOption("多轨");
+    private readonly RadioButton listView = ViewOption("列表");
+    private readonly CheckBox arm = new() { Text = "启用方案触发器", AutoSize = true, Margin = new Padding(0, 7, 0, 8) };
+    private readonly ContextMenuStrip menus = new();
+    private readonly ContextMenuStrip schemeMenu = new();
+    private readonly ContextMenuStrip stepMenu = new();
+    private readonly List<(List<MacroStep> Steps, int Selection)> undoSteps = [];
+    private readonly List<(List<MacroStep> Steps, int Selection)> redoSteps = [];
     private List<MacroStep> steps = [];
+    private MacroStep[] savedSteps = [];
+    private string savedName = "";
+    private ClockSettings? savedClock;
+    private MacroTrigger? savedTrigger;
+    private bool savedAllowProgram;
     private Guid? activeId;
+    private ClockSettings? clock;
+    private MacroTrigger? trigger;
+    private bool allowProgram;
     private bool loading;
     private bool dirty;
-    private bool targetReady;
+    private bool temporary;
+    private bool running;
+    private int selected = -1;
+    private int paletteIndex;
+    private Guid draftId = Guid.NewGuid();
+    private string? progress;
 
-    internal readonly ShortcutPicker Shortcut = new();
     internal event Action<string>? StatusChanged;
     internal event Action? PlayRequested;
-    internal MacroStep[] Steps => steps.ToArray();
+    internal event Action? StopRequested;
+    internal event Action? WorkspaceChanged;
+    internal event Action? ShortcutSettingsRequested;
+    internal event Action? LogRequested;
 
-    internal MacroPage()
+    internal MacroPage(MacroLibrary? library)
     {
-        library = storage.Load();
-        var add = Theme.Button("添加动作");
-        var create = Theme.Button("新建");
-        var save = Theme.Button("保存宏");
-        var title = Theme.Label("宏步骤", 11, bold: true);
-        var macroName = Theme.Label("名称");
-        macroName.Margin = new Padding(10, 6, 5, 0);
-        state.ForeColor = Theme.Muted;
-        state.Margin = new Padding(4, 7, 0, 0);
-        stepsView.Columns.Add("顺序", 66);
-        stepsView.Columns.Add("动作", 120);
-        stepsView.Columns.Add("内容", 320);
-        stepsView.Resize += (_, _) =>
-            stepsView.Columns[2].Width = Math.Max(120, stepsView.ClientSize.Width - 208);
+        storage = library ?? new MacroLibrary();
+        workspace = storage.Load();
+        var schemeOptions = Theme.Button("方案 ▾");
+        schemeOptions.MinimumSize = new Size(56, 32);
+        schemeOptions.Padding = new Padding(3, 0, 3, 0);
+        schemeOptions.Margin = Padding.Empty;
+        var create = Theme.Button("＋ 新建宏");
+        var paste = Theme.Button("粘贴临时文字");
+        var options = Theme.Button("更多 ▾");
+        var add = Theme.Button("＋ 添加动作");
+        add.Name = "addAction";
+        var applyInline = Theme.Button("应用");
+        inlineUnit.Margin = new Padding(3, 6, 8, 0);
+        inlineValue.Margin = new Padding(0, 4, 0, 0);
+        inlineEditor = Theme.Row(inlineValue, inlineUnit, applyInline);
+        inlineEditor.Dock = DockStyle.None;
+        inlineRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, Margin = Padding.Empty,
+        };
+        inlineRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        inlineRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        inlineRow.Controls.Add(detail, 0, 0);
+        inlineRow.Controls.Add(inlineEditor, 1, 0);
 
-        var cards = Theme.Stack(Padding.Empty,
-            (Theme.Card(Theme.Row(presets, create, delete, macroName, name, save)), SizeType.Absolute, 88),
-            (Theme.Card(Theme.Stack(Padding.Empty,
-                (title, SizeType.AutoSize, 0),
-                (Theme.Row(add, edit, up, down, remove), SizeType.AutoSize, 0),
-                (stepsView, SizeType.Percent, 100),
-                (Theme.Row(play, state), SizeType.AutoSize, 0))), SizeType.Percent, 100),
-            (Shortcut, SizeType.Absolute, ShortcutPicker.CardHeight));
-        Controls.Add(cards);
+        state.ForeColor = detail.ForeColor = Theme.Muted;
+        state.Margin = new Padding(12, 0, 0, 4);
+        name.Margin = new Padding(0, 1, 15, 0);
+        detail.AutoSize = false;
+        detail.MinimumSize = new Size(0, 30);
+        detail.Dock = DockStyle.Fill;
+        detail.AutoEllipsis = true;
+        detail.UseMnemonic = false;
+        detail.TextAlign = ContentAlignment.MiddleLeft;
+        timelinePane.Controls.Add(timeline);
+        board.BorderStyle = BorderStyle.FixedSingle;
+        board.Controls.AddRange([sequence, timelinePane, stepsView]);
+
+        stepsView.Columns.Add("顺序", 58);
+        stepsView.Columns.Add("动作", 125);
+        stepsView.Columns.Add("内容", 435);
+
+        palette.WrapContents = true;
+        palette.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        paletteLocation.ForeColor = Theme.Muted;
+        paletteArea = Theme.Stack(new Padding(0, 6, 0, 2),
+            (paletteLocation, SizeType.AutoSize, 0), (palette, SizeType.AutoSize, 0));
+        paletteArea.Visible = false;
+        foreach (ActionKind kind in Enum.GetValues(typeof(ActionKind)))
+            AddPaletteButton(kind);
+
+        var macroList = Theme.Label("宏库", 12, bold: true);
+        macroList.Margin = new Padding(0, 13, 0, 4);
+        var schemeLabel = Theme.Label("宏方案", 10, bold: true);
+        schemes.Width = 112;
+        schemes.Margin = new Padding(0, 4, 5, 0);
+        presets.DrawMode = DrawMode.OwnerDrawFixed;
+        presets.ItemHeight = 30;
+        presets.DrawItem += DrawMacro;
+        create.Dock = paste.Dock = DockStyle.Top;
+        create.Margin = new Padding(0, 6, 0, 6);
+        paste.Margin = Padding.Empty;
+        var libraryColumn = Theme.Stack(new Padding(12),
+            (schemeLabel, SizeType.AutoSize, 0),
+            (Theme.Row(schemes, schemeOptions), SizeType.AutoSize, 0),
+            (arm, SizeType.AutoSize, 0),
+            (macroList, SizeType.AutoSize, 0),
+            (presets, SizeType.Percent, 100),
+            (create, SizeType.AutoSize, 0),
+            (paste, SizeType.AutoSize, 0));
+        libraryColumn.BackColor = Color.White;
+        var viewOptions = Theme.Row(sequenceView, timelineView, listView, add);
+        var headerButtons = Theme.Row(options, stop, play, save);
+        headerButtons.FlowDirection = FlowDirection.RightToLeft;
+        var header = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 2, AutoSize = true, Margin = new Padding(0, 0, 0, 10),
+        };
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var nameHeader = Theme.Stack(Padding.Empty,
+            (Theme.Row(Theme.Label("宏名称", 10, bold: true), state), SizeType.AutoSize, 0),
+            (name, SizeType.AutoSize, 0));
+        nameHeader.AutoSize = true;
+        nameHeader.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        header.Controls.Add(nameHeader, 0, 0);
+        header.Controls.Add(headerButtons, 1, 0);
+
+        var editorColumn = Theme.Stack(new Padding(16, 0, 0, 0),
+            (header, SizeType.AutoSize, 0),
+            (viewOptions, SizeType.AutoSize, 0),
+            (paletteArea, SizeType.Absolute, 0),
+            (board, SizeType.Percent, 100),
+            (inlineRow, SizeType.AutoSize, 0),
+            (Theme.Row(edit, copy, up, down, remove, undo, redo), SizeType.AutoSize, 0));
+        var paletteRow = editorColumn.RowStyles[2];
+        void FitPalette()
+        {
+            int width = editorColumn.ClientSize.Width - editorColumn.Padding.Horizontal - paletteArea.Padding.Horizontal;
+            int height = 0;
+            if (paletteArea.Visible && width > 0)
+            {
+                // Measure wrapping at the editor's real width, even when this row is collapsed.
+                var available = new Size(width, 0);
+                height = paletteArea.Padding.Vertical + paletteLocation.Margin.Vertical +
+                    paletteLocation.GetPreferredSize(available).Height + palette.GetPreferredSize(available).Height;
+            }
+            if (paletteRow.Height != height)
+                paletteRow.Height = height;
+        }
+        editorColumn.ClientSizeChanged += (_, _) => FitPalette();
+        paletteArea.VisibleChanged += (_, _) => FitPalette();
+        var columns = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1,
+        };
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 208));
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        columns.Controls.Add(libraryColumn, 0, 0);
+        columns.Controls.Add(editorColumn, 1, 0);
+        Controls.Add(columns);
+
+        schemeMenu.Items.Add("新建方案", null, (_, _) => CreateScheme());
+        schemeMenu.Items.Add("方案代码", null, (_, _) => EditSchemeCode());
+        schemeOptions.Click += (_, _) => schemeMenu.Show(schemeOptions, new Point(0, schemeOptions.Height));
+        menus.Items.Add("时钟与触发", null, (_, _) => EditSettings());
+        menus.Items.Add("宏代码", null, (_, _) => EditMacroCode());
+        menus.Items.Add("快捷键", null, (_, _) => ShortcutSettingsRequested?.Invoke());
+        menus.Items.Add("运行记录", null, (_, _) => LogRequested?.Invoke());
+        menus.Items.Add(new ToolStripSeparator());
+        menus.Items.Add("清除临时文字", null, (_, _) => ClearScratch());
+        menus.Items.Add(delete);
+        options.Click += (_, _) => menus.Show(options, new Point(0, options.Height));
+        var before = stepMenu.Items.Add("在选中动作前插入", null, (_, _) => ShowPalette(selected));
+        stepMenu.Items.Add("在选中动作后插入", null, (_, _) => ShowPalette(NextInsertion()));
+        var copyAction = stepMenu.Items.Add("复制步骤", null, (_, _) => CopyStep());
+        var deleteAction = stepMenu.Items.Add("移除步骤", null, (_, _) => Remove());
+        stepMenu.Opening += (_, _) => before.Enabled = copyAction.Enabled = deleteAction.Enabled = selected >= 0;
+        sequence.ContextMenuStrip = stepMenu;
 
         name.TextChanged += (_, _) => MarkDirty();
+        schemes.SelectedIndexChanged += (_, _) => SwitchScheme();
         presets.SelectedIndexChanged += (_, _) => ChangePreset();
-        stepsView.SelectedIndexChanged += (_, _) => RefreshButtons();
-        stepsView.DoubleClick += (_, _) => EditStep(replace: true);
-        add.Click += (_, _) => EditStep(replace: false);
-        edit.Click += (_, _) => EditStep(replace: true);
-        up.Click += (_, _) => MoveStep(-1);
-        down.Click += (_, _) => MoveStep(1);
-        remove.Click += (_, _) =>
-        {
-            int index = SelectedStep;
-            if (index < 0)
-                return;
-            steps.RemoveAt(index);
-            MarkDirty();
-            RefreshSteps(Math.Min(index, steps.Count - 1));
-        };
+        arm.CheckedChanged += (_, _) => WorkspaceChanged?.Invoke();
+        paste.Click += (_, _) => PasteClipboard();
+        save.Click += (_, _) => Save();
+        delete.Click += (_, _) => Delete();
         create.Click += (_, _) =>
         {
             if (ConfirmDiscard())
@@ -91,114 +239,515 @@ internal sealed class MacroPage : UserControl
                 name.Focus();
             }
         };
-        save.Click += (_, _) => Save();
-        delete.Click += (_, _) => Delete();
-        play.Click += (_, _) => PlayRequested?.Invoke();
+        play.Click += (_, _) =>
+        {
+            ApplyInline();
+            PlayRequested?.Invoke();
+        };
+        stop.Click += (_, _) => StopRequested?.Invoke();
+        edit.Click += (_, _) =>
+        {
+            if (selected >= 0)
+                EditStep(selected, steps[selected].Kind, selected);
+        };
+        copy.Click += (_, _) => CopyStep();
+        up.Click += (_, _) => MoveStep(selected, selected - 1);
+        down.Click += (_, _) => MoveStep(selected, selected + 1);
+        remove.Click += (_, _) => Remove();
+        undo.Click += (_, _) => RestoreHistory(redo: false);
+        redo.Click += (_, _) => RestoreHistory(redo: true);
+        applyInline.Click += (_, _) => ApplyInline();
+        inlineValue.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                ApplyInline();
+                e.SuppressKeyPress = true;
+            }
+        };
+        add.Click += (_, _) =>
+        {
+            if (paletteArea.Visible)
+                paletteArea.Hide();
+            else
+                ShowPalette(NextInsertion());
+        };
+        sequenceView.CheckedChanged += (_, _) => ChangeView();
+        timelineView.CheckedChanged += (_, _) => ChangeView();
+        listView.CheckedChanged += (_, _) => ChangeView();
+        sequenceView.Checked = true;
+        sequence.Selected += Select;
+        sequence.EditRequested += EditSelectedStep;
+        sequence.PaletteRequested += ShowPalette;
+        sequence.AddRequested += AddStep;
+        sequence.MoveRequested += MoveStep;
+        timeline.Selected += Select;
+        timeline.EditRequested += EditSelectedStep;
+        timeline.AddRequested += AddStep;
+        timeline.MoveRequested += MoveStep;
+        stepsView.SelectedIndexChanged += (_, _) =>
+        {
+            if (!loading && stepsView.SelectedIndices.Count == 1)
+                Select(stepsView.SelectedIndices[0]);
+        };
+        stepsView.DoubleClick += (_, _) => EditExisting();
+        PopulateSchemes();
         PopulatePresets();
-        LoadDraft(library.FirstOrDefault());
+        LoadDraft(ActiveScheme.Macros.FirstOrDefault());
     }
 
-    internal void SetTargetReady(bool ready)
+    private void AddPaletteButton(ActionKind kind)
     {
-        targetReady = ready;
+        var item = Theme.Button(MacroStep.NameOf(kind));
+        item.Margin = new Padding(0, 0, 6, 5);
+        Point? origin = null;
+        bool dragged = false;
+        item.MouseDown += (_, e) =>
+        {
+            origin = e.Button == MouseButtons.Left ? e.Location : null;
+            dragged = false;
+        };
+        item.MouseMove += (_, e) =>
+        {
+            if (origin is Point start && e.Button == MouseButtons.Left &&
+                Math.Abs(e.X - start.X) + Math.Abs(e.Y - start.Y) >= 8)
+            {
+                origin = null;
+                dragged = true;
+                item.DoDragDrop(kind, DragDropEffects.Copy);
+            }
+        };
+        item.MouseUp += (_, _) => origin = null;
+        item.Click += (_, _) =>
+        {
+            if (!dragged)
+                AddStep(kind, paletteIndex);
+            dragged = false;
+        };
+        palette.Controls.Add(item);
+    }
+
+    private void DrawMacro(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= presets.Items.Count)
+            return;
+        bool selectedItem = (e.State & DrawItemState.Selected) != 0;
+        using var fill = new SolidBrush(selectedItem ? Theme.AccentLight : Color.White);
+        e.Graphics.FillRectangle(fill, e.Bounds);
+        var bounds = e.Bounds;
+        bounds.Inflate(-8, 0);
+        TextRenderer.DrawText(e.Graphics, presets.Items[e.Index].ToString(), presets.Font, bounds,
+            selectedItem ? Theme.Accent : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
+            TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        if ((e.State & DrawItemState.Focus) != 0 && presets.Focused)
+            e.DrawFocusRectangle();
+    }
+    internal MacroRecipe? Scratch { get; private set; }
+    internal IReadOnlyList<MacroRecipe> ArmedRecipes => ActiveScheme.Macros;
+    internal IReadOnlyList<MacroScheme> SavedSchemes => workspace.Schemes;
+    internal bool TriggersArmed => arm.Checked;
+    internal bool EditingText => name.Focused || inlineValue.ContainsFocus;
+    internal MacroRecipe Current => new()
+    {
+        Id = draftId, Name = name.Text.Trim().Length == 0 ? "未命名宏" : name.Text.Trim(),
+        Steps = steps.ToList(), Timing = clock, Trigger = trigger, AllowProgram = allowProgram,
+    };
+    private MacroScheme ActiveScheme => workspace.Schemes.First(scheme => scheme.Id == workspace.ActiveScheme);
+    private string Unit => clock?.Unit ?? "ms";
+
+    internal void SetRunning(bool value)
+    {
+        running = value;
+        if (!value)
+        {
+            progress = null;
+            timeline.SetPlaying(-1);
+            sequence.SetPlaying(-1);
+        }
         RefreshButtons();
     }
 
-    internal bool ConfirmDiscard() => !dirty || MessageBox.Show(this, "放弃当前未保存的修改？", "宏工作台",
+    internal void SetProgress(Guid id, int step, string message)
+    {
+        progress = message;
+        int current = id == draftId ? step : -1;
+        timeline.SetPlaying(current);
+        sequence.SetPlaying(current);
+        RefreshButtons();
+    }
+
+    internal void PasteClipboard()
+    {
+        if (running)
+            return;
+        string text;
+        try
+        {
+            text = Clipboard.GetText(TextDataFormat.UnicodeText);
+        }
+        catch (ExternalException)
+        {
+            StatusChanged?.Invoke("暂时无法读取剪贴板，请重试。");
+            return;
+        }
+        if (text.Length == 0)
+        {
+            StatusChanged?.Invoke("剪贴板没有文字。");
+            return;
+        }
+        if (!ConfirmDiscard())
+            return;
+
+        var draft = new MacroRecipe { Name = "临时输入", Steps = [new MacroStep { Kind = ActionKind.Text, Text = text }] };
+        LoadDraft(draft, scratch: true);
+        Scratch = draft;
+        StatusChanged?.Invoke("已添加临时文字动作。");
+    }
+
+    internal bool ConfirmDiscard() => !dirty || MessageBox.Show(this, "放弃未保存的修改？", "宏工作台",
         MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
 
-    private int SelectedStep => stepsView.SelectedIndices.Count == 1 ? stepsView.SelectedIndices[0] : -1;
+    internal bool HandleEditorKey(Keys keys)
+    {
+        if (keys == (Keys.Control | Keys.S))
+        {
+            Save();
+            return true;
+        }
+        if (EditingText)
+            return false;
+
+        switch (keys)
+        {
+            case Keys.Control | Keys.Z:
+                RestoreHistory(redo: false);
+                return true;
+            case Keys.Control | Keys.Y:
+                RestoreHistory(redo: true);
+                return true;
+            case Keys.Control | Keys.D when selected >= 0:
+                CopyStep();
+                return true;
+            case Keys.Delete when board.ContainsFocus && selected >= 0:
+                Remove();
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static ComboBox Picker(string title) => new()
+    {
+        Width = 125, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = title,
+    };
+
+    private static RadioButton ViewOption(string title)
+    {
+        var option = new RadioButton
+        {
+            Appearance = Appearance.Button, AutoSize = true, Text = title, TextAlign = ContentAlignment.MiddleCenter,
+            MinimumSize = new Size(54, 32), Margin = new Padding(0, 0, 4, 0), FlatStyle = FlatStyle.Flat,
+            BackColor = Color.White, ForeColor = Theme.Muted, UseVisualStyleBackColor = false,
+        };
+        option.FlatAppearance.BorderColor = Theme.Border;
+        option.FlatAppearance.CheckedBackColor = Theme.AccentLight;
+        option.CheckedChanged += (_, _) => option.ForeColor = option.Checked ? Theme.Accent : Theme.Muted;
+        return option;
+    }
+
+    private void ChangeView()
+    {
+        sequence.Visible = sequenceView.Checked;
+        timelinePane.Visible = timelineView.Checked;
+        stepsView.Visible = listView.Checked;
+        if (stepsView.Visible && selected >= 0)
+            stepsView.Items[selected].EnsureVisible();
+    }
+
+    private void ClearScratch()
+    {
+        Scratch = null;
+        if (temporary)
+            LoadDraft(null);
+        StatusChanged?.Invoke("已清除临时文字。");
+    }
+
+    private int NextInsertion() => selected >= 0 ? selected + 1 : steps.Count;
+
+    private void ShowPalette(int index)
+    {
+        paletteIndex = Math.Min(steps.Count, Math.Max(0, index));
+        paletteLocation.Text = paletteIndex == steps.Count ? "追加到末尾，也可把动作拖到中间" :
+            $"在第 {paletteIndex + 1} 步前插入，也可拖到其他位置";
+        paletteArea.Show();
+        palette.SelectNextControl(null, true, true, true, false);
+    }
 
     private void MarkDirty()
     {
         if (!loading)
         {
-            dirty = true;
+            dirty = name.Text != savedName || !ReferenceEquals(clock, savedClock) ||
+                !ReferenceEquals(trigger, savedTrigger) || allowProgram != savedAllowProgram || !steps.SequenceEqual(savedSteps);
+            if (temporary)
+                Scratch = steps.Count == 1 && steps[0].Kind == ActionKind.Text &&
+                    !string.IsNullOrEmpty(steps[0].Text) ? new MacroRecipe { Id = draftId, Name = "临时输入", Steps = [steps[0]] } : null;
             UpdateState();
+            RefreshButtons();
         }
     }
 
     private void UpdateState()
     {
-        state.Text = storage.ReadFailed ? "读取失败，原宏文件已保留。" : dirty ? "有未保存的修改" :
-            activeId.HasValue ? "已保存" : "新建宏";
+        state.Text = storage.ReadFailed ? "读取失败，原文件已保留" : dirty ? "有未保存的修改" :
+            temporary ? "临时输入 · 仅内存" : activeId.HasValue ? "已保存" : "新建宏";
     }
 
     private void RefreshButtons()
     {
-        int index = SelectedStep;
-        play.Enabled = targetReady && steps.Count > 0;
-        edit.Enabled = remove.Enabled = index >= 0;
-        up.Enabled = index > 0;
-        down.Enabled = index >= 0 && index < steps.Count - 1;
+        play.Enabled = !running && steps.Count > 0;
+        stop.Enabled = running;
+        save.Enabled = steps.Count > 0 && (dirty || activeId is null);
+        edit.Enabled = copy.Enabled = remove.Enabled = selected >= 0;
+        up.Enabled = selected > 0;
+        down.Enabled = selected >= 0 && selected < steps.Count - 1;
         delete.Enabled = activeId.HasValue;
+        undo.Enabled = undoSteps.Count > 0;
+        redo.Enabled = redoSteps.Count > 0;
+        detail.Text = running && progress is not null ? progress :
+            selected < 0 ? (steps.Count == 0 ? "添加第一个动作，或粘贴临时文字。" : $"{steps.Count} 步 · 可拖动或使用方向键选择") :
+                $"第 {selected + 1} 步 · {steps[selected].TypeName} · {Describe(steps[selected])}";
+    }
+
+    private string Describe(MacroStep step) => step.Kind == ActionKind.Wait ? $"{step.Duration} {Unit}" : step.Description;
+
+    private void Select(int index)
+    {
+        selected = index;
+        if (index >= 0 && !stepsView.Items[index].Selected)
+        {
+            loading = true;
+            stepsView.Items[index].Selected = true;
+            if (listView.Checked)
+                stepsView.Items[index].EnsureVisible();
+            loading = false;
+        }
+        if (index < 0)
+            stepsView.SelectedIndices.Clear();
+        timeline.ShowSteps(steps, selected, Unit);
+        sequence.ShowSteps(steps, selected, Unit);
+        ConfigureInline();
+        RefreshButtons();
     }
 
     private void RefreshSteps(int index = -1)
     {
+        loading = true;
         stepsView.BeginUpdate();
         stepsView.Items.Clear();
         for (int i = 0; i < steps.Count; i++)
-            stepsView.Items.Add(new ListViewItem([(i + 1).ToString(), steps[i].TypeName, steps[i].Description]));
+            stepsView.Items.Add(new ListViewItem([(i + 1).ToString(), steps[i].TypeName, Describe(steps[i])]));
         if (index >= 0)
-        {
             stepsView.Items[index].Selected = true;
-            stepsView.Items[index].EnsureVisible();
-        }
         stepsView.EndUpdate();
-        RefreshButtons();
+        loading = false;
+        Select(index);
     }
 
-    private void EditStep(bool replace)
+    private void EditExisting()
     {
-        int index = replace ? SelectedStep : steps.Count;
-        if (index < 0)
+        if (selected >= 0)
+            EditSelectedStep(selected);
+    }
+
+    private void EditSelectedStep(int index)
+    {
+        if (steps[index].Kind is ActionKind.Wait or ActionKind.LoopStart)
+        {
+            inlineValue.Focus();
+            inlineValue.Select(0, inlineValue.Text.Length);
+        }
+        else
+        {
+            EditStep(index, steps[index].Kind, index);
+        }
+    }
+
+    private void ConfigureInline()
+    {
+        if (selected < 0 || steps[selected].Kind is not (ActionKind.Wait or ActionKind.LoopStart))
+        {
+            inlineEditor.Hide();
             return;
-        using var dialog = new MacroStepDialog(replace ? steps[index] : null);
+        }
+        var step = steps[selected];
+        bool wait = step.Kind == ActionKind.Wait;
+        inlineValue.Minimum = wait ? 1 : 2;
+        inlineValue.Maximum = wait ? 86_400_000 : 100000;
+        inlineValue.Value = wait ? step.Duration : step.Repetitions;
+        // Clear any edit still pending in the spinner when switching cards.
+        inlineValue.Text = inlineValue.Value.ToString();
+        inlineUnit.Text = wait ? Unit : "次";
+        inlineEditor.Show();
+    }
+
+    private void ApplyInline()
+    {
+        if (selected < 0 || steps[selected].Kind is not (ActionKind.Wait or ActionKind.LoopStart))
+            return;
+        var step = steps[selected];
+        int value = (int)inlineValue.Value;
+        bool wait = step.Kind == ActionKind.Wait;
+        if (value == (wait ? step.Duration : step.Repetitions))
+            return;
+        RememberSteps();
+        steps[selected] = wait ? new MacroStep { Kind = ActionKind.Wait, Units = value } :
+            new MacroStep { Kind = ActionKind.LoopStart, Repetitions = value };
+        FinishEdit(selected);
+    }
+
+    private void AddStep(ActionKind kind, int index)
+    {
+        MacroStep? step = kind switch
+        {
+            ActionKind.Wait => new MacroStep { Kind = kind, Units = Unit == "ms" ? 250 : 1 },
+            ActionKind.LoopStart => new MacroStep { Kind = kind, Repetitions = 3 },
+            ActionKind.LoopEnd => new MacroStep { Kind = kind },
+            _ => null,
+        };
+        if (step is null)
+        {
+            EditStep(-1, kind, index);
+            return;
+        }
+        RememberSteps();
+        steps.Insert(index, step);
+        FinishEdit(index);
+        if (kind != ActionKind.LoopEnd)
+            EditSelectedStep(index);
+    }
+
+    private void EditStep(int index, ActionKind kind, int insertion)
+    {
+        using var dialog = new MacroStepDialog(index >= 0 ? steps[index] : null, kind, Unit);
         if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not MacroStep step)
             return;
-        if (replace)
+        RememberSteps();
+        if (index >= 0)
             steps[index] = step;
         else
-            steps.Add(step);
-        MarkDirty();
-        RefreshSteps(index);
+            steps.Insert(insertion, step);
+        FinishEdit(insertion);
     }
 
-    private void MoveStep(int offset)
+    private void MoveStep(int index, int destination)
     {
-        int index = SelectedStep;
-        int destination = index + offset;
-        if (index < 0 || destination < 0 || destination >= steps.Count)
+        if (index < 0 || index >= steps.Count || destination < 0 || destination >= steps.Count || index == destination)
             return;
-        (steps[index], steps[destination]) = (steps[destination], steps[index]);
+        RememberSteps();
+        var step = steps[index];
+        steps.RemoveAt(index);
+        steps.Insert(destination, step);
+        FinishEdit(destination);
+    }
+
+    private void CopyStep()
+    {
+        if (selected < 0)
+            return;
+        RememberSteps();
+        steps.Insert(selected + 1, steps[selected]);
+        FinishEdit(selected + 1);
+    }
+
+    private void Remove()
+    {
+        if (selected < 0)
+            return;
+        RememberSteps();
+        steps.RemoveAt(selected);
+        FinishEdit(Math.Min(selected, steps.Count - 1));
+    }
+
+    private void FinishEdit(int index)
+    {
+        paletteArea.Hide();
+        RefreshSteps(index);
         MarkDirty();
-        RefreshSteps(destination);
+    }
+
+    private void RememberSteps()
+    {
+        if (undoSteps.Count == 40)
+            undoSteps.RemoveAt(0);
+        undoSteps.Add((steps.ToList(), selected));
+        redoSteps.Clear();
+    }
+
+    private void RestoreHistory(bool redo)
+    {
+        var source = redo ? redoSteps : undoSteps;
+        var destination = redo ? undoSteps : redoSteps;
+        if (source.Count == 0)
+            return;
+        destination.Add((steps, selected));
+        var snapshot = source[source.Count - 1];
+        source.RemoveAt(source.Count - 1);
+        steps = snapshot.Steps;
+        FinishEdit(snapshot.Selection);
+    }
+
+    private void PopulateSchemes()
+    {
+        loading = true;
+        schemes.Items.Clear();
+        schemes.Items.AddRange(workspace.Schemes.ToArray());
+        schemes.SelectedItem = ActiveScheme;
+        loading = false;
     }
 
     private void PopulatePresets()
     {
         loading = true;
         presets.Items.Clear();
-        presets.Items.Add("新建宏");
-        presets.Items.AddRange(library.ToArray());
+        presets.Items.Add("当前草稿");
+        presets.Items.AddRange(ActiveScheme.Macros.ToArray());
         loading = false;
     }
 
     private void UpdateSelection()
     {
-        presets.SelectedItem = (object?)library.Find(recipe => recipe.Id == activeId) ?? presets.Items[0];
+        presets.SelectedItem = (object?)ActiveScheme.Macros.Find(recipe => recipe.Id == activeId) ?? presets.Items[0];
+    }
+
+    private void SwitchScheme()
+    {
+        if (loading || schemes.SelectedItem is not MacroScheme scheme || scheme.Id == workspace.ActiveScheme)
+            return;
+        if (!ConfirmDiscard())
+        {
+            PopulateSchemes();
+            return;
+        }
+        var updated = new MacroWorkspace { ActiveScheme = scheme.Id, Schemes = workspace.Schemes };
+        if (!Store(updated))
+        {
+            PopulateSchemes();
+            return;
+        }
+        PopulatePresets();
+        LoadDraft(scheme.Macros.FirstOrDefault());
     }
 
     private void ChangePreset()
     {
         if (loading)
             return;
-        var selected = presets.SelectedItem as MacroRecipe;
-        if (selected?.Id == activeId)
+        var chosen = presets.SelectedItem as MacroRecipe;
+        if (chosen?.Id == activeId && !temporary)
             return;
         if (ConfirmDiscard())
-            LoadDraft(selected);
+            LoadDraft(chosen);
         else
         {
             loading = true;
@@ -207,63 +756,176 @@ internal sealed class MacroPage : UserControl
         }
     }
 
-    private void LoadDraft(MacroRecipe? recipe)
+    private void LoadDraft(MacroRecipe? recipe, bool scratch = false, bool keepHistory = false)
     {
+        int selection = keepHistory ? selected : -1;
         loading = true;
-        activeId = recipe?.Id;
+        activeId = scratch ? null : recipe?.Id;
+        draftId = recipe?.Id ?? Guid.NewGuid();
+        timeline.SetPlaying(-1);
+        sequence.SetPlaying(-1);
+        temporary = scratch;
         name.Text = recipe?.Name ?? "";
         steps = recipe?.Steps.ToList() ?? [];
+        clock = recipe?.Timing;
+        trigger = recipe?.Trigger;
+        allowProgram = recipe?.AllowProgram ?? false;
+        savedName = name.Text;
+        savedSteps = steps.ToArray();
+        savedClock = clock;
+        savedTrigger = trigger;
+        savedAllowProgram = allowProgram;
+        if (!keepHistory)
+        {
+            undoSteps.Clear();
+            redoSteps.Clear();
+        }
         UpdateSelection();
+        paletteArea.Hide();
         loading = false;
         dirty = false;
         UpdateState();
-        RefreshSteps();
+        RefreshSteps(selection);
+    }
+
+    private void EditSettings()
+    {
+        using var dialog = new MacroSettingsDialog(clock, trigger, allowProgram);
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+        clock = dialog.Clock;
+        trigger = dialog.Trigger;
+        allowProgram = dialog.AllowProgram;
+        MarkDirty();
+        RefreshSteps(selected);
+    }
+
+    private void EditMacroCode()
+    {
+        using var dialog = new MacroCodeDialog<MacroRecipe>("宏代码", MacroCode.Write(Current), MacroCode.ReadMacro);
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not MacroRecipe recipe)
+            return;
+        loading = true;
+        name.Text = recipe.Name;
+        steps = recipe.Steps.ToList();
+        clock = recipe.Timing;
+        trigger = recipe.Trigger;
+        allowProgram = false;
+        undoSteps.Clear();
+        redoSteps.Clear();
+        loading = false;
+        FinishEdit(-1);
+    }
+
+    private void EditSchemeCode()
+    {
+        using var dialog = new MacroCodeDialog<MacroScheme>("方案代码", MacroCode.Write(ActiveScheme), MacroCode.ReadScheme);
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not MacroScheme scheme || !ConfirmDiscard())
+            return;
+        AddScheme(scheme);
+    }
+
+    private void CreateScheme()
+    {
+        if (!ConfirmDiscard())
+            return;
+        using var dialog = new Form { Text = "新建方案", ClientSize = new Size(410, 110), Font = Font,
+            FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false };
+        var planName = new TextBox { Width = 350, MaxLength = 100, AccessibleName = "方案名称" };
+        var ok = Theme.Button("新建", primary: true);
+        ok.DialogResult = DialogResult.OK;
+        ok.Enabled = false;
+        planName.TextChanged += (_, _) => ok.Enabled = planName.Text.Trim().Length > 0;
+        dialog.AcceptButton = ok;
+        dialog.Controls.Add(Theme.Stack(new Padding(14),
+            (planName, SizeType.AutoSize, 0), (Theme.Row(ok), SizeType.AutoSize, 0)));
+        if (dialog.ShowDialog(this) == DialogResult.OK)
+            AddScheme(new MacroScheme { Name = planName.Text.Trim() });
+    }
+
+    private void AddScheme(MacroScheme scheme)
+    {
+        var updated = new MacroWorkspace { ActiveScheme = scheme.Id, Schemes = [.. workspace.Schemes, scheme] };
+        if (!Store(updated, disarm: true))
+            return;
+        PopulateSchemes();
+        PopulatePresets();
+        LoadDraft(scheme.Macros.FirstOrDefault());
+        StatusChanged?.Invoke("方案已保存。");
     }
 
     private void Save()
     {
-        string title = name.Text.Trim();
-        if (title.Length == 0 || steps.Count == 0)
+        ApplyInline();
+        var recipe = Current;
+        string? error = string.IsNullOrWhiteSpace(name.Text) ? "请填写宏名称。" : recipe.Validate();
+        if (error is not null)
         {
-            StatusChanged?.Invoke("请填写宏名称并添加动作。");
+            StatusChanged?.Invoke(error);
             return;
         }
-        var recipe = new MacroRecipe { Id = activeId ?? Guid.NewGuid(), Name = title, Steps = steps.ToList() };
-        var updated = library.ToList();
-        int index = updated.FindIndex(item => item.Id == recipe.Id);
+        var macros = ActiveScheme.Macros.ToList();
+        int index = macros.FindIndex(item => item.Id == recipe.Id);
         if (index < 0)
-            updated.Add(recipe);
+            macros.Add(recipe);
         else
-            updated[index] = recipe;
-
-        if (!Store(updated))
-            return;
-        LoadDraft(recipe);
-        StatusChanged?.Invoke("宏已保存到本机。");
+            macros[index] = recipe;
+        if (SaveMacros(macros))
+        {
+            LoadDraft(recipe, keepHistory: true);
+            StatusChanged?.Invoke("宏已加密保存。");
+        }
     }
 
     private void Delete()
     {
         if (activeId is not Guid id ||
-            MessageBox.Show(this, "删除这个已保存的宏？", "宏工作台", MessageBoxButtons.YesNo,
-                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            MessageBox.Show(this, "删除这个宏？", "宏工作台", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
-        if (!Store(library.Where(recipe => recipe.Id != id).ToList()))
-            return;
-        LoadDraft(null);
-        StatusChanged?.Invoke("宏已删除。");
+        if (SaveMacros(ActiveScheme.Macros.Where(recipe => recipe.Id != id).ToList()))
+        {
+            LoadDraft(null);
+            StatusChanged?.Invoke("宏已删除。");
+        }
     }
 
-    private bool Store(List<MacroRecipe> updated)
+    private bool SaveMacros(List<MacroRecipe> macros)
+    {
+        var scheme = new MacroScheme { Id = ActiveScheme.Id, Name = ActiveScheme.Name, Macros = macros };
+        var updated = new MacroWorkspace { ActiveScheme = scheme.Id,
+            Schemes = workspace.Schemes.Select(item => item.Id == scheme.Id ? scheme : item).ToList() };
+        if (!Store(updated))
+            return false;
+        PopulateSchemes();
+        PopulatePresets();
+        return true;
+    }
+
+    private bool Store(MacroWorkspace updated, bool disarm = false)
     {
         if (!storage.TrySave(updated))
         {
             StatusChanged?.Invoke("保存失败，原有宏文件已保留。");
             return false;
         }
-        library.Clear();
-        library.AddRange(updated);
-        PopulatePresets();
+        workspace = updated;
+        if (disarm && arm.Checked)
+            arm.Checked = false;
+        else
+            WorkspaceChanged?.Invoke();
         return true;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            menus.Dispose();
+            schemeMenu.Dispose();
+            stepMenu.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }

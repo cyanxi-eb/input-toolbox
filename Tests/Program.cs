@@ -1,0 +1,451 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Reflection;
+
+namespace KeyboardTyper.Checks;
+
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            if (args.Length == 0 && Environment.GetEnvironmentVariable(DesktopChecks.ReportVariable) is string report)
+            {
+                DesktopChecks.Receive(report);
+                return 0;
+            }
+            CheckLoops();
+            CheckClocks();
+            CheckLibraryAndCode();
+            CheckAi().GetAwaiter().GetResult();
+            CommandChecks.CheckRunner().GetAwaiter().GetResult();
+            CheckTimelineDrop();
+            CheckSequenceEditing();
+            if (args.Length == 1 && args[0] == "--desktop")
+                DesktopChecks.Run();
+            else if (args.Length == 1)
+                RenderForm(args[0]);
+            else if (args.Length == 2 && args[0] == "--compact")
+                RenderForm(args[1], compact: true);
+            else if (args.Length == 2 && args[0] is "--palette" or "--compact-palette")
+                RenderForm(args[1], compact: args[0] == "--compact-palette", openPalette: true);
+            else if (args.Length is 2 or 3 && args[0] == "--control")
+                CommandChecks.CheckHost(Path.GetFullPath(args[1]), args.Length == 3 ? args[2] : null);
+            Console.WriteLine("Macro checks passed.");
+            return 0;
+        }
+        catch (Exception error)
+        {
+            Console.Error.WriteLine(error);
+            return 1;
+        }
+    }
+
+    private static void Expect(bool result, string description)
+    {
+        if (!result)
+            throw new InvalidOperationException(description);
+    }
+
+    private static MacroStep Delay(int amount) => new() { Kind = ActionKind.Wait, Units = amount };
+    private static MacroStep StartLoop(int count) => new() { Kind = ActionKind.LoopStart, Repetitions = count };
+    private static MacroStep EndLoop() => new() { Kind = ActionKind.LoopEnd };
+
+    private static void CheckLoops()
+    {
+        var recipe = new MacroRecipe { Name = "nested", Steps = [StartLoop(3), StartLoop(2), Delay(1), EndLoop(), Delay(4), EndLoop()] };
+        Expect(recipe.Validate() is null, "The nested loop should validate.");
+        var cursor = new StepCursor(recipe.Steps);
+        var output = new List<int>();
+        while (!cursor.Done)
+        {
+            Expect(cursor.Completed < 30, "The loop should terminate.");
+            if (cursor.Current.Kind == ActionKind.Wait)
+                output.Add(cursor.Current.Duration);
+            cursor.Advance();
+        }
+        Expect(output.SequenceEqual(new[] { 1, 1, 4, 1, 1, 4, 1, 1, 4 }), "Nested loop order changed.");
+        recipe.Steps.RemoveAt(recipe.Steps.Count - 1);
+        Expect(recipe.Validate() is not null, "Unmatched loop was accepted.");
+        recipe.Steps = [StartLoop(100000), EndLoop()];
+        Expect(recipe.Validate() is not null, "An empty loop was accepted.");
+    }
+
+    private static void CheckClocks()
+    {
+        var clock = new MacroClock(new ClockSettings(), 0);
+        for (int i = 0; i < 36_000; i++)
+        {
+            clock.Wait(100);
+            long due = (i + 1) * 100L;
+            clock.Tick(due + i % 9);
+            Expect(clock.Due == due && clock.LateBy < 9, "Polling jitter accumulated into the schedule.");
+        }
+        clock.Tick(3_601_000);
+        clock.Wait(100);
+        Expect(clock.Due >= 3_601_090, "A slow action consumed the next explicit delay.");
+        clock.Tick(3_605_000);
+        Expect(clock.Error is not null, "A long host pause should stop the run.");
+
+        var frames = new MacroClock(new ClockSettings { Kind = ClockKind.Frames, Rate = 60 }, 0);
+        frames.Wait(12);
+        frames.Tick(200);
+        Expect(Math.Abs(frames.Position - frames.Due) < 0.0001, "Frame conversion is wrong.");
+        var ticks = new MacroClock(new ClockSettings { Kind = ClockKind.Ticks, Rate = 123.5 }, 0);
+        ticks.Tick(1000);
+        Expect(ticks.Position == 123.5, "Tick conversion is wrong.");
+
+        var counter = new MacroClock(new ClockSettings { Kind = ClockKind.CounterFile }, 0);
+        long baseline = long.MaxValue - 100;
+        counter.Tick(0, baseline);
+        counter.Wait(4);
+        counter.Tick(10, baseline + 3);
+        Expect(counter.Ready && counter.Position < counter.Due, "External clock ran ahead.");
+        counter.Tick(20, baseline + 4);
+        Expect(counter.Position == counter.Due, "External clock lost tick precision.");
+        counter.Tick(30, baseline + 3);
+        Expect(counter.Error is not null, "A counter rollback should stop the run.");
+
+        counter = new MacroClock(new ClockSettings { Kind = ClockKind.CounterFile }, 0);
+        for (int i = 0; i <= 8; i++)
+            counter.Tick(i * 500L, baseline);
+        Expect(counter.Error is not null, "A stalled external clock should fail.");
+    }
+
+    private static void CheckLibraryAndCode()
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "KeyboardTyper-check-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        var legacyPath = Path.Combine(directory, "macros.v1");
+        var currentPath = Path.Combine(directory, "macros.v2");
+        try
+        {
+            byte[] legacy = Encoding.UTF8.GetBytes(
+                "[{\"Id\":\"55ca7867-93e1-4fb0-84c0-fc3db36562e3\",\"Name\":\"旧宏\",\"Steps\":[{\"Kind\":0,\"Text\":\"测试🔑\"},{\"Kind\":3,\"Milliseconds\":80}]}]");
+            byte[] protectedLegacy = ProtectedData.Protect(legacy, null, DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(legacyPath, protectedLegacy);
+            var store = new MacroLibrary(directory);
+            var workspace = store.Load();
+            var scheme = workspace.Schemes.Single();
+            var macro = scheme.Macros.Single();
+            Expect(macro.Steps[0].Text == "测试🔑" && macro.Steps[1].Duration == 80, "Legacy migration lost data.");
+            macro.Timing = new ClockSettings { Kind = ClockKind.Frames, Rate = 59.94 };
+            macro.Trigger = new MacroTrigger { Kind = TriggerKind.Interval, Seconds = 30, TargetExe = "notepad.exe" };
+            macro.Steps.Add(new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" });
+            macro.Steps.Add(new MacroStep { Kind = ActionKind.Ai, Model = "test", Prompt = "synthetic", Variable = "answer" });
+            macro.Steps.Add(new MacroStep { Kind = ActionKind.Text, Variable = "answer" });
+            var isolated = new MacroScheme { Name = "独立方案", Macros = [] };
+            workspace.Schemes.Add(isolated);
+            workspace.ActiveScheme = isolated.Id;
+
+            string json = MacroCode.Write(scheme);
+            var copy = MacroCode.ReadScheme(json);
+            Expect(copy.Name == scheme.Name && copy.Macros.Single().Timing!.Rate == 59.94 &&
+                copy.Macros.Single().Trigger!.TargetExe == "notepad.exe" &&
+                copy.Macros.Single().Steps.Select(step => step.Kind).SequenceEqual(macro.Steps.Select(step => step.Kind)),
+                "Scheme code did not preserve macro settings and action order.");
+            var single = MacroCode.ReadMacro(MacroCode.Write(macro));
+            Expect(single.Steps.Last().Variable == "answer" && single.Steps[1].Duration == 80, "Macro code lost a legacy delay or variable.");
+            try
+            {
+                MacroCode.ReadMacro("{\"version\":1,\"macro\":{\"name\":\"invalid\",\"steps\":[{\"type\":\"LoopEnd\"}]}}");
+                Expect(false, "An unpaired loop in code was accepted.");
+            }
+            catch (FormatException) { }
+
+            Expect(store.TrySave(workspace), "Encrypted workspace save failed.");
+            var saved = store.Load();
+            Expect(saved.ActiveScheme == isolated.Id && saved.Schemes[0].Macros.Count == 1 && saved.Schemes[1].Macros.Count == 0,
+                "Workspace settings crossed scheme boundaries.");
+            Expect(File.ReadAllBytes(legacyPath).SequenceEqual(protectedLegacy), "Migration changed the legacy file.");
+            workspace.ActiveScheme = scheme.Id;
+            Expect(store.TrySave(workspace) && store.Load().ActiveScheme == scheme.Id, "Atomic update failed.");
+            File.WriteAllBytes(currentPath, new byte[] { 1, 2, 3 });
+            store.Load();
+            Expect(store.ReadFailed && !store.TrySave(workspace) && File.ReadAllBytes(currentPath).Length == 3,
+                "A damaged encrypted file must be preserved.");
+        }
+        finally
+        {
+            File.Delete(legacyPath);
+            File.Delete(currentPath);
+            File.Delete(currentPath + ".tmp");
+            Directory.Delete(directory);
+        }
+    }
+
+    private static async Task CheckAi()
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            var url = new Uri($"http://127.0.0.1:{((IPEndPoint)listener.LocalEndpoint).Port}/api/generate");
+            var server = Reply(listener, "200 OK", "{\"response\":\"生成的文字\",\"done\":true}");
+            Expect(await OllamaClient.Generate("qa-model", "test prompt", CancellationToken.None, url) == "生成的文字",
+                "A valid Ollama response was rejected.");
+            await server;
+
+            var accepted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            server = Reply(listener, "", "", accepted, release.Task);
+            Task<string> running = OllamaClient.Generate("qa-model", "test prompt", cancel.Token, url);
+            try
+            {
+                Expect(await Task.WhenAny(accepted.Task, Task.Delay(3000)) == accepted.Task, "The cancellation request never entered the fixture.");
+                cancel.Cancel();
+                await running;
+                Expect(false, "Cancelled AI request was treated as success.");
+            }
+            catch (OperationCanceledException) { }
+            finally
+            {
+                release.TrySetResult(true);
+                if (accepted.Task.IsCompleted)
+                    await server;
+            }
+
+            server = Reply(listener, "503 Service Unavailable", "{}");
+            try
+            {
+                await OllamaClient.Generate("qa-model", "test prompt", CancellationToken.None, url);
+                Expect(false, "An upstream HTTP error was treated as success.");
+            }
+            catch (HttpRequestException) { }
+            await server;
+
+            server = Reply(listener, "200 OK", "{\"response\":\"partial\",\"done\":false}");
+            try
+            {
+                await OllamaClient.Generate("qa-model", "test prompt", CancellationToken.None, url);
+                Expect(false, "An unfinished AI result was accepted.");
+            }
+            catch (InvalidDataException) { }
+            await server;
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    private static async Task Reply(TcpListener listener, string status, string response,
+        TaskCompletionSource<bool>? accepted = null, Task? hold = null)
+    {
+        using var client = await listener.AcceptTcpClientAsync();
+        using var connection = client.GetStream();
+        using var reader = new StreamReader(connection, Encoding.UTF8, false, 1024, true);
+        string? path = await reader.ReadLineAsync();
+        int length = 0;
+        while (await reader.ReadLineAsync() is string header && header.Length > 0)
+        {
+            if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                length = int.Parse(header.Substring("Content-Length:".Length));
+            if (header.StartsWith("Expect: 100-continue", StringComparison.OrdinalIgnoreCase))
+                await Write(connection, Encoding.ASCII.GetBytes("HTTP/1.1 100 Continue\r\n\r\n"));
+        }
+        var body = new char[length];
+        await reader.ReadBlockAsync(body, 0, body.Length);
+        string request = new(body);
+        Expect(path is not null && path.StartsWith("POST /api/generate ", StringComparison.Ordinal) &&
+            request.Contains("\"model\":\"qa-model\"") && request.Contains("\"prompt\":\"test prompt\"") &&
+            request.Contains("\"stream\":false"), "Unexpected local AI request.");
+        if (hold is not null)
+        {
+            accepted?.TrySetResult(true);
+            await hold;
+            return;
+        }
+        var data = Encoding.UTF8.GetBytes(response);
+        await Write(connection, Encoding.ASCII.GetBytes($"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n" +
+            $"Content-Length: {data.Length}\r\nConnection: close\r\n\r\n"));
+        await Write(connection, data);
+    }
+
+    private static Task Write(NetworkStream network, byte[] bytes) => network.WriteAsync(bytes, 0, bytes.Length);
+
+    private static void CheckTimelineDrop()
+    {
+        using var timeline = new MacroTimeline { Width = 750, Height = 280 };
+        timeline.ShowSteps([Delay(50), Delay(100), Delay(250)], -1, "ms");
+        var drop = typeof(MacroTimeline).GetMethod("OnDragDrop", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        (int From, int To)? moved = null;
+        (ActionKind Kind, int At)? added = null;
+        timeline.MoveRequested += (from, to) => moved = (from, to);
+        timeline.AddRequested += (kind, insertion) => added = (kind, insertion);
+
+        var tail = timeline.PointToScreen(new Point(455, 60));
+        drop.Invoke(timeline, [new DragEventArgs(new DataObject(0), 0, tail.X, tail.Y,
+            DragDropEffects.Move, DragDropEffects.Move)]);
+        Expect(moved == (0, 2), "Moving a card to the right did not account for the card being removed.");
+        var first = timeline.PointToScreen(new Point(115, 60));
+        drop.Invoke(timeline, [new DragEventArgs(new DataObject(ActionKind.Launch), 0, first.X, first.Y,
+            DragDropEffects.Copy, DragDropEffects.Copy)]);
+        Expect(added == (ActionKind.Launch, 0), "Dropping a palette action did not preserve its type and insertion slot.");
+    }
+
+    private static void CheckSequenceEditing()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        using var sequence = new MacroSequence { Width = 520, Height = 280 };
+        sequence.ShowSteps([Delay(50), Delay(100), Delay(250), Delay(180)], -1, "ms");
+        var drop = typeof(MacroSequence).GetMethod("OnDragDrop", instance)!;
+        var cardBounds = typeof(MacroSequence).GetMethod("CardBounds", instance)!;
+        Rectangle first = (Rectangle)cardBounds.Invoke(sequence, [0])!;
+        Rectangle last = (Rectangle)cardBounds.Invoke(sequence, [3])!;
+        Expect(last.Top > first.Top, "Sequence cards should wrap with a narrow board.");
+        (int From, int To)? move = null;
+        sequence.MoveRequested += (from, to) => move = (from, to);
+        Point point = sequence.PointToScreen(new Point(last.Right - 4, last.Top + 7));
+        drop.Invoke(sequence, [new DragEventArgs(new DataObject(0), 0, point.X, point.Y,
+            DragDropEffects.Move, DragDropEffects.Move)]);
+        Expect(move == (0, 3), "A drop on the second row did not adjust the insertion index.");
+
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-editor-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            var saved = new MacroRecipe { Name = "Editor fixture", Steps = [Delay(100), Delay(200)] };
+            Expect(store.TrySave(MacroWorkspace.Create([saved])), "Could not seed editor state.");
+            using var editor = new MacroPage(store);
+            var editorType = typeof(MacroPage);
+            editorType.GetMethod("Select", instance)!.Invoke(editor, [0]);
+            var number = (NumericUpDown)editorType.GetField("inlineValue", instance)!.GetValue(editor)!;
+            number.Text = "750";
+            editorType.GetMethod("ApplyInline", instance)!.Invoke(editor, null);
+            Expect(editor.Current.Steps[0].Duration == 750 && store.Load().Schemes[0].Macros[0].Steps[0].Duration == 100,
+                "Inline delay did not apply to the draft, or it changed saved data.");
+            Expect(editor.HandleEditorKey(Keys.Control | Keys.Z) && editor.Current.Steps[0].Duration == 100,
+                "Undo did not restore the previous delay.");
+            var state = (Label)editorType.GetField("state", instance)!.GetValue(editor)!;
+            Expect(state.Text == "已保存", "Undoing back to saved steps still marks the draft as edited.");
+            Expect(editor.HandleEditorKey(Keys.Control | Keys.Y) && editor.Current.Steps[0].Duration == 750,
+                "Redo did not restore the edit.");
+            Expect(editor.HandleEditorKey(Keys.Control | Keys.D) && editor.Current.Steps[1].Duration == 750 &&
+                editor.Current.Steps.Count == 3, "Duplicate did not insert after the current card.");
+            editorType.GetMethod("MoveStep", instance)!.Invoke(editor, [2, 0]);
+            Expect(editor.Current.Steps.Select(step => step.Duration).SequenceEqual(new[] { 200, 750, 750 }),
+                "Reordering the editor changed step contents.");
+
+            using var dialog = new MacroStepDialog(null, ActionKind.Keys, "ms");
+            var dialogType = typeof(MacroStepDialog);
+            dialogType.GetMethod("SetKeyCapture", instance)!.Invoke(dialog, [true]);
+            dialogType.GetMethod("ProcessCmdKey", instance)!.Invoke(dialog, [new Message(), Keys.Control | Keys.Shift | Keys.Enter]);
+            var picker = (ChordPicker)dialogType.GetField("keys", instance)!.GetValue(dialog)!;
+            Expect(picker.Value.Key == Keys.Enter && picker.Value.Modifiers == (Modifiers.Ctrl | Modifiers.Shift),
+                "Editor did not capture the focused chord.");
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void RenderForm(string output, bool compact = false, bool openPalette = false)
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-preview-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var fixtures = MacroWorkspace.Create([new MacroRecipe
+            {
+                Name = "整理窗口并录入", Steps = [
+                    new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" },
+                    Delay(250),
+                    new MacroStep { Kind = ActionKind.Click, X = 720, Y = 530 }, Delay(120),
+                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.A, Modifiers = Modifiers.Ctrl },
+                    new MacroStep { Kind = ActionKind.Ai, Model = "local", Prompt = "Example", Variable = "answer" },
+                    new MacroStep { Kind = ActionKind.Text, Variable = "answer" },
+                    Delay(900), StartLoop(3),
+                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.Space },
+                    Delay(500),
+                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.Enter },
+                    EndLoop()
+                ],
+            },
+            new MacroRecipe { Name = "常用文字", Steps = [new MacroStep { Kind = ActionKind.Text, Text = "示例" }] },
+            new MacroRecipe { Name = "间隔键盘输入", Steps = [Delay(700), new MacroStep { Kind = ActionKind.Keys, Key = Keys.Tab }] }]);
+            fixtures.Schemes[0].Name = "示例方案";
+            var store = new MacroLibrary(folder);
+            Expect(store.TrySave(fixtures), "Failed to seed the preview library.");
+            Application.EnableVisualStyles();
+            using var window = new MainForm(watchDesktop: false, library: store)
+            {
+                ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000),
+            };
+            if (compact)
+                window.Size = window.MinimumSize;
+            window.Show();
+            Application.DoEvents();
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            var editor = (MacroPage)typeof(MainForm).GetField("macros", instance)!.GetValue(window)!;
+            typeof(MacroPage).GetMethod("Select", instance)!.Invoke(editor, [1]);
+            Application.DoEvents();
+            if (openPalette)
+                CheckPaletteLayout(editor, window);
+            using var bitmap = new Bitmap(window.Width, window.Height);
+            window.DrawToBitmap(bitmap, new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+            bitmap.Save(output, System.Drawing.Imaging.ImageFormat.Png);
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void CheckPaletteLayout(MacroPage editor, Form window)
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var editorType = typeof(MacroPage);
+        var palette = (FlowLayoutPanel)editorType.GetField("palette", instance)!.GetValue(editor)!;
+        var paletteArea = (Control)editorType.GetField("paletteArea", instance)!.GetValue(editor)!;
+        var board = (Control)editorType.GetField("board", instance)!.GetValue(editor)!;
+        int closedTop = board.Top;
+        editorType.GetMethod("ShowPalette", instance)!.Invoke(editor, [2]);
+        Application.DoEvents();
+        void ExpectCompactPalette()
+        {
+            Expect(paletteArea.Visible && palette.Controls.Cast<Control>().All(button => button.Visible &&
+                button.Right <= palette.ClientSize.Width && button.Bottom <= palette.ClientSize.Height),
+                "The action palette clipped or hid a button.");
+            int lastButtonBottom = palette.Controls.Cast<Control>().Max(button => button.Bottom);
+            int gap = board.PointToScreen(Point.Empty).Y - palette.PointToScreen(new Point(0, lastButtonBottom)).Y;
+            Expect(gap >= 0 && gap <= 28 * window.DeviceDpi / 96,
+                $"Unexpected gap between the action buttons and the board: {gap} pixels.");
+        }
+
+        ExpectCompactPalette();
+        int width = window.Width;
+        window.Width = width == window.MinimumSize.Width ? width + 240 : window.MinimumSize.Width;
+        Application.DoEvents();
+        ExpectCompactPalette();
+        window.Width = width;
+        Application.DoEvents();
+        ExpectCompactPalette();
+
+        var toggle = editor.Controls.Find("addAction", true).OfType<Button>().Single();
+        toggle.PerformClick();
+        Application.DoEvents();
+        Expect(!paletteArea.Visible && board.Top == closedTop, "Closing the action palette did not restore the board position.");
+        toggle.PerformClick();
+        Application.DoEvents();
+        ExpectCompactPalette();
+    }
+}

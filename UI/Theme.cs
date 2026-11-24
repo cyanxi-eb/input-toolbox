@@ -6,7 +6,6 @@ namespace KeyboardTyper;
 internal static class Theme
 {
     internal static readonly Color Background = Color.FromArgb(244, 247, 252);
-    internal static readonly Color Sidebar = Color.FromArgb(18, 29, 52);
     internal static readonly Color Text = Color.FromArgb(24, 38, 62);
     internal static readonly Color Muted = Color.FromArgb(77, 94, 121);
     internal static readonly Color Border = Color.FromArgb(220, 228, 240);
@@ -33,6 +32,8 @@ internal static class Theme
         };
         button.FlatAppearance.BorderColor = primary ? Accent : Border;
         button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(42, 92, 204) : AccentLight;
+        if (primary)
+            button.EnabledChanged += (_, _) => button.BackColor = button.Enabled ? Accent : AccentLight;
         return button;
     }
 

@@ -1,137 +1,283 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace KeyboardTyper;
 
 internal sealed class MainForm : Form
 {
-    private readonly QuickTextPage quickText = new() { Dock = DockStyle.Fill };
-    private readonly MacroPage macros = new() { Dock = DockStyle.Fill, Visible = false };
+    private readonly MacroPage macros;
+    private readonly CommandPage commands;
     private readonly Playback playback = new();
-    private readonly Label title = Theme.Label("快速输入", 26, bold: true);
-    private readonly Label description = Theme.Label("把剪贴板文字作为键盘输入发送到目标窗口。", 11);
+    private readonly RunLedger runs = new();
+    private readonly ControlService control;
     private readonly Label targetLabel = Theme.Label("上一个窗口 · 尚未找到");
     private readonly Label status = Theme.Label("就绪");
-    private readonly Button quickNav = NavButton("快速输入");
-    private readonly Button macroNav = NavButton("宏工作台");
+    private readonly Queue<string> history = new();
     private readonly WindowsInput.ForegroundHandler foregroundHandler;
     private readonly ShortcutBinding quickShortcut;
     private readonly ShortcutBinding macroShortcut;
+    private readonly Form shortcutWindow;
+    private MacroTriggers? triggers;
+    private LocalControlServer? localServer;
+    private WorkbenchRun? programMacro;
     private InputTarget lastTarget;
+    private InputTarget programTarget;
     private IntPtr foregroundHook;
 
-    internal MainForm()
+    internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null)
     {
+        macros = new MacroPage(library) { Dock = DockStyle.Fill };
+        commands = new CommandPage(commandLibrary) { Visible = false };
+        control = new ControlService(() => commands.Saved, () => macros.SavedSchemes, runs, StartProgramMacro);
         Text = "输入工具箱";
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 10F);
         ForeColor = Theme.Text;
         BackColor = Theme.Background;
-        ClientSize = new Size(930, 700);
-        MinimumSize = new Size(870, 645);
+        ClientSize = new Size(1110, 690);
+        MinimumSize = new Size(870, 570);
 
-        var product = Theme.Label("输入工具箱", 16, bold: true);
-        product.ForeColor = Color.White;
-        product.Margin = new Padding(3, 0, 0, 25);
-        var sidebar = Theme.Stack(new Padding(17, 29, 17, 16),
-            (product, SizeType.AutoSize, 0),
-            (quickNav, SizeType.AutoSize, 0),
-            (macroNav, SizeType.AutoSize, 0));
-        sidebar.BackColor = Theme.Sidebar;
-
-        title.Margin = new Padding(0, 0, 0, 3);
-        description.ForeColor = Theme.Muted;
-        description.Margin = new Padding(2, 0, 0, 17);
-        var host = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        host.Controls.AddRange([quickText, macros]);
+        var title = Theme.Label("宏工作台", 21, bold: true);
+        title.Margin = new Padding(0, 0, 20, 10);
+        var macroTab = Theme.Button("宏工作台");
+        var commandTab = Theme.Button("命令工作台");
+        var header = Theme.Row(title, macroTab, commandTab);
+        var workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+        workspace.Controls.AddRange([macros, commands]);
+        void ShowCommands(bool show)
+        {
+            macros.Visible = !show;
+            commands.Visible = show;
+            title.Text = show ? "命令工作台" : "宏工作台";
+            macroTab.BackColor = show ? Color.White : Theme.AccentLight;
+            commandTab.BackColor = show ? Theme.AccentLight : Color.White;
+        }
+        ShowCommands(false);
+        macroTab.Click += (_, _) => ShowCommands(false);
+        commandTab.Click += (_, _) => ShowCommands(true);
 
         targetLabel.AutoSize = status.AutoSize = false;
         targetLabel.Dock = status.Dock = DockStyle.Fill;
         targetLabel.AutoEllipsis = status.AutoEllipsis = true;
         targetLabel.UseMnemonic = status.UseMnemonic = false;
         targetLabel.TextAlign = status.TextAlign = ContentAlignment.MiddleLeft;
+        targetLabel.Margin = status.Margin = new Padding(0, 0, 12, 0);
         targetLabel.ForeColor = Theme.Muted;
         status.ForeColor = Theme.Accent;
-        var footer = Theme.Stack(new Padding(2, 9, 0, 0),
-            (targetLabel, SizeType.Percent, 50), (status, SizeType.Percent, 50));
-
-        var layout = new TableLayoutPanel
+        var footer = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty,
+            Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(2, 4, 0, 0),
+            ColumnCount = 2, RowCount = 1,
         };
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 172));
-        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        layout.Controls.Add(sidebar, 0, 0);
-        layout.Controls.Add(Theme.Stack(new Padding(27, 21, 27, 11),
-            (title, SizeType.AutoSize, 0), (description, SizeType.AutoSize, 0),
-            (host, SizeType.Percent, 100), (footer, SizeType.Absolute, 65)), 1, 0);
-        Controls.Add(layout);
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
+        footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
+        footer.Controls.Add(targetLabel, 0, 0);
+        footer.Controls.Add(status, 1, 0);
 
-        quickNav.Click += (_, _) => ShowPage(showMacros: false);
-        macroNav.Click += (_, _) => ShowPage(showMacros: true);
-        ShowPage(showMacros: false);
+        Controls.Add(Theme.Stack(new Padding(20, 16, 20, 10),
+            (header, SizeType.AutoSize, 0),
+            (workspace, SizeType.Percent, 100), (footer, SizeType.Absolute, 34)));
 
-        quickShortcut = new ShortcutBinding(this, quickText.Shortcut, "Hotkey", Hotkey.Default, 1, SendQuickText);
-        macroShortcut = new ShortcutBinding(this, macros.Shortcut, "MacroHotkey", Hotkey.MacroDefault, 3, RunMacro);
-        quickText.ApplyRequested += () => SendQuickText(Keys.None);
-        quickText.StatusChanged += SetStatus;
-        macros.PlayRequested += () => RunMacro(Keys.None);
+        var quickPicker = new ShortcutPicker();
+        var macroPicker = new ShortcutPicker();
+        shortcutWindow = CreateShortcutWindow(quickPicker, macroPicker);
+        quickShortcut = new ShortcutBinding(this, quickPicker, "Hotkey", Hotkey.Default, 1, SendQuickText);
+        macroShortcut = new ShortcutBinding(this, macroPicker, "MacroHotkey", Hotkey.MacroDefault, 3,
+            key => Start(macros.Current, key, previous: false));
+        macros.PlayRequested += () => Start(macros.Current, Keys.None, previous: true);
+        macros.StopRequested += playback.Cancel;
         macros.StatusChanged += SetStatus;
+        macros.ShortcutSettingsRequested += () => shortcutWindow.ShowDialog(this);
+        macros.WorkspaceChanged += ConfigureTriggers;
+        macros.LogRequested += ShowHistory;
         playback.StatusChanged += SetStatus;
+        playback.ProgressChanged += macros.SetProgress;
+        playback.Finished += Record;
+        playback.Completed += CompleteProgramMacro;
+        commands.Report += SetStatus;
+        commands.FillRequested += (label, text) => Start(new MacroRecipe
+        {
+            Name = label, Steps = [new MacroStep { Kind = ActionKind.Text, Text = text }],
+        }, Keys.None, previous: true, pinFocus: true);
+        commands.RunRequested += RunCommandFromUi;
+        commands.InterfaceRequested += SetInterface;
+        commands.BindRequested += BindProgramTarget;
+        runs.Changed += ObserveRun;
 
         foregroundHandler = (_, _, window, _, _, _, _) => RememberWindow(window);
-        RememberWindow(WindowsInput.GetForegroundWindow());
-        Shown += (_, _) =>
+        if (watchDesktop)
         {
-            foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
-            quickShortcut.RegisterInitial();
-            macroShortcut.RegisterInitial();
-            if (foregroundHook == IntPtr.Zero)
-                SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
-            else
-                RefreshTargets();
-        };
+            RememberWindow(WindowsInput.GetForegroundWindow());
+            Shown += (_, _) =>
+            {
+                foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
+                triggers = new MacroTriggers(Handle, () => Enabled && !playback.IsRunning,
+                    (macro, key) => Start(macro, key, previous: false), Record);
+                quickShortcut.RegisterInitial();
+                macroShortcut.RegisterInitial();
+                if (foregroundHook == IntPtr.Zero)
+                    SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
+            };
+        }
     }
 
-    private static Button NavButton(string label)
+    private Form CreateShortcutWindow(ShortcutPicker quick, ShortcutPicker macro)
     {
-        var button = Theme.Button(label);
-        button.Dock = DockStyle.Fill;
-        button.TextAlign = ContentAlignment.MiddleLeft;
-        button.MinimumSize = new Size(0, 44);
-        button.Margin = new Padding(0, 0, 0, 8);
-        return button;
+        var window = new Form { Text = "快捷键", StartPosition = FormStartPosition.CenterParent,
+            ClientSize = new Size(500, 350), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+            BackColor = Theme.Background, ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false };
+        window.Controls.Add(Theme.Stack(new Padding(18),
+            (Theme.Label("临时文字", 12, true), SizeType.AutoSize, 0),
+            (quick, SizeType.Absolute, ShortcutPicker.CardHeight),
+            (Theme.Label("当前宏", 12, true), SizeType.AutoSize, 0),
+            (macro, SizeType.Absolute, ShortcutPicker.CardHeight)));
+        return window;
     }
 
-    private void ShowPage(bool showMacros)
+    private void ConfigureTriggers()
     {
-        quickText.Visible = !showMacros;
-        macros.Visible = showMacros;
-        title.Text = showMacros ? "宏工作台" : "快速输入";
-        description.Text = showMacros ? "按顺序编排键盘、鼠标和等待动作。" : "把剪贴板文字作为键盘输入发送到目标窗口。";
-        SetNav(quickNav, !showMacros);
-        SetNav(macroNav, showMacros);
+        int failures = triggers?.Configure(macros.ArmedRecipes, macros.TriggersArmed) ?? 0;
+        if (failures > 0)
+            SetStatus($"有 {failures} 个方案快捷键无法注册。");
     }
 
-    private static void SetNav(Button button, bool selected)
+    private void RunCommandFromUi(CommandEntry entry)
     {
-        button.BackColor = selected ? Color.FromArgb(41, 63, 105) : Theme.Sidebar;
-        button.ForeColor = selected ? Color.White : Color.FromArgb(200, 212, 232);
-        button.FlatAppearance.BorderSize = 0;
-        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(34, 51, 84);
+        try
+        {
+            commands.DisplayRun(control.StartCommand(entry, false));
+            SetStatus($"正在执行命令 · {entry.Name}");
+        }
+        catch (ControlError error)
+        {
+            SetStatus(error.Message);
+        }
     }
 
-    protected override bool ProcessCmdKey(ref Message message, Keys keyData) =>
-        (quickText.Visible && quickText.HandlePaste(keyData)) || base.ProcessCmdKey(ref message, keyData);
+    private void ObserveRun(WorkbenchRun run)
+    {
+        commands.ObserveRun(run);
+        if (run.ProgramVisible)
+            SetStatus($"本机接口 · {run.Name} · {CommandPage.StateLabel(run.State)}");
+    }
+
+    private void BindProgramTarget()
+    {
+        if (lastTarget.Window == IntPtr.Zero ||
+            WindowsInput.TargetFromWindow(lastTarget.Window).Process != lastTarget.Process)
+        {
+            SetStatus("请先打开并点选要绑定的窗口。");
+            return;
+        }
+        programTarget = lastTarget;
+        commands.SetBoundWindow("宏窗口 · " + WindowsInput.WindowTitle(programTarget.Window));
+    }
+
+    private void SetInterface(bool active)
+    {
+        if (active)
+        {
+            localServer ??= new LocalControlServer(DispatchFromPipe);
+            SetStatus("本机程序接口已启用。");
+        }
+        else
+        {
+            localServer?.Dispose();
+            localServer = null;
+            SetStatus("本机程序接口已关闭。");
+        }
+    }
+
+    private async Task<object> DispatchFromPipe(Dictionary<string, object?> request, CancellationToken cancellation)
+    {
+        var response = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var abandon = cancellation.Register(() => response.TrySetCanceled());
+        BeginInvoke((Action)(() =>
+        {
+            if (cancellation.IsCancellationRequested)
+                return;
+            try
+            {
+                if (localServer is null)
+                    response.TrySetResult(LocalWire.Failure("unavailable", "桌面程序接口已关闭。"));
+                else
+                    response.TrySetResult(control.Dispatch(request));
+            }
+            catch (Exception error)
+            {
+                response.TrySetException(error);
+            }
+        }));
+        return await response.Task.ConfigureAwait(false);
+    }
+
+    private WorkbenchRun StartProgramMacro(MacroRecipe macro)
+    {
+        if (!Enabled || playback.IsRunning)
+            throw new ControlError("busy", "桌面工作台正在交互或已有宏在运行。");
+        if (Playback.NeedsInitialTarget(macro))
+        {
+            var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+            if (programTarget.Window == IntPtr.Zero || programTarget.Window != foreground.Window ||
+                programTarget.Process != foreground.Process)
+                throw new ControlError("target_inactive", "请在命令工作台绑定目标窗口，再将该窗口置于前台。");
+        }
+        if (playback.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false) is string error)
+            throw new ControlError("macro_start_failed", error);
+        var run = runs.Add(macro.Name, "macro", true);
+        run.Cancel = playback.Cancel;
+        programMacro = run;
+        return run;
+    }
+
+    private void CompleteProgramMacro(string state, string message)
+    {
+        if (programMacro is WorkbenchRun run)
+            run.Complete(state, message);
+        programMacro = null;
+    }
+
+    private void Record(string report)
+    {
+        if (history.Count == 40)
+            history.Dequeue();
+        history.Enqueue($"{DateTime.Now:HH:mm:ss} · {report}");
+    }
+
+    private void ShowHistory()
+    {
+        using var dialog = new Form { Text = "本次会话运行记录", ClientSize = new Size(720, 335),
+            StartPosition = FormStartPosition.CenterParent, Font = Font, ShowInTaskbar = false };
+        dialog.Controls.Add(new TextBox { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true,
+            ScrollBars = ScrollBars.Vertical, Text = history.Count == 0 ? "还没有运行记录。" :
+                string.Join(Environment.NewLine, history.Reverse()) });
+        dialog.ShowDialog(this);
+    }
+
+    protected override bool ProcessCmdKey(ref Message message, Keys keyData)
+    {
+        if (macros.Visible && macros.HandleEditorKey(keyData))
+            return true;
+        if (macros.Visible && keyData == (Keys.Control | Keys.V) && !macros.EditingText)
+        {
+            macros.PasteClipboard();
+            return true;
+        }
+        return base.ProcessCmdKey(ref message, keyData);
+    }
 
     protected override void WndProc(ref Message message)
     {
         if (message.Msg == WindowsInput.HotkeyMessage)
         {
             int id = message.WParam.ToInt32();
-            if (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true)
+            if (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)
                 return;
         }
         base.WndProc(ref message);
@@ -139,14 +285,20 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (e.CloseReason == CloseReason.UserClosing && !macros.ConfirmDiscard())
+        if (e.CloseReason == CloseReason.UserClosing && (!macros.ConfirmDiscard() || !commands.ConfirmDiscard()))
             e.Cancel = true;
         base.OnFormClosing(e);
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        localServer?.Dispose();
+        localServer = null;
+        runs.Changed -= ObserveRun;
+        runs.Dispose();
         playback.Dispose();
+        triggers?.Dispose();
+        shortcutWindow.Dispose();
         quickShortcut.Unregister();
         macroShortcut.Unregister();
         if (foregroundHook != IntPtr.Zero)
@@ -156,21 +308,19 @@ internal sealed class MainForm : Form
 
     private void SendQuickText(Keys trigger)
     {
-        string text = quickText.Contents;
-        MacroStep[] steps = text.Length == 0 ? [] : [new MacroStep { Kind = ActionKind.Text, Text = text }];
-        Start(steps, trigger, pinFocus: true);
+        if (macros.Scratch is MacroRecipe scratch)
+            Start(scratch, trigger, previous: false, pinFocus: true);
+        else
+            SetStatus("请先在宏工作台粘贴临时文字。");
     }
 
-    private void RunMacro(Keys trigger) => Start(macros.Steps, trigger, pinFocus: false);
-
-    private void Start(MacroStep[] steps, Keys trigger, bool pinFocus)
+    private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false)
     {
         if (!Enabled)
             return;
 
-        bool restore = trigger == Keys.None;
-        InputTarget target = restore ? lastTarget : WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
-        playback.Start(target, restore ? Handle : IntPtr.Zero, trigger, steps, pinFocus);
+        InputTarget target = previous ? lastTarget : WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+        playback.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus);
     }
 
     private void RememberWindow(IntPtr window)
@@ -182,20 +332,12 @@ internal sealed class MainForm : Form
 
         lastTarget = target;
         targetLabel.Text = $"上一个窗口 · {WindowsInput.WindowTitle(window)}";
-        RefreshTargets();
     }
 
     private void SetStatus(string message)
     {
         status.Text = message;
-        RefreshTargets();
-    }
-
-    private void RefreshTargets()
-    {
-        bool ready = foregroundHook != IntPtr.Zero && lastTarget.Window != IntPtr.Zero && !playback.IsRunning;
-        quickText.SetTargetReady(ready);
-        macros.SetTargetReady(ready);
+        macros.SetRunning(playback.IsRunning);
     }
 
     private sealed class ShortcutBinding

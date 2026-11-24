@@ -40,7 +40,14 @@ internal readonly struct Hotkey
 
     internal static string KeyName(Keys key) => key >= Keys.D0 && key <= Keys.D9
         ? ((char)key).ToString()
-        : key.ToString();
+        : key switch
+        {
+            Keys.Enter => "Enter",
+            Keys.Back => "Backspace",
+            Keys.PageUp => "Page Up",
+            Keys.PageDown => "Page Down",
+            _ => key.ToString(),
+        };
 
     public override string ToString()
     {

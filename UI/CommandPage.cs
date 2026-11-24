@@ -1,0 +1,305 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace KeyboardTyper;
+
+internal sealed class CommandPage : UserControl
+{
+    private readonly CommandLibrary storage;
+    private readonly ListBox list = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "命令库" };
+    private readonly TextBox filter = new() { Dock = DockStyle.Fill, AccessibleName = "搜索命令" };
+    private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "命令名称" };
+    private readonly ComboBox driver = new() { Width = 145, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "执行方式" };
+    private readonly TextBox target = new() { Width = 240, MaxLength = 1024, AccessibleName = "执行目标" };
+    private readonly Label targetLabel = Theme.Label("目标");
+    private readonly NumericUpDown timeout = new() { Minimum = 1, Maximum = 600, Value = 30, Width = 60,
+        AccessibleName = "超时秒数" };
+    private readonly CheckBox allow = new() { Text = "允许本机程序预览和运行此命令", AutoSize = true };
+    private readonly TextBox script = Editor("命令内容");
+    private readonly TextBox output = Editor("运行输出");
+    private readonly Button execute = Theme.Button("直接执行", primary: true);
+    private readonly Button cancelRun = Theme.Button("取消执行");
+    private readonly Label hint = Theme.Label("");
+    private readonly Label interfaceTarget = Theme.Label("宏窗口未绑定");
+    private readonly Label runStatus = Theme.Label("运行输出");
+    private readonly CheckBox server = new() { Text = "启用本机 CLI / MCP", AutoSize = true };
+    private readonly List<CommandEntry> entries;
+    private CommandEntry draft = new();
+    private bool loading;
+    private bool dirty;
+    private WorkbenchRun? displayedRun;
+
+    internal event Action<string>? Report;
+    internal event Action<string, string>? FillRequested;
+    internal event Action<CommandEntry>? RunRequested;
+    internal event Action<bool>? InterfaceRequested;
+    internal event Action? BindRequested;
+    internal IReadOnlyList<CommandEntry> Saved => entries;
+
+    internal CommandPage(CommandLibrary? library = null)
+    {
+        storage = library ?? new CommandLibrary();
+        entries = storage.Load();
+        Dock = DockStyle.Fill;
+        foreach (CommandDriver type in Enum.GetValues(typeof(CommandDriver)))
+            driver.Items.Add(type switch
+            {
+                CommandDriver.FillOnly => "仅填入",
+                CommandDriver.PowerShell7 => "PowerShell 7",
+                CommandDriver.Cmd => "CMD",
+                CommandDriver.Wsl => "WSL",
+                CommandDriver.Ssh => "SSH",
+                CommandDriver.SqlServer => "SQL Server",
+                _ => type.ToString(),
+            });
+        output.ReadOnly = true;
+        output.BackColor = Color.White;
+        hint.ForeColor = interfaceTarget.ForeColor = Theme.Muted;
+        targetLabel.Margin = new Padding(6, 5, 5, 0);
+        target.Margin = new Padding(0, 2, 6, 0);
+        var newCommand = Theme.Button("＋ 新建片段");
+        var save = Theme.Button("保存");
+        var remove = Theme.Button("删除");
+        var preview = Theme.Button("预览");
+        var fill = Theme.Button("填入窗口");
+        var bind = Theme.Button("绑定上一个窗口");
+        interfaceTarget.Margin = new Padding(2, 6, 0, 0);
+        cancelRun.Enabled = false;
+
+        var libraryColumn = Theme.Stack(new Padding(12),
+            (Theme.Label("命令库", 12, true), SizeType.AutoSize, 0),
+            (Theme.Label("按名称或执行方式搜索"), SizeType.AutoSize, 0),
+            (filter, SizeType.AutoSize, 0), (list, SizeType.Percent, 100),
+            (Theme.Row(newCommand), SizeType.AutoSize, 0));
+        libraryColumn.BackColor = Color.White;
+        var interfaceRow = Theme.Row(server, bind, interfaceTarget);
+        server.Margin = new Padding(0, 7, 8, 0);
+        var editor = Theme.Stack(new Padding(15, 0, 0, 0),
+            (Theme.Label("名称", 10, true), SizeType.AutoSize, 0),
+            (name, SizeType.AutoSize, 0),
+            (Theme.Row(driver, targetLabel, target, Theme.Label("超时（秒）"), timeout), SizeType.AutoSize, 0),
+            (hint, SizeType.AutoSize, 0),
+            (allow, SizeType.AutoSize, 0),
+            (script, SizeType.Percent, 55),
+            (Theme.Row(save, remove, preview, fill, execute, cancelRun), SizeType.AutoSize, 0),
+            (runStatus, SizeType.AutoSize, 0),
+            (output, SizeType.Percent, 45),
+            (interfaceRow, SizeType.AutoSize, 0));
+        var columns = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        columns.Controls.Add(libraryColumn, 0, 0);
+        columns.Controls.Add(editor, 1, 0);
+        Controls.Add(columns);
+
+        filter.TextChanged += (_, _) => RefreshList();
+        list.SelectedIndexChanged += (_, _) =>
+        {
+            if (loading || list.SelectedItem is not CommandEntry selected || selected.Id == draft.Id)
+                return;
+            if (ConfirmDiscard())
+                LoadEntry(selected);
+            else
+                RefreshList();
+        };
+        newCommand.Click += (_, _) =>
+        {
+            if (ConfirmDiscard())
+            {
+                LoadEntry(new CommandEntry());
+                name.Focus();
+            }
+        };
+        name.TextChanged += (_, _) => MarkDirty();
+        script.TextChanged += (_, _) => MarkDirty();
+        target.TextChanged += (_, _) => MarkDirty();
+        timeout.ValueChanged += (_, _) => MarkDirty();
+        allow.CheckedChanged += (_, _) => MarkDirty();
+        driver.SelectedIndexChanged += (_, _) => { DescribeDriver(); MarkDirty(); };
+        save.Click += (_, _) => Save();
+        remove.Click += (_, _) => Remove();
+        preview.Click += (_, _) => Prepare(fillWindow: false);
+        fill.Click += (_, _) => Prepare(fillWindow: true);
+        execute.Click += (_, _) => RunRequested?.Invoke(CaptureEntry());
+        cancelRun.Click += (_, _) =>
+        {
+            displayedRun?.RequestCancel();
+            if (displayedRun is WorkbenchRun run)
+                DisplayRun(run);
+        };
+        server.CheckedChanged += (_, _) => InterfaceRequested?.Invoke(server.Checked);
+        bind.Click += (_, _) => BindRequested?.Invoke();
+        LoadEntry(entries.FirstOrDefault() ?? new CommandEntry());
+    }
+
+    private static TextBox Editor(string title) => new()
+    {
+        Dock = DockStyle.Fill, Multiline = true, AcceptsReturn = true, AcceptsTab = true, WordWrap = false,
+        ScrollBars = ScrollBars.Both, Font = new Font("Consolas", 11), AccessibleName = title,
+    };
+
+    private CommandEntry CaptureEntry() => new()
+    {
+        Id = draft.Id, Name = name.Text.Trim(), Script = script.Text, Driver = (CommandDriver)driver.SelectedIndex,
+        Destination = target.Enabled ? target.Text.Trim() : "", TimeoutSeconds = (int)timeout.Value,
+        AllowProgram = allow.Checked,
+    };
+
+    internal bool ConfirmDiscard() => !dirty || MessageBox.Show(this, "放弃当前未保存的命令修改？", "命令工作台",
+        MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+
+    internal void SetBoundWindow(string window) => interfaceTarget.Text = window;
+
+    internal void DisplayRun(WorkbenchRun run)
+    {
+        displayedRun = run;
+        cancelRun.Enabled = run.State == "running";
+        var result = run.Output;
+        runStatus.Text = $"运行输出 · {run.Name} · {StateLabel(run.State)}" +
+            (result?.ExitCode is int code ? $" · 退出码 {code}" : "") + (result?.Truncated == true ? " · 已截断" : "");
+        output.Text = result is null ? run.Message ?? "" :
+            string.Join(Environment.NewLine, new[] { result.Error, result.Stdout,
+                result.Stderr.Length == 0 ? null : "[stderr]" + Environment.NewLine + result.Stderr }
+                .Where(value => !string.IsNullOrEmpty(value)));
+        UpdateExecuteButton();
+    }
+
+    internal void ObserveRun(WorkbenchRun run)
+    {
+        if (ReferenceEquals(displayedRun, run) || run.Kind == "command" && run.ProgramVisible && displayedRun?.Active != true)
+            DisplayRun(run);
+    }
+
+    internal static string StateLabel(string state) => state switch
+    {
+        "running" => "运行中",
+        "cancelling" => "取消中",
+        "succeeded" => "已完成",
+        "cancelled" => "已取消",
+        "timed_out" => "超时",
+        _ => "执行失败",
+    };
+
+    private void MarkDirty()
+    {
+        if (!loading)
+            dirty = true;
+    }
+
+    private void LoadEntry(CommandEntry entry)
+    {
+        loading = true;
+        draft = entry;
+        name.Text = entry.Name;
+        script.Text = entry.Script;
+        target.Text = entry.Destination;
+        timeout.Value = entry.TimeoutSeconds;
+        allow.Checked = entry.AllowProgram;
+        driver.SelectedIndex = (int)entry.Driver;
+        DescribeDriver();
+        loading = false;
+        dirty = false;
+        RefreshList();
+        if (storage.ReadFailed)
+            hint.Text = "命令库读取失败，已保留磁盘上的文件。";
+    }
+
+    private void DescribeDriver()
+    {
+        var type = (CommandDriver)driver.SelectedIndex;
+        target.Enabled = type is CommandDriver.Wsl or CommandDriver.Ssh or CommandDriver.SQLite or CommandDriver.PostgreSQL or CommandDriver.SqlServer;
+        targetLabel.Visible = target.Visible = target.Enabled;
+        hint.Text = type switch
+        {
+            CommandDriver.Wsl => "目标填 WSL 发行版名称，留空使用默认发行版。",
+            CommandDriver.Ssh => "目标填 SSH 主机别名，使用 OpenSSH 已配置的非交互登录。",
+            CommandDriver.SQLite => "目标填已有的 SQLite 数据库绝对路径，使用 sqlite3.exe。",
+            CommandDriver.PostgreSQL => "目标填 psql 数据库名或连接配置，使用客户端凭据。",
+            CommandDriver.SqlServer => "目标填 SQL Server 实例，使用 sqlcmd 和 Windows 集成身份。",
+            _ => "用 {{变量}} 预览和填入单行片段。直接执行使用固定命令。",
+        };
+        UpdateExecuteButton();
+    }
+
+    private void UpdateExecuteButton() => execute.Enabled = driver.SelectedIndex > (int)CommandDriver.FillOnly &&
+        displayedRun?.Active != true;
+
+    private void RefreshList()
+    {
+        loading = true;
+        list.BeginUpdate();
+        list.Items.Clear();
+        string query = filter.Text.Trim();
+        list.Items.AddRange(entries.Where(entry => entry.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+            entry.Driver.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0).ToArray());
+        list.SelectedItem = entries.Find(entry => entry.Id == draft.Id);
+        list.EndUpdate();
+        loading = false;
+    }
+
+    private void Save()
+    {
+        var item = CaptureEntry();
+        if (item.Validate() is string error)
+        {
+            Report?.Invoke(error);
+            return;
+        }
+        var updated = entries.ToList();
+        int index = updated.FindIndex(entry => entry.Id == item.Id);
+        if (index >= 0)
+            updated[index] = item;
+        else
+            updated.Add(item);
+        if (Commit(updated))
+        {
+            LoadEntry(item);
+            Report?.Invoke("命令已保存。");
+        }
+    }
+
+    private void Remove()
+    {
+        if (!entries.Any(entry => entry.Id == draft.Id) ||
+            MessageBox.Show(this, "删除这个已保存的命令？", "命令工作台", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+        if (Commit(entries.Where(entry => entry.Id != draft.Id).ToList()))
+            LoadEntry(new CommandEntry());
+    }
+
+    private bool Commit(List<CommandEntry> updated)
+    {
+        if (!storage.Save(updated))
+        {
+            Report?.Invoke("保存失败，原命令库已保留。");
+            return false;
+        }
+        entries.Clear();
+        entries.AddRange(updated);
+        return true;
+    }
+
+    private void Prepare(bool fillWindow)
+    {
+        var item = CaptureEntry();
+        if (item.Validate() is string invalid)
+        {
+            Report?.Invoke(invalid);
+            return;
+        }
+        try
+        {
+            using var dialog = new CommandPreviewDialog(item, fillWindow);
+            if (dialog.ShowDialog(this) == DialogResult.OK && dialog.FillText is string text)
+                FillRequested?.Invoke(item.Name, text);
+        }
+        catch (FormatException error)
+        {
+            Report?.Invoke(error.Message);
+        }
+    }
+}

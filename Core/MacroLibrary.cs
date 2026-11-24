@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Security;
@@ -11,57 +10,72 @@ namespace KeyboardTyper;
 
 internal sealed class MacroLibrary
 {
-    private readonly string path = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "KeyboardTyper", "macros.v1");
-    private readonly DataContractJsonSerializer serializer = new(typeof(List<MacroRecipe>));
+    private readonly string directory;
+    private readonly DataContractJsonSerializer serializer = new(typeof(MacroWorkspace));
     private bool readFailed;
 
-    internal List<MacroRecipe> Load()
+    internal MacroLibrary(string? directory = null) => this.directory = directory ??
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeyboardTyper");
+
+    internal MacroWorkspace Load()
     {
         try
         {
-            if (!File.Exists(path))
-                return [];
+            string path = Path.Combine(directory, "macros.v2");
+            string legacyPath = Path.Combine(directory, "macros.v1");
+            MacroWorkspace workspace;
+            if (File.Exists(path))
+            {
+                workspace = Read<MacroWorkspace>(path, serializer);
+            }
+            else
+            {
+                var legacy = File.Exists(legacyPath)
+                    ? Read<List<MacroRecipe>>(legacyPath, new DataContractJsonSerializer(typeof(List<MacroRecipe>))) : null;
+                workspace = MacroWorkspace.Create(legacy);
+            }
 
-            byte[] payload = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
-            try
-            {
-                using var stream = new MemoryStream(payload);
-                var recipes = serializer.ReadObject(stream) as List<MacroRecipe>;
-                if (recipes is null || recipes.Exists(recipe => recipe is null || recipe.Id == Guid.Empty ||
-                    string.IsNullOrWhiteSpace(recipe.Name) || recipe.Steps is null ||
-                    recipe.Steps.Exists(step => step is null || !step.IsValid())) ||
-                    recipes.Select(recipe => recipe.Id).Distinct().Count() != recipes.Count)
-                {
-                    throw new SerializationException();
-                }
-                return recipes;
-            }
-            finally
-            {
-                Array.Clear(payload, 0, payload.Length);
-            }
+            return workspace.IsValid() ? workspace : throw new SerializationException();
         }
         catch (Exception error) when (IsStorageError(error))
         {
             readFailed = true;
-            return [];
+            return MacroWorkspace.Create();
         }
     }
 
     internal bool ReadFailed => readFailed;
 
-    internal bool TrySave(List<MacroRecipe> recipes)
+    internal static T Read<T>(string path, DataContractJsonSerializer format) where T : class
     {
-        if (readFailed)
+        byte[] payload = ProtectedData.Unprotect(File.ReadAllBytes(path), null, DataProtectionScope.CurrentUser);
+        try
+        {
+            using var stream = new MemoryStream(payload);
+            return format.ReadObject(stream) as T ?? throw new SerializationException();
+        }
+        finally
+        {
+            Array.Clear(payload, 0, payload.Length);
+        }
+    }
+
+    internal bool TrySave(MacroWorkspace workspace)
+    {
+        if (readFailed || !workspace.IsValid())
             return false;
 
-        string temporary = path + ".tmp";
+        return Write(Path.Combine(directory, "macros.v2"), serializer, workspace);
+    }
+
+    internal static bool Write(string path, DataContractJsonSerializer format, object value)
+    {
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             using var stream = new MemoryStream();
-            serializer.WriteObject(stream, recipes);
+            format.WriteObject(stream, value);
             byte[] payload = stream.ToArray();
             try
             {
@@ -91,6 +105,6 @@ internal sealed class MacroLibrary
         }
     }
 
-    private static bool IsStorageError(Exception error) => error is IOException or UnauthorizedAccessException
+    internal static bool IsStorageError(Exception error) => error is IOException or UnauthorizedAccessException
         or SerializationException or CryptographicException or SecurityException;
 }
