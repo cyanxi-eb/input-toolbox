@@ -49,7 +49,7 @@ internal sealed class ServerDialog : Form
             (list, SizeType.Percent, 100),
             (Theme.Row(newServer, removeServer), SizeType.AutoSize, 0));
 
-        var form = Theme.Stack(new Padding(16, 0, 0, 0),
+        var form = Theme.Stack(new Padding(16, 0, 0, 12),
             (Theme.Label("名称", 10, true), SizeType.AutoSize, 0),
             (name, SizeType.AutoSize, 0),
             (Theme.Label("主机地址"), SizeType.AutoSize, 0),

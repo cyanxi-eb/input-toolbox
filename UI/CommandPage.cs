@@ -109,7 +109,7 @@ internal sealed class CommandPage : UserControl
             (Theme.Row(save, remove, preview, fill, execute, cancelRun), SizeType.AutoSize, 0),
             (runStatus, SizeType.AutoSize, 0),
             (output, SizeType.Percent, 45),
-            (interfaceRow, SizeType.AutoSize, 0));
+            (interfaceRow, SizeType.Absolute, 40));
         var columns = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
