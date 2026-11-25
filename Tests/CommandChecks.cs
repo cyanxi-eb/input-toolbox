@@ -67,6 +67,45 @@ internal static class CommandChecks
         }
     }
 
+    internal static ServerProfile CheckServers()
+    {
+        var local = new ServerProfile
+        {
+            Name = "A2 主机", Host = "192.0.2.10", User = "root", Password = "example-pass", Note = "Kylin V10 生产机",
+        };
+        Require(local.Validate() is null, "A valid server was rejected.");
+        Require(new ServerProfile { Name = "坏地址", Host = "192.0.2.10 -oProxyCommand=x", User = "root" }.Validate() is not null,
+            "A host containing shell syntax was accepted.");
+        Require(new ServerProfile { Name = "", Host = "192.0.2.10", User = "root" }.Validate() is not null,
+            "A nameless server was accepted.");
+
+        var folder = Path.Combine(Path.GetTempPath(), $"InputToolbox-servers-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var jump = new ServerProfile { Name = "跳板机", Host = "198.51.100.20", Port = 2222, User = "dev_ai", Password = "example-pass" };
+            Require(new ServerLibrary(folder).Save([local, jump]), "Could not store servers.");
+            var loaded = new ServerLibrary(folder).Load();
+            Require(loaded.Count == 2 && loaded[1].Port == 2222 && loaded[1].Password == "example-pass" && loaded[0].Note.Contains("Kylin"),
+                "Stored servers did not round-trip.");
+
+            var entry = new CommandEntry { Name = "ssh", Driver = CommandDriver.Cmd, Script = "hostname", ServerId = local.Id };
+            Require(entry.ValidateExecution() is not null, "A server-bound command ran through a local driver.");
+            entry.Driver = CommandDriver.Ssh;
+            Require(entry.ValidateExecution() is null, $"A server-bound SSH command was rejected: {entry.ValidateExecution()}");
+            var commands = new CommandLibrary(folder);
+            Require(commands.Save([entry]) && new CommandLibrary(folder).Load().Single().ServerId == local.Id,
+                "The command lost its server binding.");
+        }
+        finally
+        {
+            foreach (string file in new[] { "servers.v1", "commands.v1" })
+                File.Delete(Path.Combine(folder, file));
+            Directory.Delete(folder);
+        }
+        return local;
+    }
+
     internal static void CheckHost(string toolPath, string? screenshot)
     {
         var folder = Path.Combine(Path.GetTempPath(), $"InputToolbox-control-{Guid.NewGuid():N}");
@@ -85,13 +124,16 @@ internal static class CommandChecks
             {
                 Name = "接口宏", Steps = [new MacroStep { Kind = ActionKind.Wait, Units = 12000 }], AllowProgram = true,
             };
-            Require(commands.Save([allowed, denied, template]) && macros.TrySave(MacroWorkspace.Create([macro])), "Could not seed control test.");
+            var servers = new ServerLibrary(folder);
+            Require(commands.Save([allowed, denied, template]) && macros.TrySave(MacroWorkspace.Create([macro])) &&
+                servers.Save([CheckServers()]), "Could not seed control test.");
             string jsonFile = Path.Combine(folder, "macro.json");
             File.WriteAllText(jsonFile, MacroCode.Write(macro));
 
             Application.EnableVisualStyles();
             const BindingFlags privateInstance = BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
-            using var window = new MainForm(watchDesktop: false, library: macros, commandLibrary: commands)
+            using var window = new MainForm(watchDesktop: false, library: macros, commandLibrary: commands,
+                serverLibrary: servers)
             {
                 ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000),
             };
@@ -145,7 +187,7 @@ internal static class CommandChecks
         }
         finally
         {
-            foreach (string file in new[] { "macros.v2", "commands.v1", "macro.json" })
+            foreach (string file in new[] { "macros.v2", "commands.v1", "servers.v1", "macro.json" })
                 File.Delete(Path.Combine(folder, file));
             Directory.Delete(folder);
         }

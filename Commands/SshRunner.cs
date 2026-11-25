@@ -1,0 +1,113 @@
+using System;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using Renci.SshNet;
+using Renci.SshNet.Common;
+
+namespace KeyboardTyper;
+
+// Runs a saved command on a bound server through an interactive SSH session.
+internal static class SshRunner
+{
+    private const int OutputLimit = 65536;
+
+    internal static Task<CommandResult> Execute(ServerProfile server, CommandEntry command, CancellationToken cancellation) =>
+        Task.Run(() =>
+        {
+            if (cancellation.IsCancellationRequested)
+                return new CommandResult { State = "cancelled" };
+            try
+            {
+                using var client = new SshClient(Connect(server));
+                client.Connect();
+                using var scope = cancellation.Register(() => { try { client.Disconnect(); } catch (ObjectDisposedException) { } });
+                using var remote = client.CreateCommand(Wrap(command.Script));
+                remote.CommandTimeout = TimeSpan.FromSeconds(Math.Max(5, command.TimeoutSeconds));
+                remote.Execute();
+                string stdout = Limit(remote.Result);
+                string stderr = Limit(remote.Error);
+                int status = remote.ExitStatus ?? -1;
+                return new CommandResult
+                {
+                    State = cancellation.IsCancellationRequested ? "cancelled" : status == 0 ? "succeeded" : "failed",
+                    ExitCode = status < 0 ? null : status,
+                    Stdout = stdout, Stderr = stderr,
+                    Truncated = remote.Result.Length > OutputLimit || remote.Error.Length > OutputLimit,
+                };
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+            {
+                return new CommandResult { State = "cancelled" };
+            }
+            catch (SshOperationTimeoutException)
+            {
+                return new CommandResult { State = cancellation.IsCancellationRequested ? "cancelled" : "timed_out", Error = "远程命令执行超时。" };
+            }
+            catch (SshAuthenticationException)
+            {
+                return new CommandResult { Error = $"服务器拒绝了 {server.User} 的登录，请检查用户名、密码或 SSH 认证方式。" };
+            }
+            catch (SshConnectionException error)
+            {
+                return new CommandResult { Error = $"无法连接服务器：{error.Message}" };
+            }
+            catch (System.Net.Sockets.SocketException error)
+            {
+                return new CommandResult { Error = $"无法连接服务器：{error.Message}" };
+            }
+            catch (Exception error) when (error is SshException or InvalidOperationException or ObjectDisposedException)
+            {
+                return new CommandResult { Error = "SSH 会话失败：" + error.Message };
+            }
+        }, cancellation);
+
+    internal static string? Probe(ServerProfile server, out string output)
+    {
+        output = "";
+        if (server.Validate() is string invalid)
+            return invalid;
+        try
+        {
+            using var client = new SshClient(Connect(server));
+            client.Connect();
+            using var remote = client.CreateCommand("hostname; uname -sr; id -un");
+            remote.CommandTimeout = TimeSpan.FromSeconds(20);
+            output = remote.Execute() + remote.Error;
+            return client.IsConnected ? null : "连接已断开。";
+        }
+        catch (SshAuthenticationException)
+        {
+            return "服务器拒绝登录，请检查用户名和密码。";
+        }
+        catch (SshConnectionException error)
+        {
+            return "无法连接：" + error.Message;
+        }
+        catch (SshOperationTimeoutException)
+        {
+            return "连接超时。";
+        }
+        catch (System.Net.Sockets.SocketException error)
+        {
+            return "无法连接：" + error.Message;
+        }
+        catch (Exception error) when (error is SshException or InvalidOperationException or ObjectDisposedException)
+        {
+            return "SSH 失败：" + error.Message;
+        }
+    }
+
+    private static ConnectionInfo Connect(ServerProfile server) => new(server.Host, server.Port, server.User,
+        new PasswordAuthenticationMethod(server.User, server.Password))
+    {
+        Timeout = TimeSpan.FromSeconds(15),
+        Encoding = new UTF8Encoding(false),
+    };
+
+    // The script is fed through a quoted heredoc so quoting, pipes and newlines survive remote shells.
+    private static string Wrap(string script) => "bash -s <<'INPUT_TOOLBOX_END'\n" +
+        script.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n') + "\nINPUT_TOOLBOX_END";
+
+    private static string Limit(string text) => text.Length <= OutputLimit ? text : text.Substring(0, OutputLimit);
+}

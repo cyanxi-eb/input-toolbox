@@ -58,6 +58,7 @@ internal sealed class RunLedger : IDisposable
 {
     private readonly List<WorkbenchRun> runs = [];
     internal event Action<WorkbenchRun>? Changed;
+    internal Func<Guid, ServerProfile?>? Servers { get; set; }
     internal bool CommandsBusy => runs.Count(run => run.Active && run.Kind == "command") >= 4;
 
     internal WorkbenchRun Add(string name, string kind, bool programVisible)
@@ -76,7 +77,18 @@ internal sealed class RunLedger : IDisposable
         using var cancel = new CancellationTokenSource();
         run.Cancel = cancel.Cancel;
         Changed?.Invoke(run);
-        var result = await CommandRunner.Execute(command, cancel.Token);
+        ServerProfile? server = null;
+        if (command.ServerId != Guid.Empty)
+        {
+            server = Servers?.Invoke(command.ServerId);
+            if (server is null)
+            {
+                run.Complete("failed", "找不到命令绑定的服务器，请在命令工作台重新选择。");
+                Changed?.Invoke(run);
+                return;
+            }
+        }
+        var result = await CommandRunner.Execute(command, cancel.Token, server);
         run.Complete(result.State, result.Error, result);
         Changed?.Invoke(run);
     }

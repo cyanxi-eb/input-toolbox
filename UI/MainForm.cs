@@ -29,10 +29,12 @@ internal sealed class MainForm : Form
     private InputTarget programTarget;
     private IntPtr foregroundHook;
 
-    internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null)
+    internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null,
+        ServerLibrary? serverLibrary = null)
     {
         macros = new MacroPage(library) { Dock = DockStyle.Fill };
-        commands = new CommandPage(commandLibrary) { Visible = false };
+        commands = new CommandPage(commandLibrary, serverLibrary) { Visible = false };
+        runs.Servers = commands.FindServer;
         control = new ControlService(() => commands.Saved, () => macros.SavedSchemes, runs, StartProgramMacro);
         Text = "输入工具箱";
         StartPosition = FormStartPosition.CenterScreen;

@@ -25,13 +25,19 @@ internal static class CommandRunner
     private static readonly Encoding Utf8 = new UTF8Encoding(false);
     private const int OutputLimit = 65536;
 
-    internal static Task<CommandResult> Execute(CommandEntry command, CancellationToken cancellation) =>
-        Task.Run(() => ExecuteCore(command, cancellation));
+    internal static Task<CommandResult> Execute(CommandEntry command, CancellationToken cancellation,
+        ServerProfile? server = null) =>
+        Task.Run(() => ExecuteCore(command, cancellation, server));
 
-    private static async Task<CommandResult> ExecuteCore(CommandEntry command, CancellationToken cancellation)
+    private static async Task<CommandResult> ExecuteCore(CommandEntry command, CancellationToken cancellation,
+        ServerProfile? server)
     {
         if (command.ValidateExecution() is string invalid)
             return new CommandResult { Error = invalid };
+        if (command.Driver == CommandDriver.Ssh && server is not null)
+            return await SshRunner.Execute(server, command, cancellation).ConfigureAwait(false);
+        if (command.Driver == CommandDriver.Ssh && command.ServerId != Guid.Empty)
+            return new CommandResult { Error = "绑定的服务器已不存在，请重新选择服务器。" };
         if (cancellation.IsCancellationRequested)
             return new CommandResult { State = "cancelled" };
 

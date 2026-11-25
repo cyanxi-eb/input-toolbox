@@ -9,7 +9,11 @@ namespace KeyboardTyper;
 internal sealed class CommandPage : UserControl
 {
     private readonly CommandLibrary storage;
+    private readonly ServerLibrary serverStorage;
+    private readonly List<ServerProfile> serverList;
     private readonly ListBox list = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "命令库" };
+    private readonly ComboBox servers = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList,
+        AccessibleName = "服务器方案" };
     private readonly TextBox filter = new() { Dock = DockStyle.Fill, AccessibleName = "搜索命令" };
     private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "命令名称" };
     private readonly ComboBox driver = new() { Width = 145, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "执行方式" };
@@ -29,6 +33,7 @@ internal sealed class CommandPage : UserControl
     private readonly List<CommandEntry> entries;
     private CommandEntry draft = new();
     private bool loading;
+    private bool selectingServer;
     private bool dirty;
     private WorkbenchRun? displayedRun;
 
@@ -39,10 +44,12 @@ internal sealed class CommandPage : UserControl
     internal event Action? BindRequested;
     internal IReadOnlyList<CommandEntry> Saved => entries;
 
-    internal CommandPage(CommandLibrary? library = null)
+    internal CommandPage(CommandLibrary? library = null, ServerLibrary? serverLibrary = null)
     {
         storage = library ?? new CommandLibrary();
+        serverStorage = serverLibrary ?? new ServerLibrary();
         entries = storage.Load();
+        serverList = serverStorage.Load();
         Dock = DockStyle.Fill;
         foreach (CommandDriver type in Enum.GetValues(typeof(CommandDriver)))
             driver.Items.Add(type switch
@@ -66,11 +73,16 @@ internal sealed class CommandPage : UserControl
         var preview = Theme.Button("预览");
         var fill = Theme.Button("填入窗口");
         var bind = Theme.Button("绑定上一个窗口");
+        var manage = Theme.Button("管理服务器");
         interfaceTarget.Margin = new Padding(2, 6, 0, 0);
         cancelRun.Enabled = false;
+        RefreshServers();
 
         var libraryColumn = Theme.Stack(new Padding(12),
             (Theme.Label("命令库", 12, true), SizeType.AutoSize, 0),
+            (Theme.Label("服务器方案"), SizeType.AutoSize, 0),
+            (servers, SizeType.AutoSize, 0),
+            (Theme.Row(manage), SizeType.AutoSize, 0),
             (Theme.Label("按名称或执行方式搜索"), SizeType.AutoSize, 0),
             (filter, SizeType.AutoSize, 0), (list, SizeType.Percent, 100),
             (Theme.Row(newCommand), SizeType.AutoSize, 0));
@@ -96,6 +108,14 @@ internal sealed class CommandPage : UserControl
         Controls.Add(columns);
 
         filter.TextChanged += (_, _) => RefreshList();
+        servers.SelectedIndexChanged += (_, _) =>
+        {
+            if (selectingServer)
+                return;
+            DescribeDriver();
+            RefreshList();
+            MarkDirty();
+        };
         list.SelectedIndexChanged += (_, _) =>
         {
             if (loading || list.SelectedItem is not CommandEntry selected || selected.Id == draft.Id)
@@ -109,10 +129,17 @@ internal sealed class CommandPage : UserControl
         {
             if (ConfirmDiscard())
             {
-                LoadEntry(new CommandEntry());
+                var fresh = new CommandEntry();
+                if (SelectedServerId != Guid.Empty)
+                {
+                    fresh.ServerId = SelectedServerId;
+                    fresh.Driver = CommandDriver.Ssh;
+                }
+                LoadEntry(fresh);
                 name.Focus();
             }
         };
+        manage.Click += (_, _) => ManageServers();
         name.TextChanged += (_, _) => MarkDirty();
         script.TextChanged += (_, _) => MarkDirty();
         target.TextChanged += (_, _) => MarkDirty();
@@ -141,12 +168,48 @@ internal sealed class CommandPage : UserControl
         ScrollBars = ScrollBars.Both, Font = new Font("Consolas", 11), AccessibleName = title,
     };
 
-    private CommandEntry CaptureEntry() => new()
+    private Guid SelectedServerId => servers.SelectedIndex <= 0 ? Guid.Empty : serverList[servers.SelectedIndex - 1].Id;
+
+    internal ServerProfile? FindServer(Guid id) => id == Guid.Empty ? null : serverList.Find(item => item.Id == id);
+
+    private void RefreshServers()
     {
-        Id = draft.Id, Name = name.Text.Trim(), Script = script.Text, Driver = (CommandDriver)driver.SelectedIndex,
-        Destination = target.Enabled ? target.Text.Trim() : "", TimeoutSeconds = (int)timeout.Value,
-        AllowProgram = allow.Checked,
-    };
+        Guid keep = servers.SelectedIndex >= 0 && servers.SelectedIndex <= serverList.Count ? SelectedServerId : Guid.Empty;
+        selectingServer = true;
+        servers.BeginUpdate();
+        servers.Items.Clear();
+        servers.Items.Add("本机 / 通用命令");
+        foreach (var profile in serverList)
+            servers.Items.Add(profile.ToString());
+        int index = serverList.FindIndex(item => item.Id == keep);
+        servers.SelectedIndex = keep != Guid.Empty && index >= 0 ? index + 1 : 0;
+        servers.EndUpdate();
+        selectingServer = false;
+    }
+
+    private void ManageServers()
+    {
+        using var dialog = new ServerDialog(serverStorage, serverList);
+        dialog.ShowDialog(this);
+        serverList.Clear();
+        serverList.AddRange(dialog.Servers);
+        RefreshServers();
+        RefreshList();
+        DescribeDriver();
+        Report?.Invoke("服务器方案已更新。");
+    }
+
+    private CommandEntry CaptureEntry()
+    {
+        Guid scope = SelectedServerId;
+        return new CommandEntry
+        {
+            Id = draft.Id, Name = name.Text.Trim(), Script = script.Text,
+            Driver = scope != Guid.Empty ? CommandDriver.Ssh : (CommandDriver)driver.SelectedIndex,
+            Destination = scope == Guid.Empty && target.Enabled ? target.Text.Trim() : "",
+            TimeoutSeconds = (int)timeout.Value, AllowProgram = allow.Checked, ServerId = scope,
+        };
+    }
 
     internal bool ConfirmDiscard() => !dirty || MessageBox.Show(this, "放弃当前未保存的命令修改？", "命令工作台",
         MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
@@ -199,23 +262,33 @@ internal sealed class CommandPage : UserControl
         timeout.Value = entry.TimeoutSeconds;
         allow.Checked = entry.AllowProgram;
         driver.SelectedIndex = (int)entry.Driver;
+        selectingServer = true;
+        int index = serverList.FindIndex(item => item.Id == entry.ServerId);
+        servers.SelectedIndex = index >= 0 ? index + 1 : 0;
+        selectingServer = false;
         DescribeDriver();
         loading = false;
         dirty = false;
         RefreshList();
         if (storage.ReadFailed)
             hint.Text = "命令库读取失败，已保留磁盘上的文件。";
+        else if (serverStorage.ReadFailed)
+            hint.Text = "服务器方案读取失败，已保留磁盘上的文件。";
     }
 
     private void DescribeDriver()
     {
         var type = (CommandDriver)driver.SelectedIndex;
-        target.Enabled = type is CommandDriver.Wsl or CommandDriver.Ssh or CommandDriver.SQLite or CommandDriver.PostgreSQL or CommandDriver.SqlServer;
+        var profile = FindServer(SelectedServerId);
+        bool bound = profile is not null;
+        driver.Enabled = !bound;
+        target.Enabled = !bound && type is CommandDriver.Wsl or CommandDriver.Ssh or CommandDriver.SQLite or
+            CommandDriver.PostgreSQL or CommandDriver.SqlServer;
         targetLabel.Visible = target.Visible = target.Enabled;
-        hint.Text = type switch
+        hint.Text = bound ? $"通过「{profile!.Name}」({profile.User}@{profile.Host}) 的 SSH 执行，目标栏不使用。" : type switch
         {
             CommandDriver.Wsl => "目标填 WSL 发行版名称，留空使用默认发行版。",
-            CommandDriver.Ssh => "目标填 SSH 主机别名，使用 OpenSSH 已配置的非交互登录。",
+            CommandDriver.Ssh => "目标填 SSH 主机别名，使用 OpenSSH 已配置的非交互登录；或在上方选择服务器方案。",
             CommandDriver.SQLite => "目标填已有的 SQLite 数据库绝对路径，使用 sqlite3.exe。",
             CommandDriver.PostgreSQL => "目标填 psql 数据库名或连接配置，使用客户端凭据。",
             CommandDriver.SqlServer => "目标填 SQL Server 实例，使用 sqlcmd 和 Windows 集成身份。",
@@ -224,8 +297,8 @@ internal sealed class CommandPage : UserControl
         UpdateExecuteButton();
     }
 
-    private void UpdateExecuteButton() => execute.Enabled = driver.SelectedIndex > (int)CommandDriver.FillOnly &&
-        displayedRun?.Active != true;
+    private void UpdateExecuteButton() => execute.Enabled = (driver.SelectedIndex > (int)CommandDriver.FillOnly ||
+        SelectedServerId != Guid.Empty) && displayedRun?.Active != true;
 
     private void RefreshList()
     {
@@ -233,8 +306,10 @@ internal sealed class CommandPage : UserControl
         list.BeginUpdate();
         list.Items.Clear();
         string query = filter.Text.Trim();
-        list.Items.AddRange(entries.Where(entry => entry.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
-            entry.Driver.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0).ToArray());
+        Guid scope = SelectedServerId;
+        list.Items.AddRange(entries.Where(entry => entry.ServerId == scope &&
+            (entry.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+                entry.Driver.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)).ToArray());
         list.SelectedItem = entries.Find(entry => entry.Id == draft.Id);
         list.EndUpdate();
         loading = false;
@@ -257,7 +332,9 @@ internal sealed class CommandPage : UserControl
         if (Commit(updated))
         {
             LoadEntry(item);
-            Report?.Invoke("命令已保存。");
+            Report?.Invoke(FindServer(item.ServerId) is ServerProfile profile
+                ? $"命令已保存到「{profile.Name}」。"
+                : "命令已保存。");
         }
     }
 

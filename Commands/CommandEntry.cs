@@ -22,6 +22,7 @@ internal sealed class CommandEntry
     [DataMember] internal string Destination { get; set; } = "";
     [DataMember] internal int TimeoutSeconds { get; set; } = 30;
     [DataMember] internal bool AllowProgram { get; set; }
+    [DataMember] internal Guid ServerId { get; set; }
 
     public override string ToString() => Name;
     internal string[] Parameters => Placeholder.Matches(Script).Cast<Match>()
@@ -53,7 +54,10 @@ internal sealed class CommandEntry
             return "SQLite 执行需要已有的本地数据库文件。";
         if (Driver is CommandDriver.PostgreSQL or CommandDriver.SqlServer && string.IsNullOrWhiteSpace(Destination))
             return "请输入数据库连接目标。";
-        if (Driver == CommandDriver.Ssh && !Regex.IsMatch(Destination, @"\A[A-Za-z0-9][A-Za-z0-9@_.-]{0,254}\z"))
+        if (ServerId != Guid.Empty && Driver != CommandDriver.Ssh)
+            return "绑定服务器后执行方式需要是 SSH。";
+        if (Driver == CommandDriver.Ssh && ServerId == Guid.Empty &&
+            !Regex.IsMatch(Destination, @"\A[A-Za-z0-9][A-Za-z0-9@_.-]{0,254}\z"))
             return "SSH 目标需要主机名或已配置的 SSH 别名。";
         if (Driver == CommandDriver.Wsl && Destination.StartsWith("-", StringComparison.Ordinal))
             return "WSL 发行版名称不能以短横线开头。";
