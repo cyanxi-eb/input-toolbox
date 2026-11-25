@@ -107,6 +107,21 @@ internal static class CommandChecks
             }
             Require(run.Active && output.Text.Contains("line-3"),
                 $"Live output did not appear while the run was still active: {output.Text}");
+
+            bool asked = false;
+            run.Cancel = () => asked = true;
+            var cancelButton = Descendants(page).OfType<Button>().Single(item => item.Text == "取消执行");
+            cancelButton.PerformClick();
+            Require(asked && run.State == "cancelling",
+                $"The cancel button did not ask the run to stop: state={run.State} asked={asked}");
+            Application.DoEvents();
+            Require(CommandPage.StateLabel(run.State) == "取消中", "A cancelling run was not labelled 取消中.");
+
+            run.Complete("cancelled", null, new CommandResult { State = "cancelled", Stdout = "partial-output" });
+            page.DisplayRun(run);
+            Require(!run.Active && output.Text.Contains("partial-output") && !output.Text.Contains("line-"),
+                $"The cancelled run did not show its partial output: {output.Text}");
+
             run.Complete("succeeded", null, new CommandResult { State = "succeeded", ExitCode = 0, Stdout = "final-output" });
             page.DisplayRun(run);
             Require(output.Text.Contains("final-output") && !output.Text.Contains("line-"),
