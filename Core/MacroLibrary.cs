@@ -10,19 +10,23 @@ namespace KeyboardTyper;
 
 internal sealed class MacroLibrary
 {
-    private readonly string directory;
+    private readonly WorkspaceStorage workspaceStorage;
     private readonly DataContractJsonSerializer serializer = new(typeof(MacroWorkspace));
     private bool readFailed;
 
-    internal MacroLibrary(string? directory = null) => this.directory = directory ??
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "KeyboardTyper");
+    internal MacroLibrary(string? directory = null) => workspaceStorage = new WorkspaceStorage(directory);
+
+    internal string DirectoryPath => workspaceStorage.DirectoryPath;
 
     internal MacroWorkspace Load()
     {
         try
         {
-            string path = Path.Combine(directory, "macros.v2");
-            string legacyPath = Path.Combine(directory, "macros.v1");
+            if (workspaceStorage.Load() is WorkspaceData combined)
+                return combined.Macros;
+
+            string path = Path.Combine(DirectoryPath, "macros.v2");
+            string legacyPath = Path.Combine(DirectoryPath, "macros.v1");
             MacroWorkspace workspace;
             if (File.Exists(path))
             {
@@ -65,38 +69,54 @@ internal sealed class MacroLibrary
         if (readFailed || !workspace.IsValid())
             return false;
 
-        return Write(Path.Combine(directory, "macros.v2"), serializer, workspace);
+        return workspaceStorage.Update(data => data.Macros = workspace) ??
+            Write(Path.Combine(DirectoryPath, "macros.v2"), serializer, workspace);
     }
 
     internal static bool Write(string path, DataContractJsonSerializer format, object value)
+    {
+        try
+        {
+            WriteAtomically(path, destination =>
+            {
+                using var stream = new MemoryStream();
+                format.WriteObject(stream, value);
+                byte[] payload = stream.ToArray();
+                try
+                {
+                    byte[] protectedPayload = ProtectedData.Protect(payload, null, DataProtectionScope.CurrentUser);
+                    destination.Write(protectedPayload, 0, protectedPayload.Length);
+                }
+                finally
+                {
+                    Array.Clear(payload, 0, payload.Length);
+                    Array.Clear(stream.GetBuffer(), 0, (int)stream.Length);
+                }
+            });
+            return true;
+        }
+        catch (Exception error) when (IsStorageError(error))
+        {
+            return false;
+        }
+    }
+
+    internal static void WriteAtomically(string path, Action<Stream> write)
     {
         string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
-            using var stream = new MemoryStream();
-            format.WriteObject(stream, value);
-            byte[] payload = stream.ToArray();
-            try
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                byte[] protectedPayload = ProtectedData.Protect(payload, null, DataProtectionScope.CurrentUser);
-                File.WriteAllBytes(temporary, protectedPayload);
-            }
-            finally
-            {
-                Array.Clear(payload, 0, payload.Length);
-                Array.Clear(stream.GetBuffer(), 0, (int)stream.Length);
+                write(stream);
+                stream.Flush(flushToDisk: true);
             }
 
             if (File.Exists(path))
                 File.Replace(temporary, path, null);
             else
                 File.Move(temporary, path);
-            return true;
-        }
-        catch (Exception error) when (IsStorageError(error))
-        {
-            return false;
         }
         finally
         {

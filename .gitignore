@@ -3,3 +3,5 @@ obj/
 dist/
 .vs/
 *.user
+*.inputtoolbox.json
+*.inputtoolbox.json.*.tmp

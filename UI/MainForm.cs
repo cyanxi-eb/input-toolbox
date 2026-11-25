@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,6 +13,7 @@ internal sealed class MainForm : Form
 {
     private readonly MacroPage macros;
     private readonly CommandPage commands;
+    private readonly WorkspaceStorage workspaceStorage;
     private readonly Playback playback = new();
     private readonly RunLedger runs = new();
     private readonly ControlService control;
@@ -32,6 +34,10 @@ internal sealed class MainForm : Form
     internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null,
         ServerLibrary? serverLibrary = null)
     {
+        library ??= new MacroLibrary();
+        workspaceStorage = new WorkspaceStorage(library.DirectoryPath);
+        commandLibrary ??= new CommandLibrary(library.DirectoryPath);
+        serverLibrary ??= new ServerLibrary(library.DirectoryPath);
         macros = new MacroPage(library) { Dock = DockStyle.Fill };
         commands = new CommandPage(commandLibrary, serverLibrary) { Visible = false };
         runs.Servers = commands.FindServer;
@@ -49,7 +55,13 @@ internal sealed class MainForm : Form
         title.Margin = new Padding(0, 0, 20, 10);
         var macroTab = Theme.Button("宏工作台");
         var commandTab = Theme.Button("命令工作台");
-        var header = Theme.Row(title, macroTab, commandTab);
+        var dataButton = Theme.Button("数据 ▾");
+        var dataMenu = new ContextMenuStrip();
+        dataMenu.Items.Add("导入数据…", null, (_, _) => ImportData());
+        dataMenu.Items.Add("导出数据…", null, (_, _) => ExportData());
+        dataButton.Click += (_, _) => dataMenu.Show(dataButton, new Point(0, dataButton.Height));
+        dataButton.Disposed += (_, _) => dataMenu.Dispose();
+        var header = Theme.Row(title, macroTab, commandTab, dataButton);
         var workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         workspace.Controls.AddRange([macros, commands]);
         void ShowCommands(bool show)
@@ -126,6 +138,82 @@ internal sealed class MainForm : Form
                 if (foregroundHook == IntPtr.Zero)
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
             };
+        }
+    }
+
+    private WorkspaceData SavedData() => new()
+    {
+        Macros = macros.SavedWorkspace, Commands = commands.Saved.ToList(), Servers = commands.SavedServers.ToList(),
+    };
+
+    private bool CanTransferData()
+    {
+        if (!macros.LoadFailed && !commands.LoadFailed)
+            return true;
+        SetStatus("本机数据读取失败，已保留原文件。");
+        return false;
+    }
+
+    private const string DataFilter = "输入工具箱数据 (*.inputtoolbox.json)|*.inputtoolbox.json|JSON 文件 (*.json)|*.json";
+
+    private void ExportData()
+    {
+        if (!CanTransferData())
+            return;
+        using var dialog = new SaveFileDialog
+        {
+            Title = "导出已保存的数据（JSON 可直接读取）", Filter = DataFilter,
+            FileName = "InputToolbox.inputtoolbox.json", DefaultExt = "inputtoolbox.json",
+            AddExtension = true, SupportMultiDottedExtensions = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+        try
+        {
+            WorkspaceArchive.Export(dialog.FileName, SavedData());
+            SetStatus("数据已导出，SSH 密码留在本机。");
+        }
+        catch (Exception error) when (MacroLibrary.IsStorageError(error) || error is FormatException)
+        {
+            SetStatus("导出失败，请检查保存位置是否可写。");
+        }
+    }
+
+    private void ImportData()
+    {
+        if (!CanTransferData())
+            return;
+        using var dialog = new OpenFileDialog
+        {
+            Title = "导入数据", Filter = DataFilter, SupportMultiDottedExtensions = true,
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+            return;
+        try
+        {
+            var merged = WorkspaceArchive.Merge(SavedData(), WorkspaceArchive.Import(dialog.FileName));
+            if (merged.Schemes + merged.Macros + merged.Commands + merged.Servers == 0)
+            {
+                SetStatus("没有需要导入的新条目。");
+                return;
+            }
+            if (!workspaceStorage.Save(merged.Data))
+            {
+                SetStatus("导入失败，原数据已保留。");
+                return;
+            }
+            macros.ApplyImportedData(merged.Data.Macros);
+            commands.ApplyImportedData(merged.Data.Commands, merged.Data.Servers);
+            SetStatus($"已导入：{merged.Schemes} 个宏方案、{merged.Macros} 个宏、" +
+                $"{merged.Commands} 条命令、{merged.Servers} 个服务器方案。");
+        }
+        catch (FormatException error)
+        {
+            SetStatus(error.Message);
+        }
+        catch (Exception error) when (MacroLibrary.IsStorageError(error))
+        {
+            SetStatus("无法读取导入文件，原数据已保留。");
         }
     }
 

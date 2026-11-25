@@ -81,19 +81,22 @@ internal sealed class CommandEntry
 internal sealed class CommandLibrary
 {
     private readonly string path;
+    private readonly WorkspaceStorage workspaceStorage;
     private readonly DataContractJsonSerializer format = new(typeof(List<CommandEntry>));
     internal bool ReadFailed { get; private set; }
 
     internal CommandLibrary(string? directory = null)
     {
-        path = Path.Combine(directory ?? Path.Combine(Environment.GetFolderPath(
-            Environment.SpecialFolder.LocalApplicationData), "KeyboardTyper"), "commands.v1");
+        workspaceStorage = new WorkspaceStorage(directory);
+        path = Path.Combine(workspaceStorage.DirectoryPath, "commands.v1");
     }
 
     internal List<CommandEntry> Load()
     {
         try
         {
+            if (workspaceStorage.Load() is WorkspaceData combined)
+                return combined.Commands;
             if (!File.Exists(path))
                 return [];
             var entries = MacroLibrary.Read<List<CommandEntry>>(path, format);
@@ -107,9 +110,9 @@ internal sealed class CommandLibrary
     }
 
     internal bool Save(List<CommandEntry> entries) => !ReadFailed && Valid(entries) &&
-        MacroLibrary.Write(path, format, entries);
+        (workspaceStorage.Update(data => data.Commands = entries) ?? MacroLibrary.Write(path, format, entries));
 
-    private static bool Valid(List<CommandEntry> entries) => entries.Count <= 2000 &&
+    internal static bool Valid(List<CommandEntry> entries) => entries.Count <= 2000 &&
         entries.All(entry => entry is not null && entry.Validate() is null) &&
         entries.Select(entry => entry.Id).Distinct().Count() == entries.Count;
 }

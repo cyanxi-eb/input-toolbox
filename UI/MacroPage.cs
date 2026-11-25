@@ -355,6 +355,8 @@ internal sealed class MacroPage : UserControl
     internal MacroRecipe? Scratch { get; private set; }
     internal IReadOnlyList<MacroRecipe> ArmedRecipes => ActiveScheme.Macros;
     internal IReadOnlyList<MacroScheme> SavedSchemes => workspace.Schemes;
+    internal MacroWorkspace SavedWorkspace => workspace;
+    internal bool LoadFailed => storage.ReadFailed;
     internal bool TriggersArmed => arm.Checked;
     internal bool EditingText => name.Focused || inlineValue.ContainsFocus;
     internal MacroRecipe Current => new()
@@ -363,6 +365,20 @@ internal sealed class MacroPage : UserControl
         Steps = steps.ToList(), Timing = clock, Trigger = trigger, AllowProgram = allowProgram,
     };
     private MacroScheme ActiveScheme => workspace.Schemes.First(scheme => scheme.Id == workspace.ActiveScheme);
+
+    internal void ApplyImportedData(MacroWorkspace updated)
+    {
+        workspace = updated;
+        PopulateSchemes();
+        PopulatePresets();
+        loading = true;
+        UpdateSelection();
+        loading = false;
+        if (arm.Checked)
+            arm.Checked = false;
+        else
+            WorkspaceChanged?.Invoke();
+    }
     private string Unit => clock?.Unit ?? "ms";
 
     internal void SetRunning(bool value)

@@ -30,6 +30,7 @@ internal static class Program
             CheckLoops();
             CheckClocks();
             CheckLibraryAndCode();
+            WorkspaceChecks.Run();
             CheckAi().GetAwaiter().GetResult();
             CommandChecks.CheckRunner().GetAwaiter().GetResult();
             CommandChecks.CheckLiveView();

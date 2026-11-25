@@ -49,6 +49,8 @@ internal sealed class CommandPage : UserControl
     internal event Action<bool>? InterfaceRequested;
     internal event Action? BindRequested;
     internal IReadOnlyList<CommandEntry> Saved => entries;
+    internal IReadOnlyList<ServerProfile> SavedServers => serverList;
+    internal bool LoadFailed => storage.ReadFailed || serverStorage.ReadFailed;
 
     internal CommandPage(CommandLibrary? library = null, ServerLibrary? serverLibrary = null)
     {
@@ -208,6 +210,17 @@ internal sealed class CommandPage : UserControl
 
     internal ServerProfile? FindServer(Guid id) => id == Guid.Empty ? null : serverList.Find(item => item.Id == id);
 
+    internal void ApplyImportedData(List<CommandEntry> updatedCommands, List<ServerProfile> updatedServers)
+    {
+        entries.Clear();
+        entries.AddRange(updatedCommands);
+        serverList.Clear();
+        serverList.AddRange(updatedServers);
+        RefreshServers();
+        RefreshList();
+        DescribeDriver();
+    }
+
     private void RefreshServers()
     {
         Guid keep = servers.SelectedIndex >= 0 && servers.SelectedIndex <= serverList.Count ? SelectedServerId : Guid.Empty;
@@ -227,8 +240,6 @@ internal sealed class CommandPage : UserControl
     {
         using var dialog = new ServerDialog(serverStorage, serverList);
         dialog.ShowDialog(this);
-        serverList.Clear();
-        serverList.AddRange(dialog.Servers);
         RefreshServers();
         RefreshList();
         DescribeDriver();

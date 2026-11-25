@@ -33,9 +33,9 @@ internal sealed class ServerProfile
             return "端口需要在 1–65535 之间。";
         if (string.IsNullOrWhiteSpace(User) || User.Length > 64 || User.Any(char.IsControl))
             return "登录用户名需要 1–64 个字符。";
-        if (Password.Length > 200 || Password.IndexOf('\0') >= 0)
+        if (Password is null || Password.Length > 200 || Password.IndexOf('\0') >= 0)
             return "密码最多 200 个字符。";
-        if (Note.Length > 300 || Note.Any(char.IsControl))
+        if (Note is null || Note.Length > 300 || Note.Any(char.IsControl))
             return "备注最多 300 个字符。";
         return null;
     }
@@ -44,19 +44,22 @@ internal sealed class ServerProfile
 internal sealed class ServerLibrary
 {
     private readonly string path;
+    private readonly WorkspaceStorage workspaceStorage;
     private readonly DataContractJsonSerializer format = new(typeof(List<ServerProfile>));
     internal bool ReadFailed { get; private set; }
 
     internal ServerLibrary(string? directory = null)
     {
-        path = Path.Combine(directory ?? Path.Combine(Environment.GetFolderPath(
-            Environment.SpecialFolder.LocalApplicationData), "KeyboardTyper"), "servers.v1");
+        workspaceStorage = new WorkspaceStorage(directory);
+        path = Path.Combine(workspaceStorage.DirectoryPath, "servers.v1");
     }
 
     internal List<ServerProfile> Load()
     {
         try
         {
+            if (workspaceStorage.Load() is WorkspaceData combined)
+                return combined.Servers;
             if (!File.Exists(path))
                 return [];
             var servers = MacroLibrary.Read<List<ServerProfile>>(path, format);
@@ -70,9 +73,9 @@ internal sealed class ServerLibrary
     }
 
     internal bool Save(List<ServerProfile> servers) => !ReadFailed && Valid(servers) &&
-        MacroLibrary.Write(path, format, servers);
+        (workspaceStorage.Update(data => data.Servers = servers) ?? MacroLibrary.Write(path, format, servers));
 
-    private static bool Valid(List<ServerProfile> servers) => servers.Count <= 100 &&
+    internal static bool Valid(List<ServerProfile> servers) => servers.Count <= 100 &&
         servers.All(server => server is not null && server.Validate() is null) &&
         servers.Select(server => server.Id).Distinct().Count() == servers.Count;
 }

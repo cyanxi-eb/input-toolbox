@@ -24,8 +24,6 @@ internal sealed class ServerDialog : Form
     private ServerProfile draft = new();
     private bool loading;
 
-    internal IReadOnlyList<ServerProfile> Servers => servers;
-
     internal ServerDialog(ServerLibrary storage, List<ServerProfile> servers)
     {
         this.storage = storage;
@@ -60,7 +58,7 @@ internal sealed class ServerDialog : Form
             (password, SizeType.AutoSize, 0),
             (Theme.Label("备注"), SizeType.AutoSize, 0),
             (note, SizeType.AutoSize, 0),
-            (Theme.Label("密码只保存在本机 %LOCALAPPDATA%\\KeyboardTyper\\servers.v1，用 DPAPI 加密。"),
+            (Theme.Label("密码使用 Windows DPAPI 加密保存在本机。导入的方案可在这里补填密码。"),
                 SizeType.AutoSize, 0),
             (status, SizeType.AutoSize, 0),
             (Theme.Label(""), SizeType.Percent, 100),
