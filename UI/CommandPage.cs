@@ -22,6 +22,8 @@ internal sealed class CommandPage : UserControl
     private readonly NumericUpDown timeout = new() { Minimum = 1, Maximum = 600, Value = 30, Width = 60,
         AccessibleName = "超时秒数" };
     private readonly CheckBox allow = new() { Text = "允许本机程序预览和运行此命令", AutoSize = true };
+    private readonly CheckBox live = new() { Text = "实时输出", AutoSize = true, Checked = true };
+    private readonly Timer liveTimer = new() { Interval = 120 };
     private readonly TextBox script = Editor("命令内容");
     private readonly TextBox output = Editor("运行输出");
     private readonly Button execute = Theme.Button("直接执行", primary: true);
@@ -35,6 +37,8 @@ internal sealed class CommandPage : UserControl
     private bool loading;
     private bool selectingServer;
     private bool dirty;
+    private int liveShown;
+    private bool liveNote;
     private WorkbenchRun? displayedRun;
 
     internal event Action<string>? Report;
@@ -64,6 +68,9 @@ internal sealed class CommandPage : UserControl
             });
         output.ReadOnly = true;
         output.BackColor = Color.White;
+        output.MaxLength = 200000;
+        live.Margin = new Padding(18, 4, 0, 0);
+        liveTimer.Tick += (_, _) => PumpLive();
         hint.ForeColor = interfaceTarget.ForeColor = Theme.Muted;
         targetLabel.Margin = new Padding(6, 5, 5, 0);
         target.Margin = new Padding(0, 2, 6, 0);
@@ -94,7 +101,7 @@ internal sealed class CommandPage : UserControl
             (name, SizeType.AutoSize, 0),
             (Theme.Row(driver, targetLabel, target, Theme.Label("超时（秒）"), timeout), SizeType.AutoSize, 0),
             (hint, SizeType.AutoSize, 0),
-            (allow, SizeType.AutoSize, 0),
+            (Theme.Row(allow, live), SizeType.AutoSize, 0),
             (script, SizeType.Percent, 55),
             (Theme.Row(save, remove, preview, fill, execute, cancelRun), SizeType.AutoSize, 0),
             (runStatus, SizeType.AutoSize, 0),
@@ -162,6 +169,13 @@ internal sealed class CommandPage : UserControl
         LoadEntry(entries.FirstOrDefault() ?? new CommandEntry());
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            liveTimer.Dispose();
+        base.Dispose(disposing);
+    }
+
     private static TextBox Editor(string title) => new()
     {
         Dock = DockStyle.Fill, Multiline = true, AcceptsReturn = true, AcceptsTab = true, WordWrap = false,
@@ -223,11 +237,49 @@ internal sealed class CommandPage : UserControl
         var result = run.Output;
         runStatus.Text = $"运行输出 · {run.Name} · {StateLabel(run.State)}" +
             (result?.ExitCode is int code ? $" · 退出码 {code}" : "") + (result?.Truncated == true ? " · 已截断" : "");
-        output.Text = result is null ? run.Message ?? "" :
-            string.Join(Environment.NewLine, new[] { result.Error, result.Stdout,
-                result.Stderr.Length == 0 ? null : "[stderr]" + Environment.NewLine + result.Stderr }
-                .Where(value => !string.IsNullOrEmpty(value)));
+        if (run.Active && live.Checked)
+        {
+            liveShown = 0;
+            liveNote = false;
+            output.Text = "";
+            liveTimer.Start();
+            PumpLive();
+        }
+        else
+        {
+            liveTimer.Stop();
+            output.Text = result is null ? run.Message ?? "" :
+                string.Join(Environment.NewLine, new[] { result.Error, result.Stdout,
+                    result.Stderr.Length == 0 ? null : "[stderr]" + Environment.NewLine + result.Stderr }
+                    .Where(value => !string.IsNullOrEmpty(value)));
+        }
         UpdateExecuteButton();
+    }
+
+    // The pump threads append to the run buffer; the timer copies new text into the output box on the UI thread.
+    private void PumpLive()
+    {
+        if (!live.Checked || IsDisposed || displayedRun is not WorkbenchRun run || !run.Active)
+        {
+            liveTimer.Stop();
+            return;
+        }
+        string chunk = run.LiveSince(liveShown);
+        if (chunk.Length > 0)
+        {
+            liveShown += chunk.Length;
+            output.AppendText(chunk);
+        }
+        if (run.LiveTruncated && !liveNote)
+        {
+            liveNote = true;
+            output.AppendText(Environment.NewLine + "…（实时输出已截断，完成后显示完整结果）");
+        }
+        if (chunk.Length > 0)
+        {
+            output.SelectionStart = output.TextLength;
+            output.ScrollToCaret();
+        }
     }
 
     internal void ObserveRun(WorkbenchRun run)

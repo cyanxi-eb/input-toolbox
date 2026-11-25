@@ -26,16 +26,16 @@ internal static class CommandRunner
     private const int OutputLimit = 65536;
 
     internal static Task<CommandResult> Execute(CommandEntry command, CancellationToken cancellation,
-        ServerProfile? server = null) =>
-        Task.Run(() => ExecuteCore(command, cancellation, server));
+        ServerProfile? server = null, Action<string>? stream = null) =>
+        Task.Run(() => ExecuteCore(command, cancellation, server, stream));
 
     private static async Task<CommandResult> ExecuteCore(CommandEntry command, CancellationToken cancellation,
-        ServerProfile? server)
+        ServerProfile? server, Action<string>? stream)
     {
         if (command.ValidateExecution() is string invalid)
             return new CommandResult { Error = invalid };
         if (command.Driver == CommandDriver.Ssh && server is not null)
-            return await SshRunner.Execute(server, command, cancellation).ConfigureAwait(false);
+            return await SshRunner.Execute(server, command, cancellation, stream).ConfigureAwait(false);
         if (command.Driver == CommandDriver.Ssh && command.ServerId != Guid.Empty)
             return new CommandResult { Error = "绑定的服务器已不存在，请重新选择服务器。" };
         if (cancellation.IsCancellationRequested)
@@ -80,8 +80,8 @@ internal static class CommandRunner
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(command.TimeoutSeconds));
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, cancellation);
             using var registration = linked.Token.Register(group.Dispose);
-            Task<(string Text, bool Truncated)> stdout = Drain(process.StandardOutput);
-            Task<(string Text, bool Truncated)> stderr = Drain(process.StandardError);
+            Task<(string Text, bool Truncated)> stdout = Drain(process.StandardOutput, stream);
+            Task<(string Text, bool Truncated)> stderr = Drain(process.StandardError, stream);
             Task send = Supply(process, input);
             if (process.HasExited)
                 exited.TrySetResult(true);
@@ -186,7 +186,7 @@ internal static class CommandRunner
         catch (IOException) { } // A client may finish before reading all input.
     }
 
-    private static async Task<(string Text, bool Truncated)> Drain(TextReader reader)
+    private static async Task<(string Text, bool Truncated)> Drain(TextReader reader, Action<string>? stream)
     {
         var buffer = new char[4096];
         var text = new StringBuilder();
@@ -194,6 +194,7 @@ internal static class CommandRunner
         int count;
         while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) != 0)
         {
+            stream?.Invoke(new string(buffer, 0, count));
             int keep = Math.Min(count, OutputLimit - text.Length);
             text.Append(buffer, 0, keep);
             truncated |= keep < count;

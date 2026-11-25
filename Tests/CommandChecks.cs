@@ -38,6 +38,16 @@ internal static class CommandChecks
             }, CancellationToken.None);
             Require(pwsh.ExitCode == 5 && pwsh.Stdout.Contains("Unicode-测试") && pwsh.Stderr.Contains("stderr-fixture"),
                 $"PowerShell output or exit code was wrong: {pwsh.ExitCode} / {pwsh.Error} / {pwsh.Stdout} / {pwsh.Stderr}");
+            var streamed = new List<(DateTime At, string Text)>();
+            var live = await CommandRunner.Execute(new CommandEntry
+            {
+                Name = "stream fixture", Driver = CommandDriver.PowerShell7,
+                Script = "[Console]::Out.Write('live-1' + [Environment]::NewLine); Start-Sleep -Milliseconds 900; [Console]::Out.Write('live-2')",
+            }, CancellationToken.None, null, text => { lock (streamed) streamed.Add((DateTime.UtcNow, text)); });
+            Require(live.State == "succeeded" && string.Concat(streamed.Select(item => item.Text)).Contains("live-1"),
+                "Streamed output did not reach the callback.");
+            Require(streamed.Count > 0 && (DateTime.UtcNow - streamed[0].At).TotalMilliseconds > 500,
+                "Output was not streamed while the command was still running.");
             var delayed = new CommandEntry
             {
                 Name = "timeout fixture", Driver = CommandDriver.PowerShell7,
@@ -64,6 +74,50 @@ internal static class CommandChecks
             {
                 File.Delete(path);
             }
+        }
+    }
+
+    internal static void CheckLiveView()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), $"InputToolbox-live-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var host = new Form
+            {
+                ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000),
+                Size = new Size(980, 640),
+            };
+            using var page = new CommandPage(new CommandLibrary(folder), new ServerLibrary(folder));
+            host.Controls.Add(page);
+            host.Show();
+            Application.DoEvents();
+
+            var run = new WorkbenchRun("实时输出夹具", "command", true);
+            page.DisplayRun(run);
+            var output = (TextBox)typeof(CommandPage)
+                .GetField("output", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+            var deadline = DateTime.UtcNow.AddMilliseconds(1400);
+            int line = 0;
+            while (DateTime.UtcNow < deadline)
+            {
+                run.Append($"line-{++line}\r\n");
+                Application.DoEvents();
+                Thread.Sleep(120);
+            }
+            Require(run.Active && output.Text.Contains("line-3"),
+                $"Live output did not appear while the run was still active: {output.Text}");
+            run.Complete("succeeded", null, new CommandResult { State = "succeeded", ExitCode = 0, Stdout = "final-output" });
+            page.DisplayRun(run);
+            Require(output.Text.Contains("final-output") && !output.Text.Contains("line-"),
+                $"The finished run did not replace the live buffer: {output.Text}");
+            host.Close();
+        }
+        finally
+        {
+            foreach (string file in new[] { "commands.v1", "servers.v1" })
+                File.Delete(Path.Combine(folder, file));
+            Directory.Delete(folder);
         }
     }
 

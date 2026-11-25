@@ -2,13 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Text;
 using System.Threading;
 
 namespace KeyboardTyper;
 
 internal sealed class WorkbenchRun
 {
+    private const int LiveLimit = 65536;
     private readonly Stopwatch elapsed = Stopwatch.StartNew();
+    private readonly object liveGate = new();
+    private readonly StringBuilder live = new();
     internal Guid Id { get; } = Guid.NewGuid();
     internal string Name { get; }
     internal string Kind { get; }
@@ -19,6 +23,35 @@ internal sealed class WorkbenchRun
     internal DateTime Started { get; } = DateTime.UtcNow;
     internal Action? Cancel { get; set; }
     internal bool Active => State is "running" or "cancelling";
+    internal bool LiveTruncated { get; private set; }
+
+    // Called from the pump threads while the command is still running.
+    internal void Append(string text)
+    {
+        lock (liveGate)
+        {
+            int keep = Math.Min(text.Length, LiveLimit - live.Length);
+            if (keep > 0)
+                live.Append(text, 0, keep);
+            if (keep < text.Length)
+                LiveTruncated = true;
+        }
+    }
+
+    internal int LiveLength
+    {
+        get { lock (liveGate) return live.Length; }
+    }
+
+    internal string LiveSince(int index)
+    {
+        lock (liveGate)
+        {
+            if (index < 0 || index >= live.Length)
+                return "";
+            return live.ToString(index, live.Length - index);
+        }
+    }
 
     internal WorkbenchRun(string name, string kind, bool programVisible)
     {
@@ -88,7 +121,7 @@ internal sealed class RunLedger : IDisposable
                 return;
             }
         }
-        var result = await CommandRunner.Execute(command, cancel.Token, server);
+        var result = await CommandRunner.Execute(command, cancel.Token, server, run.Append);
         run.Complete(result.State, result.Error, result);
         Changed?.Invoke(run);
     }

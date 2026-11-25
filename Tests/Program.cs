@@ -32,6 +32,7 @@ internal static class Program
             CheckLibraryAndCode();
             CheckAi().GetAwaiter().GetResult();
             CommandChecks.CheckRunner().GetAwaiter().GetResult();
+            CommandChecks.CheckLiveView();
             CheckTimelineDrop();
             CheckSequenceEditing();
             if (args.Length == 1 && args[0] == "--desktop")

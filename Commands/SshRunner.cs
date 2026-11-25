@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,7 +13,8 @@ internal static class SshRunner
 {
     private const int OutputLimit = 65536;
 
-    internal static Task<CommandResult> Execute(ServerProfile server, CommandEntry command, CancellationToken cancellation) =>
+    internal static Task<CommandResult> Execute(ServerProfile server, CommandEntry command, CancellationToken cancellation,
+        Action<string>? stream = null) =>
         Task.Run(() =>
         {
             if (cancellation.IsCancellationRequested)
@@ -24,16 +26,28 @@ internal static class SshRunner
                 using var scope = cancellation.Register(() => { try { client.Disconnect(); } catch (ObjectDisposedException) { } });
                 using var remote = client.CreateCommand(Wrap(command.Script));
                 remote.CommandTimeout = TimeSpan.FromSeconds(Math.Max(5, command.TimeoutSeconds));
-                remote.Execute();
-                string stdout = Limit(remote.Result);
-                string stderr = Limit(remote.Error);
+                var stdout = new ChunkSink(stream);
+                var stderr = new ChunkSink(stream);
+                // Both channels must be drained while the command runs; Result and Error stay empty otherwise.
+                Task task = remote.ExecuteAsync(CancellationToken.None);
+                Task outPump = Task.Run(() => Pump(remote.OutputStream, stdout));
+                Task errPump = Task.Run(() => Pump(remote.ExtendedOutputStream, stderr));
+                try
+                {
+                    task.GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    try { Task.WaitAll([outPump, errPump], 3000); }
+                    catch (AggregateException) { }
+                }
                 int status = remote.ExitStatus ?? -1;
                 return new CommandResult
                 {
                     State = cancellation.IsCancellationRequested ? "cancelled" : status == 0 ? "succeeded" : "failed",
                     ExitCode = status < 0 ? null : status,
-                    Stdout = stdout, Stderr = stderr,
-                    Truncated = remote.Result.Length > OutputLimit || remote.Error.Length > OutputLimit,
+                    Stdout = stdout.Text, Stderr = stderr.Text,
+                    Truncated = stdout.Truncated || stderr.Truncated,
                 };
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -56,7 +70,7 @@ internal static class SshRunner
             {
                 return new CommandResult { Error = $"无法连接服务器：{error.Message}" };
             }
-            catch (Exception error) when (error is SshException or InvalidOperationException or ObjectDisposedException)
+            catch (Exception error) when (error is SshException or InvalidOperationException or ObjectDisposedException or IOException)
             {
                 return new CommandResult { Error = "SSH 会话失败：" + error.Message };
             }
@@ -109,5 +123,40 @@ internal static class SshRunner
     private static string Wrap(string script) => "bash -s <<'INPUT_TOOLBOX_END'\n" +
         script.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n') + "\nINPUT_TOOLBOX_END";
 
-    private static string Limit(string text) => text.Length <= OutputLimit ? text : text.Substring(0, OutputLimit);
+    private static void Pump(Stream stream, ChunkSink sink)
+    {
+        try
+        {
+            using var reader = new StreamReader(stream, new UTF8Encoding(false));
+            var buffer = new char[4096];
+            int count;
+            while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                sink.Append(new string(buffer, 0, count));
+        }
+        catch (Exception error) when (error is IOException or ObjectDisposedException or SshException or InvalidOperationException)
+        {
+            // A timeout or cancellation closes the session; whatever arrived before that is kept.
+        }
+    }
+
+    private sealed class ChunkSink
+    {
+        private readonly StringBuilder text = new();
+        private readonly Action<string>? stream;
+
+        internal ChunkSink(Action<string>? stream) => this.stream = stream;
+
+        internal bool Truncated { get; private set; }
+        internal string Text => text.ToString();
+
+        internal void Append(string chunk)
+        {
+            stream?.Invoke(chunk);
+            int keep = Math.Min(chunk.Length, OutputLimit - text.Length);
+            if (keep > 0)
+                text.Append(chunk, 0, keep);
+            if (keep < chunk.Length)
+                Truncated = true;
+        }
+    }
 }
