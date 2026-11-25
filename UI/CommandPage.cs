@@ -119,9 +119,25 @@ internal sealed class CommandPage : UserControl
         {
             if (selectingServer)
                 return;
+            Guid scope = SelectedServerId;
+            if (scope != scopeShown)
+            {
+                if (!ConfirmDiscard())
+                {
+                    selectingServer = true;
+                    int previous = serverList.FindIndex(item => item.Id == scopeShown);
+                    servers.SelectedIndex = scopeShown != Guid.Empty && previous >= 0 ? previous + 1 : 0;
+                    selectingServer = false;
+                    return;
+                }
+                LoadEntry(entries.Find(entry => entry.ServerId == scope) ?? new CommandEntry
+                {
+                    ServerId = scope,
+                    Driver = scope == Guid.Empty ? CommandDriver.PowerShell7 : CommandDriver.Ssh,
+                });
+            }
             DescribeDriver();
             RefreshList();
-            MarkDirty();
         };
         list.SelectedIndexChanged += (_, _) =>
         {
@@ -183,6 +199,9 @@ internal sealed class CommandPage : UserControl
     };
 
     private Guid SelectedServerId => servers.SelectedIndex <= 0 ? Guid.Empty : serverList[servers.SelectedIndex - 1].Id;
+
+    // The editor always shows a command belonging to the scope picked above it.
+    private Guid scopeShown;
 
     internal ServerProfile? FindServer(Guid id) => id == Guid.Empty ? null : serverList.Find(item => item.Id == id);
 
@@ -308,6 +327,7 @@ internal sealed class CommandPage : UserControl
     {
         loading = true;
         draft = entry;
+        scopeShown = entry.ServerId;
         name.Text = entry.Name;
         script.Text = entry.Script;
         target.Text = entry.Destination;
