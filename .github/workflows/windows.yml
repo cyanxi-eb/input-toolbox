@@ -23,9 +23,17 @@ jobs:
         run: '& ./Tests/bin/Release/net48/KeyboardTyper.Checks.exe --control ./Cli/bin/Release/net48/InputToolbox.Cli.exe'
       - name: Package app
         run: |
-          New-Item -ItemType Directory -Path dist
+          $app = 'bin/Release/net48'
+          $cli = 'Cli/bin/Release/net48'
+          $package = 'dist/package'
+          New-Item -ItemType Directory -Path "$package/docs" -Force | Out-Null
+          Copy-Item -Path "$app/KeyboardTyper.exe","$app/KeyboardTyper.exe.config","$app/*.dll" -Destination $package
+          Copy-Item -LiteralPath "$cli/InputToolbox.Cli.exe","$cli/InputToolbox.Cli.exe.config",README.md,THIRD-PARTY-NOTICES.txt -Destination $package
+          Copy-Item -LiteralPath docs/command-control.md -Destination "$package/docs"
+          & "$package/InputToolbox.Cli.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "Packaged CLI failed to start." }
           $asset = if ($env:GITHUB_REF_TYPE -eq 'tag') { "InputToolbox-$env:GITHUB_REF_NAME-windows.zip" } else { "InputToolbox-windows.zip" }
-          Compress-Archive -Path bin/Release/net48/KeyboardTyper.exe,bin/Release/net48/KeyboardTyper.exe.config,Cli/bin/Release/net48/InputToolbox.Cli.exe,Cli/bin/Release/net48/InputToolbox.Cli.exe.config,README.md,docs -DestinationPath "dist/$asset"
+          Compress-Archive -Path "$package/*" -DestinationPath "dist/$asset"
       - uses: actions/upload-artifact@v4
         with:
           name: InputToolbox-windows

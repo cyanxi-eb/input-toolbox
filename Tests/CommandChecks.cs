@@ -187,7 +187,7 @@ internal static void CheckPrettyOutput()
     {
         var local = new ServerProfile
         {
-            Name = "A2 主机", Host = "192.0.2.10", User = "root", Password = "example-pass", Note = "Kylin V10 生产机",
+            Name = "示例主机", Host = "192.0.2.10", User = "example-user", Password = "example-pass", Note = "示例备注",
         };
         Require(local.Validate() is null, "A valid server was rejected.");
         Require(new ServerProfile { Name = "坏地址", Host = "192.0.2.10 -oProxyCommand=x", User = "root" }.Validate() is not null,
@@ -199,10 +199,10 @@ internal static void CheckPrettyOutput()
         Directory.CreateDirectory(folder);
         try
         {
-            var jump = new ServerProfile { Name = "跳板机", Host = "198.51.100.20", Port = 2222, User = "dev_ai", Password = "example-pass" };
+            var jump = new ServerProfile { Name = "第二台主机", Host = "198.51.100.20", Port = 2222, User = "example-user", Password = "example-pass" };
             Require(new ServerLibrary(folder).Save([local, jump]), "Could not store servers.");
             var loaded = new ServerLibrary(folder).Load();
-            Require(loaded.Count == 2 && loaded[1].Port == 2222 && loaded[1].Password == "example-pass" && loaded[0].Note.Contains("Kylin"),
+            Require(loaded.Count == 2 && loaded[1].Port == 2222 && loaded[1].Password == "example-pass" && loaded[0].Note == "示例备注",
                 "Stored servers did not round-trip.");
 
             var entry = new CommandEntry { Name = "ssh", Driver = CommandDriver.Cmd, Script = "hostname", ServerId = local.Id };
