@@ -99,7 +99,7 @@ internal sealed class CommandPage : UserControl
         libraryColumn.BackColor = Color.White;
         var interfaceRow = Theme.Row(server, bind, interfaceTarget);
         server.Margin = new Padding(0, 7, 8, 0);
-        var editor = Theme.Stack(new Padding(15, 0, 0, 0),
+        var editor = Theme.Stack(new Padding(15, 0, 0, 10),
             (Theme.Label("名称", 10, true), SizeType.AutoSize, 0),
             (name, SizeType.AutoSize, 0),
             (Theme.Row(driver, targetLabel, target, Theme.Label("超时（秒）"), timeout), SizeType.AutoSize, 0),
