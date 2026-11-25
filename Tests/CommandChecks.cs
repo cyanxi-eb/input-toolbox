@@ -168,6 +168,11 @@ internal static void CheckPrettyOutput()
             run.Complete("succeeded", null, new CommandResult { State = "succeeded", ExitCode = 0, Stdout = "plain text" });
             page.DisplayRun(run);
             Require(output.Text.Contains("plain text"), $"Plain output was changed: {output.Text}");
+
+            run.Complete("succeeded", null, new CommandResult { State = "succeeded", ExitCode = 0, Stdout = "one\ntwo\r\nthree" });
+            page.DisplayRun(run);
+            Require(output.Text == "one" + Environment.NewLine + "two" + Environment.NewLine + "three",
+                $"LF-only output was not turned into visible lines: {output.Text.Replace("\r", "<CR>").Replace("\n", "<LF>")}");
             host.Close();
         }
         finally

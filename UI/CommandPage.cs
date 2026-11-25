@@ -40,6 +40,7 @@ internal sealed class CommandPage : UserControl
     private bool dirty;
     private int liveShown;
     private bool liveNote;
+    private string pendingCarriageReturn = "";
     private WorkbenchRun? displayedRun;
 
     internal event Action<string>? Report;
@@ -251,6 +252,10 @@ internal sealed class CommandPage : UserControl
 
     internal void SetBoundWindow(string window) => interfaceTarget.Text = window;
 
+    // Remote output is LF only, and the Win32 edit control drops a lone LF on screen even though copying keeps it.
+    private static string DisplayText(string value) =>
+        value.Replace("\r\n", "\n").Replace('\r', '\n').Replace("\n", Environment.NewLine);
+
     internal void DisplayRun(WorkbenchRun run)
     {
         displayedRun = run;
@@ -262,6 +267,7 @@ internal sealed class CommandPage : UserControl
         {
             liveShown = 0;
             liveNote = false;
+            pendingCarriageReturn = "";
             output.Text = "";
             liveTimer.Start();
             PumpLive();
@@ -273,6 +279,7 @@ internal sealed class CommandPage : UserControl
                 string.Join(Environment.NewLine, new[] { result.Error, result.Stdout,
                     result.Stderr.Length == 0 ? null : "[stderr]" + Environment.NewLine + result.Stderr }
                     .Where(value => !string.IsNullOrEmpty(value)));
+            text = DisplayText(text);
             output.Text = pretty.Checked && JsonPretty.TryFormat(text, out var formatted) ? formatted : text;
         }
         UpdateExecuteButton();
@@ -290,7 +297,14 @@ internal sealed class CommandPage : UserControl
         if (chunk.Length > 0)
         {
             liveShown += chunk.Length;
-            output.AppendText(chunk);
+            string text = pendingCarriageReturn + chunk;
+            pendingCarriageReturn = "";
+            if (text.EndsWith("\r", StringComparison.Ordinal))
+            {
+                pendingCarriageReturn = "\r";
+                text = text.Substring(0, text.Length - 1);
+            }
+            output.AppendText(DisplayText(text));
         }
         if (run.LiveTruncated && !liveNote)
         {
