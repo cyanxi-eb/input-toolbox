@@ -89,7 +89,7 @@ internal sealed class MacroPage : UserControl
         var schemeOptions = Theme.Button("方案 ▾");
         schemeOptions.MinimumSize = new Size(56, 32);
         schemeOptions.Padding = new Padding(3, 0, 3, 0);
-        schemeOptions.Margin = Padding.Empty;
+        schemeOptions.Margin = new Padding(0, 0, 2, 0);
         var create = Theme.Button("＋ 新建宏");
         var paste = Theme.Button("粘贴临时文字");
         var options = Theme.Button("更多 ▾");
@@ -138,8 +138,18 @@ internal sealed class MacroPage : UserControl
         var macroList = Theme.Label("宏库", 12, bold: true);
         macroList.Margin = new Padding(0, 13, 0, 4);
         var schemeLabel = Theme.Label("宏方案", 10, bold: true);
-        schemes.Width = 112;
+        schemes.Dock = DockStyle.Fill;
+        schemes.MinimumSize = new Size(80, 0);
         schemes.Margin = new Padding(0, 4, 5, 0);
+        var schemeRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Height = 32, Margin = Padding.Empty,
+        };
+        schemeRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        schemeRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        schemeRow.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
+        schemeRow.Controls.Add(schemes, 0, 0);
+        schemeRow.Controls.Add(schemeOptions, 1, 0);
         presets.DrawMode = DrawMode.OwnerDrawFixed;
         presets.ItemHeight = 30;
         presets.DrawItem += DrawMacro;
@@ -148,7 +158,7 @@ internal sealed class MacroPage : UserControl
         paste.Margin = Padding.Empty;
         var libraryColumn = Theme.Stack(new Padding(12),
             (schemeLabel, SizeType.AutoSize, 0),
-            (Theme.Row(schemes, schemeOptions), SizeType.AutoSize, 0),
+            (schemeRow, SizeType.AutoSize, 0),
             (arm, SizeType.AutoSize, 0),
             (macroList, SizeType.AutoSize, 0),
             (presets, SizeType.Percent, 100),
