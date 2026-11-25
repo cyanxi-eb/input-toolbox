@@ -23,6 +23,7 @@ internal sealed class CommandPage : UserControl
         AccessibleName = "超时秒数" };
     private readonly CheckBox allow = new() { Text = "允许本机程序预览和运行此命令", AutoSize = true };
     private readonly CheckBox live = new() { Text = "实时输出", AutoSize = true, Checked = true };
+    private readonly CheckBox pretty = new() { Text = "JSON 换行", AutoSize = true, Checked = true };
     private readonly Timer liveTimer = new() { Interval = 120 };
     private readonly TextBox script = Editor("命令内容");
     private readonly TextBox output = Editor("运行输出");
@@ -70,6 +71,7 @@ internal sealed class CommandPage : UserControl
         output.BackColor = Color.White;
         output.MaxLength = 200000;
         live.Margin = new Padding(18, 4, 0, 0);
+        pretty.Margin = new Padding(18, 4, 0, 0);
         liveTimer.Tick += (_, _) => PumpLive();
         hint.ForeColor = interfaceTarget.ForeColor = Theme.Muted;
         targetLabel.Margin = new Padding(6, 5, 5, 0);
@@ -101,7 +103,7 @@ internal sealed class CommandPage : UserControl
             (name, SizeType.AutoSize, 0),
             (Theme.Row(driver, targetLabel, target, Theme.Label("超时（秒）"), timeout), SizeType.AutoSize, 0),
             (hint, SizeType.AutoSize, 0),
-            (Theme.Row(allow, live), SizeType.AutoSize, 0),
+            (Theme.Row(allow, live, pretty), SizeType.AutoSize, 0),
             (script, SizeType.Percent, 55),
             (Theme.Row(save, remove, preview, fill, execute, cancelRun), SizeType.AutoSize, 0),
             (runStatus, SizeType.AutoSize, 0),
@@ -267,10 +269,11 @@ internal sealed class CommandPage : UserControl
         else
         {
             liveTimer.Stop();
-            output.Text = result is null ? run.Message ?? "" :
+            string text = result is null ? run.Message ?? "" :
                 string.Join(Environment.NewLine, new[] { result.Error, result.Stdout,
                     result.Stderr.Length == 0 ? null : "[stderr]" + Environment.NewLine + result.Stderr }
                     .Where(value => !string.IsNullOrEmpty(value)));
+            output.Text = pretty.Checked && JsonPretty.TryFormat(text, out var formatted) ? formatted : text;
         }
         UpdateExecuteButton();
     }

@@ -136,6 +136,48 @@ internal static class CommandChecks
         }
     }
 
+internal static void CheckPrettyOutput()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), $"InputToolbox-pretty-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using var host = new Form
+            {
+                ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000),
+                Size = new Size(980, 640),
+            };
+            using var page = new CommandPage(new CommandLibrary(folder), new ServerLibrary(folder));
+            host.Controls.Add(page);
+            host.Show();
+            Application.DoEvents();
+            var output = (TextBox)typeof(CommandPage)
+                .GetField("output", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+
+            var run = new WorkbenchRun("JSON 夹具", "command", true);
+            page.DisplayRun(run);
+            run.Complete("succeeded", null, new CommandResult
+            {
+                State = "succeeded", ExitCode = 0,
+                Stdout = "[{\"version\":\"v1\",\"files\":391,\"active\":true}]",
+            });
+            page.DisplayRun(run);
+            Require(output.Text.Split('\n').Length >= 5 && output.Text.Contains("\"version\": \"v1\""),
+                $"Compact JSON was not indented: {output.Text}");
+
+            run.Complete("succeeded", null, new CommandResult { State = "succeeded", ExitCode = 0, Stdout = "plain text" });
+            page.DisplayRun(run);
+            Require(output.Text.Contains("plain text"), $"Plain output was changed: {output.Text}");
+            host.Close();
+        }
+        finally
+        {
+            foreach (string file in new[] { "commands.v1", "servers.v1" })
+                File.Delete(Path.Combine(folder, file));
+            Directory.Delete(folder);
+        }
+    }
+
     internal static ServerProfile CheckServers()
     {
         var local = new ServerProfile
