@@ -23,7 +23,6 @@ internal static class SshRunner
             {
                 using var client = new SshClient(Connect(server));
                 client.Connect();
-                using var scope = cancellation.Register(() => { try { client.Disconnect(); } catch (ObjectDisposedException) { } });
                 using var remote = client.CreateCommand(Wrap(command.Script));
                 remote.CommandTimeout = TimeSpan.FromSeconds(Math.Max(5, command.TimeoutSeconds));
                 var stdout = new ChunkSink(stream);
@@ -32,15 +31,37 @@ internal static class SshRunner
                 Task task = remote.ExecuteAsync(CancellationToken.None);
                 Task outPump = Task.Run(() => Pump(remote.OutputStream, stdout));
                 Task errPump = Task.Run(() => Pump(remote.ExtendedOutputStream, stderr));
+                bool aborted = false;
                 try
                 {
-                    task.GetAwaiter().GetResult();
+                    // Disconnecting does not complete ExecuteAsync (it stays pending forever), so wait in slices and
+                    // stop the remote command with a signal request; the pumps keep whatever output arrived.
+                    while (!task.Wait(150))
+                    {
+                        if (!cancellation.IsCancellationRequested)
+                            continue;
+                        Stop(client, remote);
+                        aborted = !task.Wait(5000);
+                        break;
+                    }
+                }
+                catch (AggregateException error) when (error.InnerException is not null)
+                {
+                    // A cancelled signal request ends the task in a cancelled state; keep the output collected so far.
+                    if (!cancellation.IsCancellationRequested)
+                        throw error.InnerException;
                 }
                 finally
                 {
-                    try { Task.WaitAll([outPump, errPump], 3000); }
+                    try { Task.WaitAll([outPump, errPump], aborted ? 500 : 3000); }
                     catch (AggregateException) { }
                 }
+                if (aborted)
+                    return new CommandResult
+                    {
+                        State = "cancelled", Stdout = stdout.Text, Stderr = stderr.Text,
+                        Truncated = stdout.Truncated || stderr.Truncated,
+                    };
                 int status = remote.ExitStatus ?? -1;
                 return new CommandResult
                 {
@@ -122,6 +143,21 @@ internal static class SshRunner
     // The script is fed through a quoted heredoc so quoting, pipes and newlines survive remote shells.
     private static string Wrap(string script) => "bash -s <<'INPUT_TOOLBOX_END'\n" +
         script.Replace("\r\n", "\n").Replace('\r', '\n').TrimEnd('\n') + "\nINPUT_TOOLBOX_END";
+
+    // SSH.NET only reports a cancelled ExecuteAsync when the server is asked to signal the process;
+    // a plain Disconnect() leaves the task waiting forever on a closed channel.
+    private static void Stop(SshClient client, SshCommand remote)
+    {
+        try
+        {
+            remote.CancelAsync(true);
+            return;
+        }
+        catch (Exception error) when (error is SshException or InvalidOperationException or ObjectDisposedException or IOException)
+        {
+        }
+        try { client.Disconnect(); } catch (Exception) { }
+    }
 
     private static void Pump(Stream stream, ChunkSink sink)
     {
