@@ -165,8 +165,8 @@ internal sealed class MainForm : Form
     private void ObserveRun(WorkbenchRun run)
     {
         commands.ObserveRun(run);
-        if (run.ProgramVisible)
-            SetStatus($"本机接口 · {run.Name} · {CommandPage.StateLabel(run.State)}");
+        if (run.Kind == "command")
+            SetStatus($"{(run.ProgramVisible ? "本机接口" : "命令")} · {run.Name} · {CommandPage.StateLabel(run.State)}");
     }
 
     private void BindProgramTarget()
