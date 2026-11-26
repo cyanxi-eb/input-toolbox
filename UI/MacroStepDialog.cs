@@ -22,6 +22,10 @@ internal sealed class MacroStepDialog : Form
     {
         DropDownStyle = ComboBoxStyle.DropDownList, Width = 82, AccessibleName = "鼠标按钮",
     };
+    private readonly ComboBox coordinate = new()
+    {
+        DropDownStyle = ComboBoxStyle.DropDownList, Width = 130, AccessibleName = "坐标基准",
+    };
     private readonly NumericUpDown x = Coordinate("X 坐标");
     private readonly NumericUpDown y = Coordinate("Y 坐标");
     private readonly NumericUpDown wait = new()
@@ -80,7 +84,7 @@ internal sealed class MacroStepDialog : Form
         hint.Margin = new Padding(0, 6, 0, 0);
         editor.Padding = new Padding(0, 0, 0, 12);
         clickOptions.Controls.Add(Theme.Stack(Padding.Empty,
-            (Theme.Row(clickButton, Theme.Label("X"), x, Theme.Label("Y"), y), SizeType.AutoSize, 0),
+            (Theme.Row(clickButton, coordinate, Theme.Label("X"), x, Theme.Label("Y"), y), SizeType.AutoSize, 0),
             (Theme.Row(capture), SizeType.AutoSize, 0)));
         delayOptions.Controls.Add(Theme.Row(wait, Theme.Label(unit)));
         var variableOptions = Theme.Row(useVariable, textVariable);
@@ -109,8 +113,11 @@ internal sealed class MacroStepDialog : Form
             .Select(value => (object)new MacroStep { Kind = value }.TypeName).ToArray());
         clickButton.Items.AddRange(Enum.GetValues(typeof(ClickButton)).Cast<ClickButton>()
             .Select(value => (object)MacroStep.ButtonName(value)).ToArray());
+        coordinate.Items.AddRange(Enum.GetValues(typeof(ClickCoordinate)).Cast<ClickCoordinate>()
+            .Select(value => (object)(value == ClickCoordinate.TargetWindow ? "目标窗口" : "屏幕")).ToArray());
 
         clickButton.SelectedIndex = (int)(original?.Button ?? ClickButton.Left);
+        coordinate.SelectedIndex = (int)(original?.Coordinate ?? ClickCoordinate.Screen);
         kind.SelectedIndexChanged += (_, _) => ShowEditor();
         capture.Click += (_, _) => StartCapture();
         captureKeys.Click += (_, _) =>
@@ -164,7 +171,9 @@ internal sealed class MacroStepDialog : Form
         {
             ActionKind.Text => "输入固定文字，或引用此前 AI 动作产生的变量。",
             ActionKind.Keys => "可直接按下组合键，也能手动选择。",
-            ActionKind.Click => "输入屏幕坐标，或取点后把鼠标移到目标位置。",
+            ActionKind.Click => coordinate.SelectedIndex == (int)ClickCoordinate.TargetWindow
+                ? "坐标相对目标窗口左上角，适合窗口移动或分辨率变化。"
+                : "输入屏幕坐标，或取点后把鼠标移到目标位置。",
             ActionKind.Wait => $"设置等待量，当前时钟单位为 {unit}。",
             ActionKind.Launch => "选择本地 EXE。后续输入会使用该进程的前台窗口。",
             ActionKind.LoopStart => "设置重复次数，并在循环末尾放置「循环结束」。",
@@ -242,9 +251,21 @@ internal sealed class MacroStepDialog : Form
         }
 
         Point point = Cursor.Position;
+        if (coordinate.SelectedIndex == (int)ClickCoordinate.TargetWindow)
+        {
+            var target = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+            if (WindowsInput.TryGetWindowBounds(target.Window, out Rectangle bounds))
+            {
+                point = new Point(point.X - bounds.Left, point.Y - bounds.Top);
+                hint.Text = $"已取窗口坐标 ({point.X}, {point.Y})。";
+            }
+            else
+                hint.Text = "未能读取目标窗口，已使用屏幕坐标。";
+        }
+        else
+            hint.Text = $"已取屏幕坐标 ({point.X}, {point.Y})。";
         x.Value = point.X;
         y.Value = point.Y;
-        hint.Text = $"已取点 ({point.X}, {point.Y})。";
     }
 
     private void ConfirmStep()
@@ -257,7 +278,8 @@ internal sealed class MacroStepDialog : Form
             ActionKind.Keys => new MacroStep { Kind = ActionKind.Keys, Key = chord.Key, Modifiers = chord.Modifiers },
             ActionKind.Click => new MacroStep
             {
-                Kind = ActionKind.Click, Button = (ClickButton)clickButton.SelectedIndex, X = (int)x.Value, Y = (int)y.Value,
+                Kind = ActionKind.Click, Button = (ClickButton)clickButton.SelectedIndex,
+                Coordinate = (ClickCoordinate)coordinate.SelectedIndex, X = (int)x.Value, Y = (int)y.Value,
             },
             ActionKind.Wait => new MacroStep { Kind = ActionKind.Wait, Units = (int)wait.Value },
             ActionKind.Launch => new MacroStep { Kind = ActionKind.Launch, Executable = executable.Text.Trim() },

@@ -87,6 +87,7 @@ internal static class MacroCode
         [DataMember(Name = "clock", Order = 1, EmitDefaultValue = false)] public ClockData? Clock { get; set; }
         [DataMember(Name = "trigger", Order = 2, EmitDefaultValue = false)] public TriggerData? Trigger { get; set; }
         [DataMember(Name = "steps", Order = 3)] public List<StepData>? Steps { get; set; }
+        [DataMember(Name = "favorite", EmitDefaultValue = false)] public bool Favorite { get; set; }
 
         internal static Entry From(MacroRecipe macro) => new()
         {
@@ -102,6 +103,7 @@ internal static class MacroCode
                 MinuteOfDay = trigger.MinuteOfDay, Target = trigger.TargetExe,
             } : null,
             Steps = macro.Steps.Select(StepData.From).ToList(),
+            Favorite = macro.Favorite,
         };
 
         internal MacroRecipe Build()
@@ -121,6 +123,7 @@ internal static class MacroCode
                     MinuteOfDay = trigger.MinuteOfDay ?? 540, TargetExe = trigger.Target,
                 } : null,
                 Steps = Steps?.Select(step => step?.Build() ?? throw new FormatException("步骤不能为空。")).ToList() ?? [],
+                Favorite = Favorite,
             };
             if (result.Validate() is string error)
                 throw new FormatException(error);
@@ -158,6 +161,7 @@ internal static class MacroCode
         [DataMember(Name = "key", EmitDefaultValue = false)] public string? Key { get; set; }
         [DataMember(Name = "modifiers", EmitDefaultValue = false)] public string? Modifiers { get; set; }
         [DataMember(Name = "button", EmitDefaultValue = false)] public string? Button { get; set; }
+        [DataMember(Name = "coordinate", EmitDefaultValue = false)] public string? Coordinate { get; set; }
         [DataMember(Name = "x", EmitDefaultValue = false)] public int? X { get; set; }
         [DataMember(Name = "y", EmitDefaultValue = false)] public int? Y { get; set; }
         [DataMember(Name = "duration", EmitDefaultValue = false)] public int? Duration { get; set; }
@@ -171,6 +175,7 @@ internal static class MacroCode
             Key = step.Kind == ActionKind.Keys ? step.Key.ToString() : null,
             Modifiers = step.Modifiers == 0 ? null : step.Modifiers.ToString(),
             Button = step.Kind == ActionKind.Click ? step.Button.ToString() : null,
+            Coordinate = step.Kind == ActionKind.Click ? step.Coordinate.ToString() : null,
             X = step.Kind == ActionKind.Click ? step.X : null,
             Y = step.Kind == ActionKind.Click ? step.Y : null,
             Duration = step.Kind == ActionKind.Wait ? step.Duration : null,
@@ -187,6 +192,7 @@ internal static class MacroCode
                 Kind = Parse(Type, ActionKind.Text), Text = Text ?? "", Variable = Variable,
                 Model = Model, Prompt = Prompt, Key = Parse(Key, Keys.None),
                 Modifiers = Parse<Modifiers>(Modifiers, 0), Button = Parse(Button, ClickButton.Left),
+                Coordinate = Parse(Coordinate, ClickCoordinate.Screen),
                 X = X ?? 0, Y = Y ?? 0, Units = Duration ?? 0,
                 Repetitions = Repeat ?? 0, Executable = Executable,
             };

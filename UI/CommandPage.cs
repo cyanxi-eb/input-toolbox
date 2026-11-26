@@ -22,6 +22,7 @@ internal sealed class CommandPage : UserControl
     private readonly NumericUpDown timeout = new() { Minimum = 1, Maximum = 600, Value = 30, Width = 60,
         AccessibleName = "超时秒数" };
     private readonly CheckBox allow = new() { Text = "允许本机程序预览和运行此命令", AutoSize = true };
+    private readonly CheckBox favorite = new() { Text = "收藏", AutoSize = true };
     private readonly CheckBox live = new() { Text = "实时输出", AutoSize = true, Checked = true };
     private readonly CheckBox pretty = new() { Text = "JSON 换行", AutoSize = true, Checked = true };
     private readonly Timer liveTimer = new() { Interval = 120 };
@@ -106,7 +107,7 @@ internal sealed class CommandPage : UserControl
             (name, SizeType.AutoSize, 0),
             (Theme.Row(driver, targetLabel, target, Theme.Label("超时（秒）"), timeout), SizeType.AutoSize, 0),
             (hint, SizeType.AutoSize, 0),
-            (Theme.Row(allow, live, pretty), SizeType.AutoSize, 0),
+            (Theme.Row(allow, favorite, live, pretty), SizeType.AutoSize, 0),
             (script, SizeType.Percent, 55),
             (Theme.Row(save, remove, preview, fill, execute, cancelRun), SizeType.AutoSize, 0),
             (runStatus, SizeType.AutoSize, 0),
@@ -173,6 +174,7 @@ internal sealed class CommandPage : UserControl
         target.TextChanged += (_, _) => MarkDirty();
         timeout.ValueChanged += (_, _) => MarkDirty();
         allow.CheckedChanged += (_, _) => MarkDirty();
+        favorite.CheckedChanged += (_, _) => MarkDirty();
         driver.SelectedIndexChanged += (_, _) => { DescribeDriver(); MarkDirty(); };
         save.Click += (_, _) => Save();
         remove.Click += (_, _) => Remove();
@@ -221,6 +223,16 @@ internal sealed class CommandPage : UserControl
         DescribeDriver();
     }
 
+    internal void MarkUsed(Guid id)
+    {
+        var entry = entries.FirstOrDefault(item => item.Id == id);
+        if (entry is null)
+            return;
+        entry.LastUsedUtc = DateTime.UtcNow;
+        storage.Save(entries);
+        RefreshList();
+    }
+
     private void RefreshServers()
     {
         Guid keep = servers.SelectedIndex >= 0 && servers.SelectedIndex <= serverList.Count ? SelectedServerId : Guid.Empty;
@@ -255,6 +267,7 @@ internal sealed class CommandPage : UserControl
             Driver = scope != Guid.Empty ? CommandDriver.Ssh : (CommandDriver)driver.SelectedIndex,
             Destination = scope == Guid.Empty && target.Enabled ? target.Text.Trim() : "",
             TimeoutSeconds = (int)timeout.Value, AllowProgram = allow.Checked, ServerId = scope,
+            Favorite = favorite.Checked, LastUsedUtc = draft.LastUsedUtc,
         };
     }
 
@@ -361,6 +374,7 @@ internal sealed class CommandPage : UserControl
         target.Text = entry.Destination;
         timeout.Value = entry.TimeoutSeconds;
         allow.Checked = entry.AllowProgram;
+        favorite.Checked = entry.Favorite;
         driver.SelectedIndex = (int)entry.Driver;
         selectingServer = true;
         int index = serverList.FindIndex(item => item.Id == entry.ServerId);
@@ -407,7 +421,9 @@ internal sealed class CommandPage : UserControl
         list.Items.Clear();
         string query = filter.Text.Trim();
         Guid scope = SelectedServerId;
-        list.Items.AddRange(entries.Where(entry => entry.ServerId == scope && MatchesFilter(entry, query)).ToArray());
+        list.Items.AddRange(entries.Where(entry => entry.ServerId == scope && MatchesFilter(entry, query))
+            .OrderByDescending(entry => entry.Favorite).ThenByDescending(entry => entry.LastUsedUtc)
+            .ThenBy(entry => entry.Name).ToArray());
         list.SelectedItem = entries.Find(entry => entry.Id == draft.Id);
         list.EndUpdate();
         loading = false;

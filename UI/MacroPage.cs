@@ -18,6 +18,7 @@ internal sealed class MacroPage : UserControl
     };
     private readonly TextBox filter = new() { Dock = DockStyle.Fill, AccessibleName = "搜索宏" };
     private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "宏名称" };
+    private readonly CheckBox favorite = new() { Text = "收藏", AutoSize = true, AccessibleName = "收藏宏" };
     private readonly MacroSequence sequence = new();
     private readonly MacroTimeline timeline = new();
     private readonly ListView stepsView = new()
@@ -29,6 +30,7 @@ internal sealed class MacroPage : UserControl
     private readonly Panel board = new() { Dock = DockStyle.Fill, Margin = new Padding(0, 7, 0, 7) };
     private readonly Panel timelinePane = new() { Dock = DockStyle.Fill, BackColor = Theme.Background, Visible = false };
     private readonly Button play = Theme.Button("运行宏", primary: true);
+    private readonly Button preflight = Theme.Button("预检");
     private readonly Button stop = Theme.Button("停止");
     private readonly Button save = Theme.Button("保存");
     private readonly Button edit = Theme.Button("编辑");
@@ -63,6 +65,7 @@ internal sealed class MacroPage : UserControl
     private ClockSettings? savedClock;
     private MacroTrigger? savedTrigger;
     private bool savedAllowProgram;
+    private bool savedFavorite;
     private Guid? activeId;
     private ClockSettings? clock;
     private MacroTrigger? trigger;
@@ -82,6 +85,7 @@ internal sealed class MacroPage : UserControl
     internal event Action? WorkspaceChanged;
     internal event Action? ShortcutSettingsRequested;
     internal event Action? LogRequested;
+    internal event Action? PreflightRequested;
 
     internal MacroPage(MacroLibrary? library)
     {
@@ -169,7 +173,7 @@ internal sealed class MacroPage : UserControl
             (paste, SizeType.AutoSize, 0));
         libraryColumn.BackColor = Color.White;
         var viewOptions = Theme.Row(sequenceView, timelineView, listView, add);
-        var headerButtons = Theme.Row(options, stop, play, save);
+        var headerButtons = Theme.Row(options, stop, preflight, play, save);
         headerButtons.FlowDirection = FlowDirection.RightToLeft;
         var header = new TableLayoutPanel
         {
@@ -178,7 +182,7 @@ internal sealed class MacroPage : UserControl
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var nameHeader = Theme.Stack(Padding.Empty,
-            (Theme.Row(Theme.Label("宏名称", 10, bold: true), state), SizeType.AutoSize, 0),
+            (Theme.Row(Theme.Label("宏名称", 10, bold: true), state, favorite), SizeType.AutoSize, 0),
             (name, SizeType.AutoSize, 0));
         nameHeader.AutoSize = true;
         nameHeader.AutoSizeMode = AutoSizeMode.GrowAndShrink;
@@ -221,6 +225,10 @@ internal sealed class MacroPage : UserControl
 
         schemeMenu.Items.Add("新建方案", null, (_, _) => CreateScheme());
         schemeMenu.Items.Add("方案代码", null, (_, _) => EditSchemeCode());
+        var templates = new ToolStripMenuItem("从模板新建宏");
+        templates.DropDownItems.Add("循环输入", null, (_, _) => CreateTemplate("循环输入"));
+        templates.DropDownItems.Add("按键与等待", null, (_, _) => CreateTemplate("按键与等待"));
+        schemeMenu.Items.Add(templates);
         schemeOptions.Click += (_, _) => schemeMenu.Show(schemeOptions, new Point(0, schemeOptions.Height));
         menus.Items.Add("时钟与触发", null, (_, _) => EditSettings());
         menus.Items.Add("宏代码", null, (_, _) => EditMacroCode());
@@ -239,6 +247,7 @@ internal sealed class MacroPage : UserControl
         sequence.ContextMenuStrip = stepMenu;
 
         name.TextChanged += (_, _) => MarkDirty();
+        favorite.CheckedChanged += (_, _) => MarkDirty();
         schemes.SelectedIndexChanged += (_, _) => SwitchScheme();
         presets.SelectedIndexChanged += (_, _) => ChangePreset();
         filter.TextChanged += (_, _) => PopulatePresets();
@@ -260,6 +269,7 @@ internal sealed class MacroPage : UserControl
             PlayRequested?.Invoke();
         };
         stop.Click += (_, _) => StopRequested?.Invoke();
+        preflight.Click += (_, _) => PreflightRequested?.Invoke();
         edit.Click += (_, _) =>
         {
             if (selected >= 0)
@@ -351,7 +361,9 @@ internal sealed class MacroPage : UserControl
         e.Graphics.FillRectangle(fill, e.Bounds);
         var bounds = e.Bounds;
         bounds.Inflate(-8, 0);
-        TextRenderer.DrawText(e.Graphics, presets.Items[e.Index].ToString(), presets.Font, bounds,
+        string label = presets.Items[e.Index] is MacroRecipe macro && macro.Favorite
+            ? "★ " + macro : presets.Items[e.Index].ToString()!;
+        TextRenderer.DrawText(e.Graphics, label, presets.Font, bounds,
             selectedItem ? Theme.Accent : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
             TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         if ((e.State & DrawItemState.Focus) != 0 && presets.Focused)
@@ -368,6 +380,7 @@ internal sealed class MacroPage : UserControl
     {
         Id = draftId, Name = name.Text.Trim().Length == 0 ? "未命名宏" : name.Text.Trim(),
         Steps = steps.ToList(), Timing = clock, Trigger = trigger, AllowProgram = allowProgram,
+        Favorite = favorite.Checked,
     };
     private MacroScheme ActiveScheme => workspace.Schemes.First(scheme => scheme.Id == workspace.ActiveScheme);
 
@@ -519,7 +532,8 @@ internal sealed class MacroPage : UserControl
         if (!loading)
         {
             dirty = name.Text != savedName || !ReferenceEquals(clock, savedClock) ||
-                !ReferenceEquals(trigger, savedTrigger) || allowProgram != savedAllowProgram || !steps.SequenceEqual(savedSteps);
+                !ReferenceEquals(trigger, savedTrigger) || allowProgram != savedAllowProgram ||
+                favorite.Checked != savedFavorite || !steps.SequenceEqual(savedSteps);
             if (temporary)
                 Scratch = steps.Count == 1 && steps[0].Kind == ActionKind.Text &&
                     !string.IsNullOrEmpty(steps[0].Text) ? new MacroRecipe { Id = draftId, Name = "临时输入", Steps = [steps[0]] } : null;
@@ -744,7 +758,8 @@ internal sealed class MacroPage : UserControl
         string query = filter.Text.Trim();
         presets.Items.Clear();
         presets.Items.Add("当前草稿");
-        presets.Items.AddRange(ActiveScheme.Macros.Where(macro => MatchesFilter(macro, query)).ToArray());
+        presets.Items.AddRange(ActiveScheme.Macros.Where(macro => MatchesFilter(macro, query))
+            .OrderByDescending(macro => macro.Favorite).ThenBy(macro => macro.Name).ToArray());
         if (keep is Guid id)
             presets.SelectedItem = presets.Items.Cast<object>().OfType<MacroRecipe>()
                 .FirstOrDefault(macro => macro.Id == id);
@@ -815,11 +830,13 @@ internal sealed class MacroPage : UserControl
         clock = recipe?.Timing;
         trigger = recipe?.Trigger;
         allowProgram = recipe?.AllowProgram ?? false;
+        favorite.Checked = recipe?.Favorite ?? false;
         savedName = name.Text;
         savedSteps = steps.ToArray();
         savedClock = clock;
         savedTrigger = trigger;
         savedAllowProgram = allowProgram;
+        savedFavorite = favorite.Checked;
         if (!keepHistory)
         {
             undoSteps.Clear();
@@ -887,6 +904,38 @@ internal sealed class MacroPage : UserControl
             (planName, SizeType.AutoSize, 0), (Theme.Row(ok), SizeType.AutoSize, 0)));
         if (dialog.ShowDialog(this) == DialogResult.OK)
             AddScheme(new MacroScheme { Name = planName.Text.Trim() });
+    }
+
+    private void CreateTemplate(string template)
+    {
+        if (!ConfirmDiscard())
+            return;
+        var recipe = template == "循环输入"
+            ? new MacroRecipe
+            {
+                Name = UniqueName("循环输入"),
+                Steps =
+                [
+                    new MacroStep { Kind = ActionKind.LoopStart, Repetitions = 3 },
+                    new MacroStep { Kind = ActionKind.Text, Text = "示例文字" },
+                    new MacroStep { Kind = ActionKind.Wait, Units = 250 },
+                    new MacroStep { Kind = ActionKind.LoopEnd },
+                ],
+            }
+            : new MacroRecipe
+            {
+                Name = UniqueName("按键与等待"),
+                Steps =
+                [
+                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.Enter },
+                    new MacroStep { Kind = ActionKind.Wait, Units = 250 },
+                ],
+            };
+        if (SaveMacros(ActiveScheme.Macros.Append(recipe).ToList()))
+        {
+            LoadDraft(recipe);
+            StatusChanged?.Invoke($"已从「{template}」创建宏，请按需修改后保存。");
+        }
     }
 
     private void AddScheme(MacroScheme scheme)
@@ -960,6 +1009,7 @@ internal sealed class MacroPage : UserControl
         copy.Name = UniqueName(copy.Name);
         copy.Trigger = null;
         copy.AllowProgram = false;
+        copy.Favorite = false;
         if (SaveMacros(ActiveScheme.Macros.Append(copy).ToList()))
         {
             LoadDraft(copy);

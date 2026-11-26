@@ -4,6 +4,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -73,6 +74,30 @@ internal sealed class Playback : IDisposable
                 return true;
         }
         return false;
+    }
+
+    internal static IReadOnlyList<string> Diagnose(MacroRecipe macro, InputTarget target)
+    {
+        var issues = new List<string>();
+        if (macro.Validate() is string validation)
+            issues.Add(validation);
+        if (NeedsInitialTarget(macro) && (target.Window == IntPtr.Zero || target.Process == 0))
+            issues.Add("这个宏需要目标窗口，请先绑定或点选目标。");
+        var variables = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var step in macro.Steps)
+        {
+            if (step.Kind == ActionKind.Launch && !File.Exists(step.Executable))
+                issues.Add($"找不到要启动的应用：{Path.GetFileName(step.Executable)}。");
+            if (step.Kind == ActionKind.Text && step.Variable is string variable &&
+                !variables.Contains(variable))
+                issues.Add($"文字动作引用了尚未生成的变量：{variable}。");
+            if (step.Kind == ActionKind.Ai && step.Variable is string outputVariable)
+                variables.Add(outputVariable);
+            if (step.Kind == ActionKind.Click && step.Coordinate == ClickCoordinate.Screen &&
+                target.Window != IntPtr.Zero && !WindowsInput.CanClick(target, new Point(step.X, step.Y)))
+                issues.Add($"屏幕坐标 ({step.X}, {step.Y}) 当前不在目标窗口内。");
+        }
+        return issues.Distinct(StringComparer.Ordinal).ToArray();
     }
 
     private string Reject(string message)
@@ -252,13 +277,18 @@ internal sealed class Playback : IDisposable
         }
         else if (step.Kind == ActionKind.Click)
         {
-            var point = new Point(step.X, step.Y);
-            if (!WindowsInput.CanClick(current.Target, point))
+            var point = WindowsInput.ResolveClickPoint(current.Target, step);
+            if (point is not Point resolved)
+            {
+                Stop("无法读取目标窗口位置，宏已停止。");
+                return false;
+            }
+            if (!WindowsInput.CanClick(current.Target, resolved))
             {
                 Stop("点击位置不在目标窗口内，宏已停止。");
                 return false;
             }
-            sent = WindowsInput.SendClick(point, step.Button);
+            sent = WindowsInput.SendClick(resolved, step.Button);
         }
         else
         {

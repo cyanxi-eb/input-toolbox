@@ -122,6 +122,24 @@ internal static class WindowsInput
         return GetAncestor(WindowFromPoint(point), 2) == target.Window;
     }
 
+    internal static Point? ResolveClickPoint(InputTarget target, MacroStep step)
+    {
+        if (step.Coordinate == ClickCoordinate.Screen)
+            return new Point(step.X, step.Y);
+        var bounds = new RECT();
+        return target.Window != IntPtr.Zero && GetWindowRect(target.Window, ref bounds)
+            ? new Point(bounds.Left + step.X, bounds.Top + step.Y) : null;
+    }
+
+    internal static bool TryGetWindowBounds(IntPtr window, out Rectangle bounds)
+    {
+        var rectangle = new RECT();
+        bool result = window != IntPtr.Zero && GetWindowRect(window, ref rectangle);
+        bounds = result ? Rectangle.FromLTRB(rectangle.Left, rectangle.Top, rectangle.Right, rectangle.Bottom) :
+            Rectangle.Empty;
+        return result;
+    }
+
     internal static bool SendClick(Point point, ClickButton button)
     {
         Rectangle desktop = SystemInformation.VirtualScreen;
@@ -230,6 +248,9 @@ internal static class WindowsInput
     private static extern IntPtr WindowFromPoint(Point point);
 
     [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr window, ref RECT rectangle);
+
+    [DllImport("user32.dll")]
     private static extern IntPtr GetAncestor(IntPtr window, uint flags);
 
     [DllImport("user32.dll")]
@@ -246,6 +267,15 @@ internal static class WindowsInput
 
     [DllImport("user32.dll")]
     private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThreadInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        internal int Left;
+        internal int Top;
+        internal int Right;
+        internal int Bottom;
+    }
 
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);

@@ -10,6 +10,7 @@ namespace KeyboardTyper;
 
 internal enum ActionKind { Text, Keys, Click, Wait, Launch, LoopStart, LoopEnd, Ai }
 internal enum ClickButton { Left, Right, Middle }
+internal enum ClickCoordinate { Screen, TargetWindow }
 internal enum ClockKind { Milliseconds, Frames, Ticks, CounterFile }
 internal enum TriggerKind { Manual, Shortcut, Interval, Daily, Foreground }
 
@@ -21,6 +22,7 @@ internal sealed class MacroStep
     [DataMember] internal Modifiers Modifiers { get; set; }
     [DataMember] internal Keys Key { get; set; }
     [DataMember] internal ClickButton Button { get; set; }
+    [DataMember] internal ClickCoordinate Coordinate { get; set; }
     [DataMember] internal int X { get; set; }
     [DataMember] internal int Y { get; set; }
     [DataMember] internal int Milliseconds { get; set; }
@@ -45,7 +47,8 @@ internal sealed class MacroStep
         ActionKind.Text => (!string.IsNullOrEmpty(Text) && string.IsNullOrEmpty(Variable)) ||
             (string.IsNullOrEmpty(Text) && IsVariable(Variable)),
         ActionKind.Keys => ((uint)Modifiers & ~0xFu) == 0 && Array.IndexOf(PlaybackKeys, Key) >= 0,
-        ActionKind.Click => Enum.IsDefined(typeof(ClickButton), Button),
+        ActionKind.Click => Enum.IsDefined(typeof(ClickButton), Button) &&
+            Enum.IsDefined(typeof(ClickCoordinate), Coordinate),
         ActionKind.Wait => Duration is >= 1 and <= 86_400_000,
         ActionKind.Launch => IsLocalPath(Executable) && Executable!.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
         ActionKind.LoopStart => Repetitions is >= 2 and <= 100000,
@@ -64,23 +67,14 @@ internal sealed class MacroStep
 
     internal string TypeName => NameOf(Kind);
 
-    internal static string NameOf(ActionKind kind) => kind switch
-    {
-        ActionKind.Text => "键盘文字",
-        ActionKind.Keys => "按键组合",
-        ActionKind.Click => "鼠标点击",
-        ActionKind.Wait => "等待",
-        ActionKind.Launch => "打开应用",
-        ActionKind.LoopStart => "循环开始",
-        ActionKind.LoopEnd => "循环结束",
-        _ => "AI 文本",
-    };
+    internal static string NameOf(ActionKind kind) => ActionCatalog.NameOf(kind);
 
     internal string Description => Kind switch
     {
         ActionKind.Text => string.IsNullOrEmpty(Variable) ? $"已隐藏 · {Text?.Length ?? 0} 个字符" : $"变量 {Variable}",
         ActionKind.Keys => new Hotkey(Modifiers, Key).ToString(),
-        ActionKind.Click => $"{ButtonName(Button)}  ({X}, {Y})",
+        ActionKind.Click => $"{ButtonName(Button)}  ({X}, {Y})" +
+            (Coordinate == ClickCoordinate.TargetWindow ? " · 窗口" : " · 屏幕"),
         ActionKind.Wait => Duration.ToString(),
         ActionKind.Launch => Path.GetFileName(Executable),
         ActionKind.LoopStart => $"重复 {Repetitions} 次",
@@ -105,6 +99,7 @@ internal sealed class MacroRecipe
     [DataMember] internal ClockSettings? Timing { get; set; }
     [DataMember] internal MacroTrigger? Trigger { get; set; }
     [DataMember(EmitDefaultValue = false)] internal bool AllowProgram { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal bool Favorite { get; set; }
 
     public override string ToString() => Name;
 

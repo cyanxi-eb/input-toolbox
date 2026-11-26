@@ -14,6 +14,7 @@ internal sealed class MainForm : Form
     private readonly MacroPage macros;
     private readonly CommandPage commands;
     private readonly WorkspaceStorage workspaceStorage;
+    private readonly RunHistoryStore historyStore;
     private readonly Playback playback = new();
     private readonly RunLedger runs = new();
     private readonly ControlService control;
@@ -36,6 +37,7 @@ internal sealed class MainForm : Form
     {
         library ??= new MacroLibrary();
         workspaceStorage = new WorkspaceStorage(library.DirectoryPath);
+        historyStore = new RunHistoryStore(library.DirectoryPath);
         commandLibrary ??= new CommandLibrary(library.DirectoryPath);
         serverLibrary ??= new ServerLibrary(library.DirectoryPath);
         macros = new MacroPage(library) { Dock = DockStyle.Fill };
@@ -62,6 +64,9 @@ internal sealed class MainForm : Form
         dataButton.Click += (_, _) => dataMenu.Show(dataButton, new Point(0, dataButton.Height));
         dataButton.Disposed += (_, _) => dataMenu.Dispose();
         var header = Theme.Row(title, macroTab, commandTab, dataButton);
+        var storedHistory = historyStore.Load();
+        foreach (var item in storedHistory.Skip(Math.Max(0, storedHistory.Count - 40)))
+            history.Enqueue(item.Report);
         var workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         workspace.Controls.AddRange([macros, commands]);
         void ShowCommands(bool show)
@@ -110,6 +115,7 @@ internal sealed class MainForm : Form
         macros.ShortcutSettingsRequested += () => shortcutWindow.ShowDialog(this);
         macros.WorkspaceChanged += ConfigureTriggers;
         macros.LogRequested += ShowHistory;
+        macros.PreflightRequested += PreflightMacro;
         playback.StatusChanged += SetStatus;
         playback.ProgressChanged += macros.SetProgress;
         playback.Finished += Record;
@@ -241,6 +247,7 @@ internal sealed class MainForm : Form
     {
         try
         {
+            commands.MarkUsed(entry.Id);
             commands.DisplayRun(control.StartCommand(entry, false));
             SetStatus($"正在执行命令 · {entry.Name}");
         }
@@ -248,6 +255,16 @@ internal sealed class MainForm : Form
         {
             SetStatus(error.Message);
         }
+    }
+
+    private void PreflightMacro()
+    {
+        var issues = Playback.Diagnose(macros.Current, lastTarget);
+        MessageBox.Show(this, issues.Count == 0
+            ? "预检通过。运行时仍会检查目标窗口和输入焦点。"
+            : string.Join(Environment.NewLine, issues.Select(issue => "· " + issue)),
+            issues.Count == 0 ? "宏预检" : "宏预检发现问题",
+            MessageBoxButtons.OK, issues.Count == 0 ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
     }
 
     private void ObserveRun(WorkbenchRun run)
@@ -338,6 +355,10 @@ internal sealed class MainForm : Form
         if (history.Count == 40)
             history.Dequeue();
         history.Enqueue($"{DateTime.Now:HH:mm:ss} · {report}");
+        historyStore.Save(history.Select(item => new RunHistoryEntry
+        {
+            StartedLocal = DateTime.Now, Report = item,
+        }));
     }
 
     private void ShowHistory()
@@ -406,6 +427,12 @@ internal sealed class MainForm : Form
 
     private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false)
     {
+        var diagnosis = Playback.Diagnose(macro, lastTarget);
+        if (diagnosis.Count != 0)
+        {
+            SetStatus(diagnosis[0]);
+            return;
+        }
         if (!Enabled)
             return;
 

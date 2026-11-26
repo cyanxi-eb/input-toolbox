@@ -33,6 +33,8 @@ internal static class Program
             WorkspaceChecks.Run();
             CheckMacroSearch();
             CheckCommandSearch();
+            CheckMacroPreflight();
+            CheckActionCatalogAndHistory();
             CheckAi().GetAwaiter().GetResult();
             CommandChecks.CheckRunner().GetAwaiter().GetResult();
             CommandChecks.CheckLiveView();
@@ -92,6 +94,50 @@ internal static class Program
         Expect(CommandPage.MatchesFilter(command, "ChildItem"), "Command content search failed.");
         Expect(CommandPage.MatchesFilter(command, "PowerShell7"), "Command driver search failed.");
         Expect(!CommandPage.MatchesFilter(command, "不存在"), "Command search returned a false positive.");
+    }
+
+    private static void CheckMacroPreflight()
+    {
+        var macro = new MacroRecipe
+        {
+            Name = "窗口动作",
+            Steps =
+            [
+                new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow, X = 12, Y = 18 },
+                new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" },
+            ],
+        };
+        var issues = Playback.Diagnose(macro, new InputTarget(IntPtr.Zero, 0));
+        Expect(issues.Any(issue => issue.Contains("目标窗口")), "Preflight missed a missing target window.");
+        var broken = new MacroRecipe
+        {
+            Name = "缺少应用",
+            Steps = [new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\does-not-exist\InputTool.exe" }],
+        };
+        Expect(Playback.Diagnose(broken, new InputTarget(IntPtr.Zero, 0))
+            .Any(issue => issue.Contains("找不到要启动")), "Preflight missed a missing application.");
+        var portable = MacroCode.ReadMacro(MacroCode.Write(macro));
+        Expect(portable.Steps[0].Coordinate == ClickCoordinate.TargetWindow,
+            "Window-relative click coordinate did not round-trip.");
+    }
+
+    private static void CheckActionCatalogAndHistory()
+    {
+        Expect(ActionCatalog.Descriptors.Count == Enum.GetValues(typeof(ActionKind)).Length,
+            "Action catalog does not cover every action.");
+        string folder = Path.Combine(Path.GetTempPath(), "InputToolbox.History." + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new RunHistoryStore(folder);
+            Expect(store.Save([new RunHistoryEntry { StartedLocal = DateTime.Now, Report = "示例运行" }]),
+                "Run history did not save.");
+            Expect(store.Load().Single().Report == "示例运行", "Run history did not reload.");
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
     }
 
     private static MacroStep Delay(int amount) => new() { Kind = ActionKind.Wait, Units = amount };

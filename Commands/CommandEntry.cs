@@ -23,6 +23,8 @@ internal sealed class CommandEntry
     [DataMember] internal int TimeoutSeconds { get; set; } = 30;
     [DataMember] internal bool AllowProgram { get; set; }
     [DataMember] internal Guid ServerId { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal bool Favorite { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal DateTime? LastUsedUtc { get; set; }
 
     public override string ToString() => Name;
     internal string[] Parameters => Placeholder.Matches(Script).Cast<Match>()
