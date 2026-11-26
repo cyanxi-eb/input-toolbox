@@ -95,7 +95,7 @@ internal sealed class CommandPage : UserControl
             (Theme.Label("服务器方案"), SizeType.AutoSize, 0),
             (servers, SizeType.AutoSize, 0),
             (Theme.Row(manage), SizeType.AutoSize, 0),
-            (Theme.Label("按名称或执行方式搜索"), SizeType.AutoSize, 0),
+            (Theme.Label("按名称、目标或内容搜索"), SizeType.AutoSize, 0),
             (filter, SizeType.AutoSize, 0), (list, SizeType.Percent, 100),
             (Theme.Row(newCommand), SizeType.AutoSize, 0));
         libraryColumn.BackColor = Color.White;
@@ -407,12 +407,20 @@ internal sealed class CommandPage : UserControl
         list.Items.Clear();
         string query = filter.Text.Trim();
         Guid scope = SelectedServerId;
-        list.Items.AddRange(entries.Where(entry => entry.ServerId == scope &&
-            (entry.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
-                entry.Driver.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0)).ToArray());
+        list.Items.AddRange(entries.Where(entry => entry.ServerId == scope && MatchesFilter(entry, query)).ToArray());
         list.SelectedItem = entries.Find(entry => entry.Id == draft.Id);
         list.EndUpdate();
         loading = false;
+    }
+
+    internal static bool MatchesFilter(CommandEntry entry, string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return true;
+        return entry.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+            entry.Driver.ToString().IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 ||
+            entry.Destination.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+            entry.Script.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0;
     }
 
     private void Save()

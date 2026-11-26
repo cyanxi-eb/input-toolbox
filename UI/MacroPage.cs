@@ -16,6 +16,7 @@ internal sealed class MacroPage : UserControl
     {
         Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None, AccessibleName = "宏库",
     };
+    private readonly TextBox filter = new() { Dock = DockStyle.Fill, AccessibleName = "搜索宏" };
     private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "宏名称" };
     private readonly MacroSequence sequence = new();
     private readonly MacroTimeline timeline = new();
@@ -161,6 +162,8 @@ internal sealed class MacroPage : UserControl
             (schemeRow, SizeType.AutoSize, 0),
             (arm, SizeType.AutoSize, 0),
             (macroList, SizeType.AutoSize, 0),
+            (Theme.Label("按名称或动作搜索"), SizeType.AutoSize, 0),
+            (filter, SizeType.AutoSize, 0),
             (presets, SizeType.Percent, 100),
             (create, SizeType.AutoSize, 0),
             (paste, SizeType.AutoSize, 0));
@@ -223,6 +226,7 @@ internal sealed class MacroPage : UserControl
         menus.Items.Add("宏代码", null, (_, _) => EditMacroCode());
         menus.Items.Add("快捷键", null, (_, _) => ShortcutSettingsRequested?.Invoke());
         menus.Items.Add("运行记录", null, (_, _) => LogRequested?.Invoke());
+        menus.Items.Add("复制当前宏", null, (_, _) => DuplicateMacro());
         menus.Items.Add(new ToolStripSeparator());
         menus.Items.Add("清除临时文字", null, (_, _) => ClearScratch());
         menus.Items.Add(delete);
@@ -237,6 +241,7 @@ internal sealed class MacroPage : UserControl
         name.TextChanged += (_, _) => MarkDirty();
         schemes.SelectedIndexChanged += (_, _) => SwitchScheme();
         presets.SelectedIndexChanged += (_, _) => ChangePreset();
+        filter.TextChanged += (_, _) => PopulatePresets();
         arm.CheckedChanged += (_, _) => WorkspaceChanged?.Invoke();
         paste.Click += (_, _) => PasteClipboard();
         save.Click += (_, _) => Save();
@@ -735,10 +740,24 @@ internal sealed class MacroPage : UserControl
     private void PopulatePresets()
     {
         loading = true;
+        Guid? keep = (presets.SelectedItem as MacroRecipe)?.Id;
+        string query = filter.Text.Trim();
         presets.Items.Clear();
         presets.Items.Add("当前草稿");
-        presets.Items.AddRange(ActiveScheme.Macros.ToArray());
+        presets.Items.AddRange(ActiveScheme.Macros.Where(macro => MatchesFilter(macro, query)).ToArray());
+        if (keep is Guid id)
+            presets.SelectedItem = presets.Items.Cast<object>().OfType<MacroRecipe>()
+                .FirstOrDefault(macro => macro.Id == id);
         loading = false;
+    }
+
+    internal static bool MatchesFilter(MacroRecipe macro, string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return true;
+        return macro.Name.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+            macro.Steps.Any(step => step.TypeName.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
+                step.Description.IndexOf(query, StringComparison.CurrentCultureIgnoreCase) >= 0);
     }
 
     private void UpdateSelection()
@@ -915,6 +934,48 @@ internal sealed class MacroPage : UserControl
             LoadDraft(null);
             StatusChanged?.Invoke("宏已删除。");
         }
+    }
+
+    private void DuplicateMacro()
+    {
+        if (activeId is not Guid || !ConfirmDiscard())
+            return;
+        MacroRecipe? source = ActiveScheme.Macros.FirstOrDefault(macro => macro.Id == activeId.Value);
+        if (source is null)
+        {
+            StatusChanged?.Invoke("找不到要复制的已保存宏。");
+            return;
+        }
+        MacroRecipe copy;
+        try
+        {
+            copy = MacroCode.ReadMacro(MacroCode.Write(source));
+        }
+        catch (FormatException error)
+        {
+            StatusChanged?.Invoke(error.Message);
+            return;
+        }
+        copy.Id = Guid.NewGuid();
+        copy.Name = UniqueName(copy.Name);
+        copy.Trigger = null;
+        copy.AllowProgram = false;
+        if (SaveMacros(ActiveScheme.Macros.Append(copy).ToList()))
+        {
+            LoadDraft(copy);
+            StatusChanged?.Invoke("已复制宏，触发器和本机调用权限已关闭。");
+        }
+    }
+
+    private string UniqueName(string original)
+    {
+        string baseName = string.IsNullOrWhiteSpace(original) ? "未命名宏" : original.Trim();
+        string candidate = baseName + " 副本";
+        int suffix = 2;
+        while (ActiveScheme.Macros.Any(macro =>
+            string.Equals(macro.Name, candidate, StringComparison.OrdinalIgnoreCase)))
+            candidate = baseName + $" 副本 {suffix++}";
+        return candidate.Length <= 100 ? candidate : candidate.Substring(0, 100);
     }
 
     private bool SaveMacros(List<MacroRecipe> macros)

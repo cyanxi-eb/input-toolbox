@@ -31,6 +31,8 @@ internal static class Program
             CheckClocks();
             CheckLibraryAndCode();
             WorkspaceChecks.Run();
+            CheckMacroSearch();
+            CheckCommandSearch();
             CheckAi().GetAwaiter().GetResult();
             CommandChecks.CheckRunner().GetAwaiter().GetResult();
             CommandChecks.CheckLiveView();
@@ -61,6 +63,35 @@ internal static class Program
     {
         if (!result)
             throw new InvalidOperationException(description);
+    }
+
+    private static void CheckMacroSearch()
+    {
+        var macro = new MacroRecipe
+        {
+            Name = "日报流程",
+            Steps = [new MacroStep { Kind = ActionKind.Wait, Units = 250 },
+                new MacroStep { Kind = ActionKind.Keys, Key = Keys.Enter }],
+        };
+        Expect(MacroPage.MatchesFilter(macro, "日报"), "Macro name search failed.");
+        Expect(MacroPage.MatchesFilter(macro, "等待"), "Macro action search failed.");
+        Expect(MacroPage.MatchesFilter(macro, "250"), "Macro detail search failed.");
+        Expect(!MacroPage.MatchesFilter(macro, "不存在"), "Macro search returned a false positive.");
+        Expect(MacroPage.MatchesFilter(macro, " "), "Blank macro search should match all.");
+    }
+
+    private static void CheckCommandSearch()
+    {
+        var command = new CommandEntry
+        {
+            Name = "清理缓存", Driver = CommandDriver.PowerShell7, Destination = "demo-host",
+            Script = @"Get-ChildItem -Path C:\Temp",
+        };
+        Expect(CommandPage.MatchesFilter(command, "缓存"), "Command name search failed.");
+        Expect(CommandPage.MatchesFilter(command, "demo-host"), "Command destination search failed.");
+        Expect(CommandPage.MatchesFilter(command, "ChildItem"), "Command content search failed.");
+        Expect(CommandPage.MatchesFilter(command, "PowerShell7"), "Command driver search failed.");
+        Expect(!CommandPage.MatchesFilter(command, "不存在"), "Command search returned a false positive.");
     }
 
     private static MacroStep Delay(int amount) => new() { Kind = ActionKind.Wait, Units = amount };
