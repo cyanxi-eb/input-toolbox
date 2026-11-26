@@ -303,7 +303,7 @@ internal static void CheckPrettyOutput()
         }
         finally
         {
-            foreach (string file in new[] { "macros.v2", "commands.v1", "servers.v1", "macro.json" })
+            foreach (string file in new[] { "macros.v2", "commands.v1", "servers.v1", "macro.json", "run-history.v1" })
                 File.Delete(Path.Combine(folder, file));
             Directory.Delete(folder);
         }
