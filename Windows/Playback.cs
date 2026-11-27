@@ -191,6 +191,16 @@ internal sealed class Playback : IDisposable
             !current.Locked;
         if (NeedsInput(step.Kind))
         {
+            if (!current.Locked && step.Kind != ActionKind.Click)
+            {
+                var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+                if (foreground.Window != IntPtr.Zero && foreground.Process != 0 &&
+                    !WindowsInput.IsDesktopSwitcher(foreground.Window))
+                {
+                    current.Target = foreground;
+                    current.Locked = true;
+                }
+            }
             if (!desktopClick && (!current.Locked || !CheckForeground(current, now)))
             {
                 if (!current.Locked)
