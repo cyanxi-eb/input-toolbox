@@ -34,6 +34,12 @@ internal static class WindowsInput
         return new InputTarget(window, process);
     }
 
+    internal static InputTarget TargetFromPoint(Point point)
+    {
+        IntPtr window = GetAncestor(WindowFromPoint(point), 2);
+        return TargetFromWindow(window);
+    }
+
     internal static string WindowTitle(IntPtr window)
     {
         var title = new StringBuilder(256);
@@ -116,11 +122,16 @@ internal static class WindowsInput
 
     internal static bool CanClick(InputTarget target, Point point)
     {
-        if (!Screen.AllScreens.Any(screen => screen.Bounds.Contains(point)))
+        if (!IsOnScreen(point))
             return false;
+        if (target.Window == IntPtr.Zero)
+            return true;
 
         return GetAncestor(WindowFromPoint(point), 2) == target.Window;
     }
+
+    internal static bool IsOnScreen(Point point) =>
+        Screen.AllScreens.Any(screen => screen.Bounds.Contains(point));
 
     internal static Point? ResolveClickPoint(InputTarget target, MacroStep step)
     {

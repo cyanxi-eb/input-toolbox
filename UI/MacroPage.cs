@@ -98,6 +98,7 @@ internal sealed class MacroPage : UserControl
         var create = Theme.Button("＋ 新建宏");
         var paste = Theme.Button("粘贴临时文字");
         var options = Theme.Button("更多 ▾");
+        var shortcuts = Theme.Button("快捷键");
         var add = Theme.Button("＋ 添加动作");
         add.Name = "addAction";
         var applyInline = Theme.Button("应用");
@@ -172,8 +173,10 @@ internal sealed class MacroPage : UserControl
             (create, SizeType.AutoSize, 0),
             (paste, SizeType.AutoSize, 0));
         libraryColumn.BackColor = Color.White;
+        libraryColumn.AutoScroll = true;
+        libraryColumn.MinimumSize = new Size(220, 0);
         var viewOptions = Theme.Row(sequenceView, timelineView, listView, add);
-        var headerButtons = Theme.Row(options, stop, preflight, play, save);
+        var headerButtons = Theme.Row(shortcuts, options, stop, preflight, play, save);
         headerButtons.FlowDirection = FlowDirection.RightToLeft;
         var header = new TableLayoutPanel
         {
@@ -217,7 +220,7 @@ internal sealed class MacroPage : UserControl
         {
             Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1,
         };
-        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 208));
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 224));
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         columns.Controls.Add(libraryColumn, 0, 0);
         columns.Controls.Add(editorColumn, 1, 0);
@@ -239,6 +242,7 @@ internal sealed class MacroPage : UserControl
         menus.Items.Add("清除临时文字", null, (_, _) => ClearScratch());
         menus.Items.Add(delete);
         options.Click += (_, _) => menus.Show(options, new Point(0, options.Height));
+        shortcuts.Click += (_, _) => ShortcutSettingsRequested?.Invoke();
         var before = stepMenu.Items.Add("在选中动作前插入", null, (_, _) => ShowPalette(selected));
         stepMenu.Items.Add("在选中动作后插入", null, (_, _) => ShowPalette(NextInsertion()));
         var copyAction = stepMenu.Items.Add("复制步骤", null, (_, _) => CopyStep());

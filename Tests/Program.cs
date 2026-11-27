@@ -119,6 +119,14 @@ internal static class Program
         var portable = MacroCode.ReadMacro(MacroCode.Write(macro));
         Expect(portable.Steps[0].Coordinate == ClickCoordinate.TargetWindow,
             "Window-relative click coordinate did not round-trip.");
+        var desktopMacro = new MacroRecipe
+        {
+            Name = "桌面点击",
+            Steps = [new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.Screen, X = 10, Y = 10 }],
+        };
+        Expect(!Playback.NeedsInitialTarget(desktopMacro) &&
+            Playback.Diagnose(desktopMacro, new InputTarget(IntPtr.Zero, 0)).Count == 0,
+            "Screen-coordinate desktop macro still required a selected window.");
     }
 
     private static void CheckActionCatalogAndHistory()

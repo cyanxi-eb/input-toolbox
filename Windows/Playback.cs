@@ -70,7 +70,7 @@ internal sealed class Playback : IDisposable
         {
             if (step.Kind == ActionKind.Launch)
                 return false;
-            if (NeedsInput(step.Kind))
+            if (NeedsTarget(step))
                 return true;
         }
         return false;
@@ -94,8 +94,8 @@ internal sealed class Playback : IDisposable
             if (step.Kind == ActionKind.Ai && step.Variable is string outputVariable)
                 variables.Add(outputVariable);
             if (step.Kind == ActionKind.Click && step.Coordinate == ClickCoordinate.Screen &&
-                target.Window != IntPtr.Zero && !WindowsInput.CanClick(target, new Point(step.X, step.Y)))
-                issues.Add($"屏幕坐标 ({step.X}, {step.Y}) 当前不在目标窗口内。");
+                !WindowsInput.IsOnScreen(new Point(step.X, step.Y)))
+                issues.Add($"屏幕坐标 ({step.X}, {step.Y}) 不在当前显示器范围内。");
         }
         return issues.Distinct(StringComparer.Ordinal).ToArray();
     }
@@ -107,6 +107,8 @@ internal sealed class Playback : IDisposable
     }
 
     private static bool NeedsInput(ActionKind kind) => kind is ActionKind.Text or ActionKind.Keys or ActionKind.Click;
+    private static bool NeedsTarget(MacroStep step) => step.Kind is ActionKind.Text or ActionKind.Keys ||
+        step.Kind == ActionKind.Click && step.Coordinate == ClickCoordinate.TargetWindow;
 
     private void Advance()
     {
@@ -185,9 +187,11 @@ internal sealed class Playback : IDisposable
             (NeedsInput(step.Kind) && now < current.SendAt))
             return;
 
+        bool desktopClick = step.Kind == ActionKind.Click && step.Coordinate == ClickCoordinate.Screen &&
+            !current.Locked;
         if (NeedsInput(step.Kind))
         {
-            if (!current.Locked || !CheckForeground(current, now))
+            if (!desktopClick && (!current.Locked || !CheckForeground(current, now)))
             {
                 if (!current.Locked)
                     Stop("没有可接收输入的目标窗口。");
@@ -283,12 +287,19 @@ internal sealed class Playback : IDisposable
                 Stop("无法读取目标窗口位置，宏已停止。");
                 return false;
             }
-            if (!WindowsInput.CanClick(current.Target, resolved))
+            if (step.Coordinate == ClickCoordinate.TargetWindow &&
+                !WindowsInput.CanClick(current.Target, resolved))
             {
                 Stop("点击位置不在目标窗口内，宏已停止。");
                 return false;
             }
             sent = WindowsInput.SendClick(resolved, step.Button);
+            if (sent && !current.Locked)
+            {
+                current.Target = WindowsInput.TargetFromPoint(resolved);
+                current.Locked = current.Target.Window != IntPtr.Zero &&
+                    !WindowsInput.IsDesktopSwitcher(current.Target.Window);
+            }
         }
         else
         {
