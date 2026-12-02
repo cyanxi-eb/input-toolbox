@@ -8,7 +8,8 @@ using System.Windows.Forms;
 
 namespace KeyboardTyper;
 
-internal enum ActionKind { Text, Keys, Click, Wait, Launch, LoopStart, LoopEnd, Ai }
+internal enum ActionKind { Text, Keys, Click, Wait, Launch, LoopStart, LoopEnd, Ai, KeyDown, KeyUp, MouseDown, MouseUp, Move, Wheel, Drag }
+internal enum TimeUnit { Milliseconds = 0, Clock = 1 }
 internal enum ClickButton { Left, Right, Middle }
 internal enum ClickCoordinate { Screen, TargetWindow }
 internal enum ClockKind { Milliseconds, Frames, Ticks, CounterFile }
@@ -33,6 +34,23 @@ internal sealed class MacroStep
     [DataMember] internal string? Model { get; set; }
     [DataMember] internal string? Prompt { get; set; }
 
+    [DataMember] internal int Hold { get; set; }
+    [DataMember] internal int Repeat { get; set; } = 1;
+    [DataMember] internal int Interval { get; set; }
+    [DataMember] internal TimeUnit Unit { get; set; }
+    [DataMember] internal int Delta { get; set; }
+    [DataMember] internal int FromX { get; set; }
+    [DataMember] internal int FromY { get; set; }
+
+    [OnDeserializing]
+    private void SetDefaults(StreamingContext _) => Repeat = 1;
+
+    internal bool IsPointer => Kind is ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp
+        or ActionKind.Move or ActionKind.Wheel or ActionKind.Drag;
+    internal bool IsChord => Kind is ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp;
+    internal bool IsRepeatable => Kind is ActionKind.Keys or ActionKind.Click;
+    internal string UnitLabel(string clockUnit) => Unit == TimeUnit.Clock ? clockUnit : "ms";
+
     internal int Duration => Units == 0 ? Milliseconds : Units;
 
     internal static readonly Keys[] PlaybackKeys =
@@ -42,13 +60,22 @@ internal sealed class MacroStep
         Keys.Up, Keys.Down, Keys.Left, Keys.Right
     ];
 
-    internal bool IsValid() => Kind switch
+    private bool ValidPoint(int x, int y) => Coordinate == ClickCoordinate.Screen || (x >= 0 && y >= 0);
+
+    internal bool IsValid() => Enum.IsDefined(typeof(TimeUnit), Unit) &&
+        Enum.IsDefined(typeof(ClickCoordinate), Coordinate) && Enum.IsDefined(typeof(ClickButton), Button) &&
+        Enum.IsDefined(typeof(Keys), Key) && ((uint)Modifiers & ~0xFu) == 0 &&
+        (!IsRepeatable || (Hold >= 0 && Repeat is >= 1 and <= 1000 && Interval >= 0)) && Kind switch
     {
         ActionKind.Text => (!string.IsNullOrEmpty(Text) && string.IsNullOrEmpty(Variable)) ||
             (string.IsNullOrEmpty(Text) && IsVariable(Variable)),
-        ActionKind.Keys => ((uint)Modifiers & ~0xFu) == 0 && Array.IndexOf(PlaybackKeys, Key) >= 0,
-        ActionKind.Click => Enum.IsDefined(typeof(ClickButton), Button) &&
-            Enum.IsDefined(typeof(ClickCoordinate), Coordinate),
+        ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => Array.IndexOf(PlaybackKeys, Key) >= 0,
+        ActionKind.Click => true,
+        ActionKind.MouseDown or ActionKind.MouseUp => ValidPoint(X, Y),
+        ActionKind.Wheel => ValidPoint(X, Y) && Delta != 0 && Delta % 120 == 0 && Delta is >= -12000 and <= 12000,
+        ActionKind.Move => ValidPoint(X, Y) && Duration is >= 0 and <= 86_400_000,
+        ActionKind.Drag => ValidPoint(X, Y) && ValidPoint(FromX, FromY) && (X != FromX || Y != FromY) &&
+            Duration is >= 0 and <= 86_400_000,
         ActionKind.Wait => Duration is >= 1 and <= 86_400_000,
         ActionKind.Launch => IsLocalPath(Executable) && Executable!.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
         ActionKind.LoopStart => Repetitions is >= 2 and <= 100000,
@@ -72,7 +99,13 @@ internal sealed class MacroStep
     internal string Description => Kind switch
     {
         ActionKind.Text => string.IsNullOrEmpty(Variable) ? $"已隐藏 · {Text?.Length ?? 0} 个字符" : $"变量 {Variable}",
-        ActionKind.Keys => new Hotkey(Modifiers, Key).ToString(),
+        ActionKind.Keys => Gesture(new Hotkey(Modifiers, Key).ToString()),
+        ActionKind.KeyDown or ActionKind.KeyUp => new Hotkey(Modifiers, Key).ToString(),
+        ActionKind.MouseDown or ActionKind.MouseUp => $"{ButtonName(Button)} ({X}, {Y})",
+        ActionKind.Move => $"移至 ({X}, {Y})",
+        ActionKind.Drag => $"({FromX}, {FromY}) → ({X}, {Y})",
+        ActionKind.Wheel => $"滚动 {Delta / 120:+#;-#} 格",
+        ActionKind.Click when Repeat > 1 || Hold > 0 => Gesture(ButtonName(Button)),
         ActionKind.Click => $"{ButtonName(Button)}  ({X}, {Y})" +
             (Coordinate == ClickCoordinate.TargetWindow ? " · 窗口" : " · 屏幕"),
         ActionKind.Wait => Duration.ToString(),
@@ -82,6 +115,14 @@ internal sealed class MacroStep
         _ => $"{Model} → {Variable}",
     };
 
+    private string Gesture(string name)
+    {
+        string Time(int value) => Unit == TimeUnit.Clock ? $"{value} 时钟单位" :
+            value >= 1000 ? $"{value / 1000.0:0.###}s" : $"{value}ms";
+        string gesture = Hold > 0 ? $"按住 {name} {Time(Hold)}" : name;
+        return Repeat == 1 ? gesture : $"{gesture} ×{Repeat} {Time(Interval)}";
+    }
+
     internal static string ButtonName(ClickButton button) => button switch
     {
         ClickButton.Left => "左键",
@@ -89,6 +130,8 @@ internal sealed class MacroStep
         _ => "中键",
     };
 }
+
+internal sealed class MacroFormatException(string message) : SerializationException(message);
 
 [DataContract]
 internal sealed class MacroRecipe
@@ -100,6 +143,30 @@ internal sealed class MacroRecipe
     [DataMember] internal MacroTrigger? Trigger { get; set; }
     [DataMember(EmitDefaultValue = false)] internal bool AllowProgram { get; set; }
     [DataMember(EmitDefaultValue = false)] internal bool Favorite { get; set; }
+
+    [DataMember] internal int Version { get; private set; } = 2;
+    [DataMember] internal bool LockTarget { get; set; }
+
+    [OnDeserialized]
+    private void Upgrade(StreamingContext _)
+    {
+        if (Version is < 0 or > 2)
+            throw new MacroFormatException("宏版本不受支持。");
+        if (Steps != null)
+            for (int i = 0; i < Steps.Count; i++)
+            {
+                var step = Steps[i];
+                if (step == null || !Enum.IsDefined(typeof(ActionKind), step.Kind))
+                    throw new MacroFormatException($"第 {i + 1} 步的动作类型未知。");
+                if (Version < 2)
+                    step.Unit = step.Units == 0 ? TimeUnit.Milliseconds : TimeUnit.Clock;
+                if (!step.IsValid())
+                    throw new MacroFormatException($"第 {i + 1} 步的参数无效。");
+            }
+        if (Version < 2)
+            LockTarget = true;
+        Version = 2;
+    }
 
     public override string ToString() => Name;
 
@@ -152,6 +219,9 @@ internal sealed class ClockSettings
         ClockKind.Ticks or ClockKind.CounterFile => "ticks",
         _ => "ms",
     };
+
+    internal double ToMilliseconds(int value, TimeUnit unit) =>
+        unit == TimeUnit.Milliseconds ? value : value * 1000.0 / PerSecond;
 
     internal double PerSecond => Kind == ClockKind.Milliseconds ? 1000 : Rate;
 }

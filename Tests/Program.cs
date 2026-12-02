@@ -27,6 +27,11 @@ internal static class Program
                 DesktopChecks.Receive(report);
                 return 0;
             }
+            if (args.Length == 2 && args[0] == "--input-receiver")
+            {
+                GestureDesktopChecks.Receive(args[1]);
+                return 0;
+            }
             CheckLoops();
             CheckClocks();
             CheckLibraryAndCode();
@@ -41,8 +46,11 @@ internal static class Program
             CommandChecks.CheckPrettyOutput();
             CheckTimelineDrop();
             CheckSequenceEditing();
+            MacroInputChecks.Run();
             if (args.Length == 1 && args[0] == "--desktop")
                 DesktopChecks.Run();
+            else if (args.Length == 1 && args[0] == "--desktop-input")
+                GestureDesktopChecks.Run();
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")

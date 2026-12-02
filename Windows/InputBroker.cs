@@ -1,0 +1,190 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
+using System.Windows.Forms;
+
+namespace KeyboardTyper;
+
+internal sealed class InputBroker : IDisposable
+{
+    private readonly object gate = new();
+    private readonly Dictionary<Keys, Dictionary<Guid, long>> heldKeys = [];
+    private readonly Dictionary<ClickButton, Dictionary<Guid, long>> heldButtons = [];
+    private readonly Func<Keys, bool, bool> keyEvent;
+    private readonly Func<ClickButton, bool, bool> buttonEvent;
+    private readonly Func<long> now;
+    private readonly System.Threading.Timer watchdog;
+    private bool disposed;
+
+    internal event Action<string>? Fault;
+    internal InputBroker(Func<Keys, bool, bool>? keys = null, Func<ClickButton, bool, bool>? buttons = null,
+        Func<long>? milliseconds = null)
+    {
+        keyEvent = keys ?? ((key, down) => down ? WindowsInput.KeyDown(key) : WindowsInput.KeyUp(key));
+        buttonEvent = buttons ?? ((button, down) => down ? WindowsInput.MouseDown(button) : WindowsInput.MouseUp(button));
+        now = milliseconds ?? (() => clock.ElapsedMilliseconds);
+        watchdog = new System.Threading.Timer(_ => InspectHolds(), null, 500, 500);
+        AppDomain.CurrentDomain.ProcessExit += OnExit;
+    }
+
+    private readonly Stopwatch clock = Stopwatch.StartNew();
+    private void OnExit(object? sender, EventArgs args) => ReleaseAll();
+
+    private bool Checked(bool success)
+    {
+        if (!success)
+            Fault?.Invoke($"Windows 输入失败（Win32 {WindowsInput.LastError}）。若目标窗口以管理员权限运行，请以管理员身份重启工具箱。");
+        return success;
+    }
+
+    private bool Change<T>(Dictionary<T, Dictionary<Guid, long>> held, Guid owner, T item, bool down,
+        Func<T, bool, bool> inject) where T : struct
+    {
+        lock (gate)
+        {
+            if (disposed)
+                return false;
+            held.TryGetValue(item, out var owners);
+            if (down)
+            {
+                if (owners == null)
+                {
+                    if (!Checked(inject(item, true)))
+                        return false;
+                    held.Add(item, owners = []);
+                }
+                if (owners.ContainsKey(owner))
+                    return false;
+                owners.Add(owner, now());
+            }
+            else if (owners != null && owners.ContainsKey(owner))
+            {
+                if (owners.Count == 1 && !Checked(inject(item, false)))
+                    return false; // Keep the entry so cleanup can retry a rejected release.
+                owners.Remove(owner);
+                if (owners.Count == 0)
+                    held.Remove(item);
+            }
+            return true;
+        }
+    }
+
+    internal bool PressKey(Guid owner, Keys key) => Change(heldKeys, owner, key, true, keyEvent);
+    internal bool ReleaseKey(Guid owner, Keys key) => Change(heldKeys, owner, key, false, keyEvent);
+    internal bool PressButton(Guid owner, ClickButton button) => Change(heldButtons, owner, button, true, buttonEvent);
+    internal bool ReleaseButton(Guid owner, ClickButton button) => Change(heldButtons, owner, button, false, buttonEvent);
+
+    internal bool SetChord(Guid owner, Modifiers modifiers, Keys key, bool down)
+    {
+        var keys = WindowsInput.Chord(modifiers, key);
+        if (!down)
+            keys.Reverse();
+        lock (gate)
+            foreach (var part in keys)
+            {
+                if (down && heldKeys.TryGetValue(part, out var owners) && owners.ContainsKey(owner))
+                    continue;
+                if (!(down ? PressKey(owner, part) : ReleaseKey(owner, part)))
+                    return false;
+            }
+        return true;
+    }
+
+    internal bool TapKeys(Modifiers modifiers, Keys key)
+    {
+        lock (gate)
+        {
+            if (!WindowsInput.Chord(modifiers, key).Any(heldKeys.ContainsKey))
+                return Checked(WindowsInput.SendKeys(modifiers, key));
+            var owner = Guid.NewGuid();
+            bool sent = SetChord(owner, modifiers, key, true);
+            return ReleaseOwner(owner) && sent;
+        }
+    }
+
+    internal bool TapButton(Point point, ClickButton button)
+    {
+        lock (gate)
+            return heldButtons.ContainsKey(button) ? MoveTo(point) : Checked(WindowsInput.SendClick(point, button));
+    }
+
+    internal bool MoveTo(Point point)
+    {
+        lock (gate) return Checked(WindowsInput.MoveTo(point));
+    }
+
+    internal bool Wheel(int delta)
+    {
+        lock (gate) return Checked(WindowsInput.Wheel(delta));
+    }
+
+    internal bool Text(string text, ref int offset)
+    {
+        lock (gate) return Checked(WindowsInput.SendBatch(text, ref offset));
+    }
+
+    private static readonly Keys[] GuardedModifiers = [Keys.LControlKey, Keys.RControlKey, Keys.LMenu,
+        Keys.RMenu, Keys.LShiftKey, Keys.RShiftKey, Keys.LWin, Keys.RWin];
+
+    internal bool ForeignModifiersDown()
+    {
+        lock (gate)
+            return GuardedModifiers.Any(k => !heldKeys.ContainsKey(k) && WindowsInput.IsDown(k));
+    }
+
+    internal bool ReleaseOwner(Guid owner)
+    {
+        lock (gate)
+        {
+            bool released = true;
+            foreach (var key in heldKeys.Keys.Reverse().ToArray())
+                released &= ReleaseKey(owner, key);
+            foreach (var button in heldButtons.Keys.ToArray())
+                released &= ReleaseButton(owner, button);
+            return released;
+        }
+    }
+
+    internal bool ReleaseAll()
+    {
+        lock (gate)
+        {
+            bool released = true;
+            foreach (var owner in heldKeys.Values.Concat(heldButtons.Values).SelectMany(x => x.Keys).Distinct().ToArray())
+                released &= ReleaseOwner(owner);
+            return released;
+        }
+    }
+
+    internal void InspectHolds()
+    {
+        lock (gate)
+        {
+            if (disposed)
+                return;
+            long cutoff = now() - 15000;
+            var expired = heldKeys.Values.Concat(heldButtons.Values).SelectMany(x => x)
+                .Where(x => x.Value <= cutoff).Select(x => x.Key).Distinct().ToArray();
+            bool released = true;
+            foreach (var owner in expired)
+                released &= ReleaseOwner(owner);
+            if (released && expired.Length > 0)
+                Fault?.Invoke("输入按住达到 15 秒，已触发保护性释放。");
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            if (disposed)
+                return;
+            watchdog.Dispose();
+            ReleaseAll();
+            disposed = true;
+            AppDomain.CurrentDomain.ProcessExit -= OnExit;
+        }
+    }
+}

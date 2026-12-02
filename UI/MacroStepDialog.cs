@@ -28,6 +28,14 @@ internal sealed class MacroStepDialog : Form
     };
     private readonly NumericUpDown x = Coordinate("X 坐标");
     private readonly NumericUpDown y = Coordinate("Y 坐标");
+    private readonly NumericUpDown fromX = Coordinate("起点 X");
+    private readonly NumericUpDown fromY = Coordinate("起点 Y");
+    private readonly NumericUpDown hold = Number("按住", 0, int.MaxValue, 0);
+    private readonly NumericUpDown repeat = Number("次数", 1, 1000, 1);
+    private readonly NumericUpDown interval = Number("间隔", 0, int.MaxValue, 0);
+    private readonly NumericUpDown delta = Number("滚轮增量", -12000, 12000, 120);
+    private readonly ComboBox timeUnit = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 145, AccessibleName = "时间单位" };
+    private readonly Control repeatRow, unitRow, fromRow, wheelRow, durationRow;
     private readonly NumericUpDown wait = new()
     {
         Minimum = 1, Maximum = 86_400_000, Value = 250,
@@ -64,7 +72,7 @@ internal sealed class MacroStepDialog : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(520, 330);
+        ClientSize = new Size(615, 465);
         BackColor = Color.White;
         Font = new Font("Segoe UI", 10F);
 
@@ -74,19 +82,29 @@ internal sealed class MacroStepDialog : Form
         var buttons = Theme.Row(accept, cancel);
         buttons.FlowDirection = FlowDirection.RightToLeft;
         buttons.Controls.SetChildIndex(cancel, 0);
+        repeatRow = Theme.Row(Theme.Label("按住"), hold, Theme.Label("次数"), repeat, Theme.Label("间隔"), interval);
+        unitRow = Theme.Row(Theme.Label("时间单位"), timeUnit);
+        timeUnit.Items.AddRange(["毫秒", $"宏时钟（{unit}）"]);
+        timeUnit.SelectedIndex = (int)(original?.Unit ?? (unit == "ms" ? TimeUnit.Milliseconds : TimeUnit.Clock));
+        durationRow = Theme.Row(Theme.Label("时长"), wait);
+        fromRow = Theme.Row(Theme.Label("起点 X"), fromX, Theme.Label("起点 Y"), fromY);
+        delta.Increment = 120;
+        wheelRow = Theme.Row(Theme.Label("滚轮增量（120 为一格）"), delta);
         Controls.Add(Theme.Stack(new Padding(18),
             (kind, SizeType.AutoSize, 0),
             (hint, SizeType.Absolute, 34),
             (editor, SizeType.Percent, 100),
-            (buttons, SizeType.AutoSize, 0)));
+            (durationRow, SizeType.AutoSize, 0), (repeatRow, SizeType.AutoSize, 0),
+            (unitRow, SizeType.AutoSize, 0), (buttons, SizeType.AutoSize, 0)));
 
         hint.ForeColor = Theme.Muted;
         hint.Margin = new Padding(0, 6, 0, 0);
         editor.Padding = new Padding(0, 0, 0, 12);
         clickOptions.Controls.Add(Theme.Stack(Padding.Empty,
+            (fromRow, SizeType.AutoSize, 0), (wheelRow, SizeType.AutoSize, 0),
             (Theme.Row(clickButton, coordinate, Theme.Label("X"), x, Theme.Label("Y"), y), SizeType.AutoSize, 0),
             (Theme.Row(capture), SizeType.AutoSize, 0)));
-        delayOptions.Controls.Add(Theme.Row(wait, Theme.Label(unit)));
+
         var variableOptions = Theme.Row(useVariable, textVariable);
         var textOptions = Theme.Stack(Padding.Empty, (variableOptions, SizeType.AutoSize, 0), (text, SizeType.Percent, 100));
         useVariable.CheckedChanged += (_, _) =>
@@ -108,7 +126,8 @@ internal sealed class MacroStepDialog : Form
         var keyOptions = Theme.Stack(Padding.Empty,
             (Theme.Row(captureKeys), SizeType.AutoSize, 0), (keys, SizeType.AutoSize, 0));
         options = [textOptions, keyOptions, clickOptions, delayOptions, Theme.Row(executable, browse),
-            Theme.Row(count, Theme.Label("次")), Theme.Label("返回最近的循环开始。"), aiOptions];
+            Theme.Row(count, Theme.Label("次")), Theme.Label("返回最近的循环开始。"), aiOptions,
+            keyOptions, keyOptions, clickOptions, clickOptions, clickOptions, clickOptions, clickOptions];
         kind.Items.AddRange(Enum.GetValues(typeof(ActionKind)).Cast<ActionKind>()
             .Select(value => (object)new MacroStep { Kind = value }.TypeName).ToArray());
         clickButton.Items.AddRange(Enum.GetValues(typeof(ClickButton)).Cast<ClickButton>()
@@ -137,12 +156,21 @@ internal sealed class MacroStepDialog : Form
             executable.Text = original.Executable ?? "";
             prompt.Text = original.Prompt ?? "";
             model.Text = original.Model ?? "";
-            if (original.Kind == ActionKind.Keys)
+            if (original.IsChord)
                 keys.Value = new Hotkey(original.Modifiers, original.Key);
             x.Value = original.X;
             y.Value = original.Y;
-            if (original.Kind == ActionKind.Wait)
+            fromX.Value = original.FromX;
+            fromY.Value = original.FromY;
+            hold.Value = original.IsRepeatable ? original.Hold : 0;
+            repeat.Value = original.IsRepeatable ? original.Repeat : 1;
+            interval.Value = original.IsRepeatable ? original.Interval : 0;
+            delta.Value = original.Kind == ActionKind.Wheel ? original.Delta : 120;
+            if (original.Kind is ActionKind.Wait or ActionKind.Move or ActionKind.Drag)
+            {
+                wait.Minimum = original.Kind == ActionKind.Wait ? 1 : 0;
                 wait.Value = original.Duration;
+            }
             if (original.Kind == ActionKind.LoopStart)
                 count.Value = original.Repetitions;
         }
@@ -156,6 +184,11 @@ internal sealed class MacroStepDialog : Form
 
     internal MacroStep? Result { get; private set; }
 
+    private static NumericUpDown Number(string label, int minimum, int maximum, int value) => new()
+    {
+        Minimum = minimum, Maximum = maximum, Value = value, Width = 90, AccessibleName = label,
+    };
+
     private static NumericUpDown Coordinate(string label) => new()
     {
         Minimum = int.MinValue, Maximum = int.MaxValue,
@@ -167,6 +200,13 @@ internal sealed class MacroStepDialog : Form
         SetKeyCapture(false);
         editor.Controls.Clear();
         ActionKind selected = (ActionKind)kind.SelectedIndex;
+        repeatRow.Visible = selected is ActionKind.Keys or ActionKind.Click;
+        durationRow.Visible = selected is ActionKind.Move or ActionKind.Drag or ActionKind.Wait;
+        unitRow.Visible = selected is ActionKind.Keys or ActionKind.Click or ActionKind.Move or ActionKind.Drag or ActionKind.Wait;
+        wait.Minimum = selected == ActionKind.Wait ? 1 : 0;
+        fromRow.Visible = selected == ActionKind.Drag;
+        wheelRow.Visible = selected == ActionKind.Wheel;
+        clickButton.Visible = selected is ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp;
         hint.Text = selected switch
         {
             ActionKind.Text => "输入固定文字，或引用此前 AI 动作产生的变量。",
@@ -178,7 +218,8 @@ internal sealed class MacroStepDialog : Form
             ActionKind.Launch => "选择本地 EXE。后续输入会使用该进程的前台窗口。",
             ActionKind.LoopStart => "设置重复次数，并在循环末尾放置「循环结束」。",
             ActionKind.LoopEnd => "配对后回到循环开始，直到达到设置的次数。",
-            _ => "本机 Ollama 生成文字，结果写入本次运行的变量。",
+            ActionKind.Ai => "本机 Ollama 生成文字，结果写入本次运行的变量。",
+            _ => ActionCatalog.Get(selected).Description,
         };
         editor.Controls.Add(options[kind.SelectedIndex]);
         AcceptButton = selected is ActionKind.Text or ActionKind.Ai ? null : accept;
@@ -260,7 +301,10 @@ internal sealed class MacroStepDialog : Form
                 hint.Text = $"已取窗口坐标 ({point.X}, {point.Y})。";
             }
             else
-                hint.Text = "未能读取目标窗口，已使用屏幕坐标。";
+            {
+                hint.Text = "未能读取目标窗口，请重新取点。";
+                return;
+            }
         }
         else
             hint.Text = $"已取屏幕坐标 ({point.X}, {point.Y})。";
@@ -271,25 +315,42 @@ internal sealed class MacroStepDialog : Form
     private void ConfirmStep()
     {
         var chord = keys.Value;
-        var step = (ActionKind)kind.SelectedIndex switch
+        var selected = (ActionKind)kind.SelectedIndex;
+        var step = selected switch
         {
             ActionKind.Text => new MacroStep { Kind = ActionKind.Text,
                 Text = useVariable.Checked ? "" : text.Text, Variable = useVariable.Checked ? textVariable.Text.Trim() : null },
-            ActionKind.Keys => new MacroStep { Kind = ActionKind.Keys, Key = chord.Key, Modifiers = chord.Modifiers },
-            ActionKind.Click => new MacroStep
+            ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => new MacroStep { Kind = selected, Key = chord.Key, Modifiers = chord.Modifiers },
+            ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp or ActionKind.Move or ActionKind.Drag or ActionKind.Wheel => new MacroStep
             {
-                Kind = ActionKind.Click, Button = (ClickButton)clickButton.SelectedIndex,
+                Kind = selected, FromX = (int)fromX.Value, FromY = (int)fromY.Value,
+                Delta = selected == ActionKind.Wheel ? (int)delta.Value : 0, Button = (ClickButton)clickButton.SelectedIndex,
                 Coordinate = (ClickCoordinate)coordinate.SelectedIndex, X = (int)x.Value, Y = (int)y.Value,
             },
-            ActionKind.Wait => new MacroStep { Kind = ActionKind.Wait, Units = (int)wait.Value },
+            ActionKind.Wait => new MacroStep { Kind = ActionKind.Wait },
             ActionKind.Launch => new MacroStep { Kind = ActionKind.Launch, Executable = executable.Text.Trim() },
             ActionKind.LoopStart => new MacroStep { Kind = ActionKind.LoopStart, Repetitions = (int)count.Value },
             ActionKind.LoopEnd => new MacroStep { Kind = ActionKind.LoopEnd },
-            _ => new MacroStep { Kind = ActionKind.Ai, Model = model.Text.Trim(), Prompt = prompt.Text, Variable = aiVariable.Text.Trim() },
+            ActionKind.Ai => new MacroStep { Kind = ActionKind.Ai, Model = model.Text.Trim(), Prompt = prompt.Text, Variable = aiVariable.Text.Trim() },
+            _ => throw new InvalidOperationException("未知动作类型。"),
         };
+        if (step.IsRepeatable)
+        {
+            step.Hold = (int)hold.Value;
+            step.Repeat = (int)repeat.Value;
+            step.Interval = (int)interval.Value;
+        }
+        step.Unit = (TimeUnit)timeUnit.SelectedIndex;
+        if (selected is ActionKind.Wait or ActionKind.Drag or ActionKind.Move)
+            step.Milliseconds = (int)wait.Value;
         if (!step.IsValid())
         {
-            hint.Text = "请填写此动作的内容。";
+            hint.Text = selected switch
+            {
+                ActionKind.Drag => "请检查坐标，拖拽起点和终点须不同。",
+                ActionKind.Wheel => "请检查坐标，滚轮增量须为非零的 120 整数倍。",
+                _ => "请检查此动作的内容和参数。",
+            };
             return;
         }
         Result = step;
@@ -301,7 +362,7 @@ internal sealed class MacroStepDialog : Form
         if (disposing)
         {
             captureTimer.Dispose();
-            foreach (var option in options ?? Array.Empty<Control>())
+            foreach (var option in (options ?? Array.Empty<Control>()).Distinct())
                 option.Dispose();
         }
         base.Dispose(disposing);

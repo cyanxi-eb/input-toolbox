@@ -18,8 +18,7 @@ internal sealed class MacroTimeline : UserControl
         Color.FromArgb(239, 230, 253), Color.FromArgb(230, 235, 244),
     ];
     private IReadOnlyList<MacroStep> steps = Array.Empty<MacroStep>();
-    private long[] offsets = [];
-    private string unit = "ms";
+    private string[] offsets = [];
     private readonly HScrollBar scroll = new() { Dock = DockStyle.Bottom, SmallChange = 1, AccessibleName = "滚动时间轴" };
     private Point? dragOrigin;
     private int selected = -1;
@@ -47,18 +46,24 @@ internal sealed class MacroTimeline : UserControl
 
     private int Columns => Math.Max(1, (Width - Gutter) / Cell);
 
-    internal void ShowSteps(IReadOnlyList<MacroStep> items, int index, string timingUnit)
+    internal void ShowSteps(IReadOnlyList<MacroStep> items, int index, string timingUnit, ClockSettings? settings = null)
     {
         steps = items;
         selected = index;
-        unit = timingUnit;
-        offsets = new long[steps.Count];
-        long at = 0;
+        offsets = new string[steps.Count];
+        long milliseconds = 0, units = 0;
         for (int i = 0; i < steps.Count; i++)
         {
-            offsets[i] = at;
+            offsets[i] = timingUnit == "ms" ? $"{milliseconds + units} ms" :
+                milliseconds == 0 ? $"{units} {timingUnit}" :
+                units == 0 ? $"{milliseconds} ms" :
+                settings?.Kind == ClockKind.CounterFile ? $"{milliseconds} ms + {units} ticks" :
+                $"{milliseconds + units * 1000.0 / (settings?.PerSecond ?? 1000):0.##} ms";
             if (steps[i].Kind == ActionKind.Wait)
-                at += steps[i].Duration;
+            {
+                if (steps[i].Unit == TimeUnit.Clock) units += steps[i].Duration;
+                else milliseconds += steps[i].Duration;
+            }
         }
         UpdateScroll();
         if (selected >= 0 && selected < scroll.Value)
@@ -118,7 +123,7 @@ internal sealed class MacroTimeline : UserControl
             g.DrawLine(lines, left, Header, left, Height);
             if (i >= steps.Count)
                 continue;
-            TextRenderer.DrawText(g, $"{i + 1} · {offsets[i]} {unit}", Font,
+            TextRenderer.DrawText(g, $"{i + 1} · {offsets[i]}", Font,
                 new Rectangle(left + 6, 5, Cell - 8, Header - 5), Theme.Muted,
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             var step = steps[i];
@@ -142,8 +147,8 @@ internal sealed class MacroTimeline : UserControl
 
     private static int Track(ActionKind kind) => kind switch
     {
-        ActionKind.Text or ActionKind.Keys => 0,
-        ActionKind.Click => 1,
+        ActionKind.Text or ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => 0,
+        ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp or ActionKind.Move or ActionKind.Drag or ActionKind.Wheel => 1,
         ActionKind.Launch => 2,
         ActionKind.Ai => 3,
         _ => 4,

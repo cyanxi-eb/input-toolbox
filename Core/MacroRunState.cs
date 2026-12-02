@@ -53,7 +53,7 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
     internal string? Error { get; private set; }
     internal double LateBy => Math.Max(0, Position - Due);
 
-    internal void Wait(int units)
+    internal void Wait(double units)
     {
         // Recover bounded polling jitter without consuming the wait after a slow action.
         double window = settings.Kind == ClockKind.CounterFile ? 1 : settings.PerSecond * 0.010;
@@ -61,7 +61,7 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
     }
     internal void Rebase() => Due = Position;
 
-    internal void Tick(long now, long? sample = null)
+    internal void Tick(long now, long? sample = null, bool requireCounter = true)
     {
         if (now - previousHeartbeat > MaxHeartbeatGap)
         {
@@ -94,7 +94,9 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
             Ready = true;
         }
 
-        if (now - counterChangedAt >= CounterTimeout)
+        if (!requireCounter)
+            counterChangedAt = now;
+        else if (now - counterChangedAt >= CounterTimeout)
             Error = "外部时钟不可读或计数停滞，宏已停止。";
     }
 }

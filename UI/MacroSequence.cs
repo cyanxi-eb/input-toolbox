@@ -128,7 +128,8 @@ internal sealed class MacroSequence : UserControl
             if (i < steps.Count)
             {
                 var step = steps[i];
-                var accent = Accents[(int)step.Kind];
+                var accent = step.IsChord ? Accents[(int)ActionKind.Keys] :
+                    step.IsPointer ? Accents[(int)ActionKind.Click] : Accents[(int)step.Kind];
                 if (i % Columns < Columns - 1)
                     graphics.DrawLine(line, bounds.Right, bounds.Top + bounds.Height / 2,
                         bounds.Right + Gap, bounds.Top + bounds.Height / 2);
@@ -136,7 +137,7 @@ internal sealed class MacroSequence : UserControl
                 var title = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(8), bounds.Width - Px(24), Px(21));
                 TextRenderer.DrawText(graphics, $"{i + 1:00}  {step.TypeName}", caption, title, accent, TextStyle);
                 var description = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(31), bounds.Width - Px(24), Px(31));
-                string value = step.Kind == ActionKind.Wait ? $"{step.Duration:N0} {unit}" : step.Description;
+                string value = step.Kind == ActionKind.Wait ? $"{step.Duration:N0} {step.UnitLabel(unit)}" : step.Description;
                 if (step.Kind == ActionKind.Keys)
                 {
                     description.Width = Math.Min(description.Width,

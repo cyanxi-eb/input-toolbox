@@ -28,11 +28,14 @@ internal sealed class MacroSettingsDialog : Form
     private readonly Label status = Theme.Label("");
     private readonly CheckBox program = new() { AutoSize = true, Text = "允许本机程序运行保存后的宏" };
 
-    internal MacroSettingsDialog(ClockSettings? settings, MacroTrigger? trigger, bool allowProgram)
+    private readonly CheckBox lockTarget = new() { AutoSize = true, Text = "锁定目标窗口（切换前台时停止）" };
+    internal bool LockTarget => lockTarget.Checked;
+
+    internal MacroSettingsDialog(ClockSettings? settings, MacroTrigger? trigger, bool allowProgram, bool locked)
     {
         Text = "时钟与触发";
         Font = new Font("Segoe UI", 10F);
-        ClientSize = new Size(545, 425);
+        ClientSize = new Size(545, 465);
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = false;
@@ -64,8 +67,8 @@ internal sealed class MacroSettingsDialog : Form
             (timing, SizeType.AutoSize, 0), (clockOptions, SizeType.Absolute, 58),
             (Theme.Label("宏触发器", 12, true), SizeType.AutoSize, 0),
             (triggering, SizeType.AutoSize, 0), (triggerOptions, SizeType.Absolute, 78),
-            (Theme.Label("切换时钟会改变等待的单位。启用方案后，已保存的触发设置才会生效。"), SizeType.AutoSize, 0),
-            (program, SizeType.AutoSize, 0),
+            (Theme.Label("选择「宏时钟」的步骤使用此处的时钟。启用方案后，已保存的触发设置才会生效。"), SizeType.AutoSize, 0),
+            (program, SizeType.AutoSize, 0), (lockTarget, SizeType.AutoSize, 0),
             (status, SizeType.Percent, 100),
             (Theme.Row(ok, cancel), SizeType.AutoSize, 0)));
 
@@ -75,6 +78,7 @@ internal sealed class MacroSettingsDialog : Form
         time.Value = DateTime.Today.AddMinutes(trigger?.Kind == TriggerKind.Daily ? trigger.MinuteOfDay : 540);
         target.Text = trigger?.TargetExe ?? "";
         program.Checked = allowProgram;
+        lockTarget.Checked = locked;
         shortcut.Value = trigger?.Kind == TriggerKind.Shortcut ? new Hotkey(trigger.Modifiers, trigger.Key) : Hotkey.MacroDefault;
         timing.SelectedIndexChanged += (_, _) => UpdateOptions();
         triggering.SelectedIndexChanged += (_, _) => UpdateOptions();

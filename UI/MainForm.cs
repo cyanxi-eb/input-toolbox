@@ -30,6 +30,8 @@ internal sealed class MainForm : Form
     private WorkbenchRun? programMacro;
     private InputTarget lastTarget;
     private InputTarget programTarget;
+    private const int EmergencyId = 5;
+    private bool emergencyRegistered;
     private IntPtr foregroundHook;
 
     internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null,
@@ -139,9 +141,12 @@ internal sealed class MainForm : Form
                 foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
                 triggers = new MacroTriggers(Handle, () => Enabled && !playback.IsRunning,
                     (macro, key) => Start(macro, key, previous: false), Record);
+                emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
                 quickShortcut.RegisterInitial();
                 macroShortcut.RegisterInitial();
-                if (foregroundHook == IntPtr.Zero)
+                if (!emergencyRegistered)
+                    SetStatus("急停键 Ctrl+Alt+Q 被占用，运行时可按住 Esc 停止。");
+                else if (foregroundHook == IntPtr.Zero)
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
             };
         }
@@ -226,13 +231,14 @@ internal sealed class MainForm : Form
     private Form CreateShortcutWindow(ShortcutPicker quick, ShortcutPicker macro)
     {
         var window = new Form { Text = "快捷键", StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(500, 350), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+            ClientSize = new Size(500, 390), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
             BackColor = Theme.Background, ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false };
         window.Controls.Add(Theme.Stack(new Padding(18),
             (Theme.Label("临时文字", 12, true), SizeType.AutoSize, 0),
             (quick, SizeType.Absolute, ShortcutPicker.CardHeight),
             (Theme.Label("当前宏", 12, true), SizeType.AutoSize, 0),
-            (macro, SizeType.Absolute, ShortcutPicker.CardHeight)));
+            (macro, SizeType.Absolute, ShortcutPicker.CardHeight),
+            (Theme.Label("全局急停　Ctrl+Alt+Q"), SizeType.AutoSize, 0)));
         return window;
     }
 
@@ -328,14 +334,14 @@ internal sealed class MainForm : Form
     {
         if (!Enabled || playback.IsRunning)
             throw new ControlError("busy", "桌面工作台正在交互或已有宏在运行。");
-        if (Playback.NeedsInitialTarget(macro))
+        if (Playback.NeedsInitialTarget(macro, requireBoundTarget: true))
         {
             var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
             if (programTarget.Window == IntPtr.Zero || programTarget.Window != foreground.Window ||
                 programTarget.Process != foreground.Process)
                 throw new ControlError("target_inactive", "请在命令工作台绑定目标窗口，再将该窗口置于前台。");
         }
-        if (playback.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false) is string error)
+        if (playback.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false, requireLock: true) is string error)
             throw new ControlError("macro_start_failed", error);
         var run = runs.Add(macro.Name, "macro", true);
         run.Cancel = playback.Cancel;
@@ -388,6 +394,11 @@ internal sealed class MainForm : Form
         if (message.Msg == WindowsInput.HotkeyMessage)
         {
             int id = message.WParam.ToInt32();
+            if (id == EmergencyId && emergencyRegistered)
+            {
+                SetStatus(playback.EmergencyStop());
+                return;
+            }
             if (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)
                 return;
         }
@@ -396,6 +407,7 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        playback.Cancel();
         if (e.CloseReason == CloseReason.UserClosing && (!macros.ConfirmDiscard() || !commands.ConfirmDiscard()))
             e.Cancel = true;
         base.OnFormClosing(e);
@@ -410,6 +422,8 @@ internal sealed class MainForm : Form
         playback.Dispose();
         triggers?.Dispose();
         shortcutWindow.Dispose();
+        if (emergencyRegistered)
+            WindowsInput.UnregisterHotKey(Handle, EmergencyId);
         quickShortcut.Unregister();
         macroShortcut.Unregister();
         if (foregroundHook != IntPtr.Zero)

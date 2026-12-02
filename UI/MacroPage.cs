@@ -66,6 +66,7 @@ internal sealed class MacroPage : UserControl
     private MacroTrigger? savedTrigger;
     private bool savedAllowProgram;
     private bool savedFavorite;
+    private bool lockTarget, savedLockTarget;
     private Guid? activeId;
     private ClockSettings? clock;
     private MacroTrigger? trigger;
@@ -384,7 +385,7 @@ internal sealed class MacroPage : UserControl
     {
         Id = draftId, Name = name.Text.Trim().Length == 0 ? "未命名宏" : name.Text.Trim(),
         Steps = steps.ToList(), Timing = clock, Trigger = trigger, AllowProgram = allowProgram,
-        Favorite = favorite.Checked,
+        Favorite = favorite.Checked, LockTarget = lockTarget,
     };
     private MacroScheme ActiveScheme => workspace.Schemes.First(scheme => scheme.Id == workspace.ActiveScheme);
 
@@ -537,7 +538,7 @@ internal sealed class MacroPage : UserControl
         {
             dirty = name.Text != savedName || !ReferenceEquals(clock, savedClock) ||
                 !ReferenceEquals(trigger, savedTrigger) || allowProgram != savedAllowProgram ||
-                favorite.Checked != savedFavorite || !steps.SequenceEqual(savedSteps);
+                favorite.Checked != savedFavorite || lockTarget != savedLockTarget || !steps.SequenceEqual(savedSteps);
             if (temporary)
                 Scratch = steps.Count == 1 && steps[0].Kind == ActionKind.Text &&
                     !string.IsNullOrEmpty(steps[0].Text) ? new MacroRecipe { Id = draftId, Name = "临时输入", Steps = [steps[0]] } : null;
@@ -548,7 +549,7 @@ internal sealed class MacroPage : UserControl
 
     private void UpdateState()
     {
-        state.Text = storage.ReadFailed ? "读取失败，原文件已保留" : dirty ? "有未保存的修改" :
+        state.Text = storage.ReadFailed ? storage.ReadError ?? "读取失败，原文件已保留" : dirty ? "有未保存的修改" :
             temporary ? "临时输入 · 仅内存" : activeId.HasValue ? "已保存" : "新建宏";
     }
 
@@ -568,7 +569,7 @@ internal sealed class MacroPage : UserControl
                 $"第 {selected + 1} 步 · {steps[selected].TypeName} · {Describe(steps[selected])}";
     }
 
-    private string Describe(MacroStep step) => step.Kind == ActionKind.Wait ? $"{step.Duration} {Unit}" : step.Description;
+    private string Describe(MacroStep step) => step.Kind == ActionKind.Wait ? $"{step.Duration} {step.UnitLabel(Unit)}" : step.Description;
 
     private void Select(int index)
     {
@@ -583,7 +584,7 @@ internal sealed class MacroPage : UserControl
         }
         if (index < 0)
             stepsView.SelectedIndices.Clear();
-        timeline.ShowSteps(steps, selected, Unit);
+        timeline.ShowSteps(steps, selected, Unit, clock);
         sequence.ShowSteps(steps, selected, Unit);
         ConfigureInline();
         RefreshButtons();
@@ -611,7 +612,7 @@ internal sealed class MacroPage : UserControl
 
     private void EditSelectedStep(int index)
     {
-        if (steps[index].Kind is ActionKind.Wait or ActionKind.LoopStart)
+        if (steps[index].Kind == ActionKind.LoopStart)
         {
             inlineValue.Focus();
             inlineValue.Select(0, inlineValue.Text.Length);
@@ -636,7 +637,7 @@ internal sealed class MacroPage : UserControl
         inlineValue.Value = wait ? step.Duration : step.Repetitions;
         // Clear any edit still pending in the spinner when switching cards.
         inlineValue.Text = inlineValue.Value.ToString();
-        inlineUnit.Text = wait ? Unit : "次";
+        inlineUnit.Text = wait ? step.UnitLabel(Unit) : "次";
         inlineEditor.Show();
     }
 
@@ -650,7 +651,7 @@ internal sealed class MacroPage : UserControl
         if (value == (wait ? step.Duration : step.Repetitions))
             return;
         RememberSteps();
-        steps[selected] = wait ? new MacroStep { Kind = ActionKind.Wait, Units = value } :
+        steps[selected] = wait ? new MacroStep { Kind = ActionKind.Wait, Milliseconds = value, Unit = step.Unit } :
             new MacroStep { Kind = ActionKind.LoopStart, Repetitions = value };
         FinishEdit(selected);
     }
@@ -659,7 +660,6 @@ internal sealed class MacroPage : UserControl
     {
         MacroStep? step = kind switch
         {
-            ActionKind.Wait => new MacroStep { Kind = kind, Units = Unit == "ms" ? 250 : 1 },
             ActionKind.LoopStart => new MacroStep { Kind = kind, Repetitions = 3 },
             ActionKind.LoopEnd => new MacroStep { Kind = kind },
             _ => null,
@@ -832,6 +832,7 @@ internal sealed class MacroPage : UserControl
         name.Text = recipe?.Name ?? "";
         steps = recipe?.Steps.ToList() ?? [];
         clock = recipe?.Timing;
+        savedLockTarget = lockTarget = recipe?.LockTarget ?? false;
         trigger = recipe?.Trigger;
         allowProgram = recipe?.AllowProgram ?? false;
         favorite.Checked = recipe?.Favorite ?? false;
@@ -856,10 +857,11 @@ internal sealed class MacroPage : UserControl
 
     private void EditSettings()
     {
-        using var dialog = new MacroSettingsDialog(clock, trigger, allowProgram);
+        using var dialog = new MacroSettingsDialog(clock, trigger, allowProgram, lockTarget);
         if (dialog.ShowDialog(this) != DialogResult.OK)
             return;
         clock = dialog.Clock;
+        lockTarget = dialog.LockTarget;
         trigger = dialog.Trigger;
         allowProgram = dialog.AllowProgram;
         MarkDirty();
@@ -875,6 +877,7 @@ internal sealed class MacroPage : UserControl
         name.Text = recipe.Name;
         steps = recipe.Steps.ToList();
         clock = recipe.Timing;
+        lockTarget = recipe.LockTarget;
         trigger = recipe.Trigger;
         allowProgram = false;
         undoSteps.Clear();
