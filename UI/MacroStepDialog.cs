@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
@@ -8,6 +9,18 @@ namespace KeyboardTyper;
 
 internal sealed class MacroStepDialog : Form
 {
+    // The combo used to be indexed by the raw ActionKind value, which made any
+    // filter shift every entry. The visible kinds are now an explicit list; a
+    // caller can narrow it (for example inside a parallel lane) without the
+    // dialog's index arithmetic drifting. Groups are authored in
+    // ParallelGroupDialog, so Parallel is never a step this dialog can build.
+    internal static readonly ActionKind[] StandardKinds =
+    [
+        ActionKind.Text, ActionKind.Keys, ActionKind.Click, ActionKind.Wait, ActionKind.Launch,
+        ActionKind.LoopStart, ActionKind.LoopEnd, ActionKind.Ai, ActionKind.KeyDown, ActionKind.KeyUp,
+        ActionKind.MouseDown, ActionKind.MouseUp, ActionKind.Move, ActionKind.Wheel, ActionKind.Drag,
+    ];
+
     private readonly ComboBox kind = new()
     {
         DropDownStyle = ComboBoxStyle.DropDownList, Width = 170, AccessibleName = "动作类型",
@@ -60,11 +73,15 @@ internal sealed class MacroStepDialog : Form
     private readonly Timer captureTimer = new() { Interval = 100 };
     private readonly Stopwatch captureClock = new();
     private readonly string unit;
+    private readonly ActionKind[] kinds;
     private bool waitingForKeys;
 
-    internal MacroStepDialog(MacroStep? original, ActionKind initial, string unit)
+    internal MacroStepDialog(MacroStep? original, ActionKind initial, string unit, IReadOnlyList<ActionKind>? allowed = null)
     {
         this.unit = unit;
+        kinds = (allowed ?? StandardKinds).Distinct().ToArray();
+        if (original is not null && !kinds.Contains(original.Kind))
+            kinds = [.. kinds, original.Kind];
         Text = original is null ? "添加动作" : "编辑动作";
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -128,8 +145,7 @@ internal sealed class MacroStepDialog : Form
         options = [textOptions, keyOptions, clickOptions, delayOptions, Theme.Row(executable, browse),
             Theme.Row(count, Theme.Label("次")), Theme.Label("返回最近的循环开始。"), aiOptions,
             keyOptions, keyOptions, clickOptions, clickOptions, clickOptions, clickOptions, clickOptions];
-        kind.Items.AddRange(Enum.GetValues(typeof(ActionKind)).Cast<ActionKind>().Where(value => value != ActionKind.Parallel)
-            .Select(value => (object)new MacroStep { Kind = value }.TypeName).ToArray());
+        kind.Items.AddRange(kinds.Select(value => (object)new MacroStep { Kind = value }.TypeName).ToArray());
         clickButton.Items.AddRange(Enum.GetValues(typeof(ClickButton)).Cast<ClickButton>()
             .Select(value => (object)MacroStep.ButtonName(value)).ToArray());
         coordinate.Items.AddRange(Enum.GetValues(typeof(ClickCoordinate)).Cast<ClickCoordinate>()
@@ -178,7 +194,7 @@ internal sealed class MacroStepDialog : Form
         {
             wait.Value = unit == "ms" ? 250 : 1;
         }
-        kind.SelectedIndex = (int)(original?.Kind ?? initial);
+        kind.SelectedIndex = Math.Max(0, Array.IndexOf(kinds, original?.Kind ?? initial));
         ActiveControl = kind;
     }
 
@@ -195,11 +211,13 @@ internal sealed class MacroStepDialog : Form
         Width = 96, AccessibleName = label,
     };
 
+    private ActionKind KindAt(int index) => index >= 0 && index < kinds.Length ? kinds[index] : kinds[0];
+
     private void ShowEditor()
     {
         SetKeyCapture(false);
         editor.Controls.Clear();
-        ActionKind selected = (ActionKind)kind.SelectedIndex;
+        ActionKind selected = KindAt(kind.SelectedIndex);
         repeatRow.Visible = selected is ActionKind.Keys or ActionKind.Click;
         durationRow.Visible = selected is ActionKind.Move or ActionKind.Drag or ActionKind.Wait;
         unitRow.Visible = selected is ActionKind.Keys or ActionKind.Click or ActionKind.Move or ActionKind.Drag or ActionKind.Wait;
@@ -221,7 +239,7 @@ internal sealed class MacroStepDialog : Form
             ActionKind.Ai => "本机 Ollama 生成文字，结果写入本次运行的变量。",
             _ => ActionCatalog.Get(selected).Description,
         };
-        editor.Controls.Add(options[kind.SelectedIndex]);
+        editor.Controls.Add(options[(int)selected]);
         AcceptButton = selected is ActionKind.Text or ActionKind.Ai ? null : accept;
     }
 
@@ -231,7 +249,7 @@ internal sealed class MacroStepDialog : Form
         captureKeys.Text = listening ? "取消录入" : "按键录入";
         if (listening)
             hint.Text = "请按下要录入的组合键，Esc 取消。";
-        else if (kind.SelectedIndex == (int)ActionKind.Keys)
+        else if (KindAt(kind.SelectedIndex) == ActionKind.Keys)
             hint.Text = "可直接按下组合键，也能手动选择。";
     }
 
@@ -315,7 +333,7 @@ internal sealed class MacroStepDialog : Form
     private void ConfirmStep()
     {
         var chord = keys.Value;
-        var selected = (ActionKind)kind.SelectedIndex;
+        var selected = KindAt(kind.SelectedIndex);
         var step = selected switch
         {
             ActionKind.Text => new MacroStep { Kind = ActionKind.Text,

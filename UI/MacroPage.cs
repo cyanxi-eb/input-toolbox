@@ -150,7 +150,7 @@ internal sealed class MacroPage : UserControl
             palette.Controls.Add(heading);
             palette.SetFlowBreak(heading, true);
             foreach (var descriptor in ActionCatalog.Descriptors.Where(item =>
-                item.Category == category && item.Kind != ActionKind.Parallel))
+                item.Category == category))
                 AddPaletteButton(descriptor.Kind);
         }
 
@@ -708,38 +708,31 @@ internal sealed class MacroPage : UserControl
             EditSelectedStep(index);
     }
 
-    private void ShowParallel(MacroStep group)
+    private void EditParallel(int index, int insertion)
     {
-        using var dialog = new Form
+        var original = index >= 0 && index < steps.Count ? steps[index] : null;
+        using var dialog = new ParallelGroupDialog(original, Unit);
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not MacroStep group)
+            return;
+        RememberSteps();
+        if (original is null)
         {
-            Text = $"并行组 · {Describe(group)}", ClientSize = new Size(490, 325),
-            StartPosition = FormStartPosition.CenterParent, Font = Font, ShowInTaskbar = false
-        };
-        var lanes = new TextBox
+            int at = Math.Min(Math.Max(insertion, 0), steps.Count);
+            steps.Insert(at, group);
+            FinishEdit(at);
+        }
+        else
         {
-            Dock = DockStyle.Fill, ReadOnly = true, Multiline = true,
-            ScrollBars = ScrollBars.Vertical,
-            Text = string.Join(Environment.NewLine + Environment.NewLine,
-                group.Lanes!.Select((lane, index) => $"轨 {index + 1}" + Environment.NewLine +
-                    string.Join(Environment.NewLine, lane.Select((step, stepIndex) =>
-                        $"  {stepIndex + 1}. {step.TypeName} · {Describe(step)}"))))
-        };
-        var close = Theme.Button("关闭");
-        close.DialogResult = DialogResult.OK;
-        dialog.AcceptButton = dialog.CancelButton = close;
-        dialog.Controls.Add(Theme.Stack(new Padding(12),
-            (lanes, SizeType.Percent, 100),
-            (Theme.Label("并行组不能用界面编辑，请在「宏代码」里改。"), SizeType.AutoSize, 0),
-            (Theme.Row(close), SizeType.AutoSize, 0)));
-        dialog.ShowDialog(this);
+            steps[index] = group;
+            FinishEdit(index);
+        }
     }
 
     private void EditStep(int index, ActionKind kind, int insertion)
     {
         if (kind == ActionKind.Parallel)
         {
-            if (index >= 0)
-                ShowParallel(steps[index]);
+            EditParallel(index, insertion);
             return;
         }
         using var dialog = new MacroStepDialog(index >= 0 ? steps[index] : null, kind, Unit);

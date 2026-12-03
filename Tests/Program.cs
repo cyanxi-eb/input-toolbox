@@ -54,6 +54,7 @@ internal static class Program
             CheckTimelineLayout();
             CheckTimelineInsertion();
             CheckSequenceEditing();
+            CheckParallelEditing();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
             LaneChecks.Run();
@@ -75,6 +76,8 @@ internal static class Program
                 RenderForm(args[1], compact: true);
             else if (args.Length == 2 && args[0] == "--timeline")
                 RenderForm(args[1], timeline: true);
+            else if (args.Length == 2 && args[0] == "--parallel")
+                RenderParallelDialog(args[1]);
             else if (args.Length == 2 && args[0] is "--palette" or "--compact-palette")
                 RenderForm(args[1], compact: args[0] == "--compact-palette", openPalette: true);
             else if (args.Length is 2 or 3 && args[0] == "--control")
@@ -604,6 +607,74 @@ internal static class Program
         }
     }
 
+    private static void CheckParallelEditing()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        using var dialog = new ParallelGroupDialog(null, "ms");
+        Expect(dialog.Lanes.Count == 2, "A new parallel group should start with two lanes.");
+        dialog.AddLane();
+        Expect(dialog.Lanes.Count == 3, "Adding a lane did not produce three lanes.");
+        dialog.AppendStep(0, new MacroStep { Kind = ActionKind.Wait, Milliseconds = 100 });
+        dialog.AppendStep(1, new MacroStep { Kind = ActionKind.Keys, Key = Keys.A });
+        dialog.AppendStep(2, new MacroStep { Kind = ActionKind.Text, Text = "并行" });
+        var group = dialog.BuildGroup();
+        Expect(group.Lanes is { Count: 3 } && group.Lanes[0][0].Kind == ActionKind.Wait,
+            "The built group lost lane content or lane count.");
+        Expect(ParallelGroupDialog.ValidateGroup(group) is null,
+            "A 3-lane group with one step per lane should pass the recipe validator.");
+        Console.WriteLine("Parallel editing: 3 lanes, one step each, pass MacroRecipe.Validate");
+
+        var recipe = new MacroRecipe { Name = "并行往返", Steps = [group] };
+        string source = MacroCode.Write(recipe);
+        MacroRecipe back = MacroCode.ReadMacro(source);
+        Expect(back.Validate() is null, "The written parallel recipe does not read back as valid.");
+        Expect(back.Steps[0].Lanes is { Count: 3 } && back.Steps[0].Lanes!.All(lane => lane.Count == 1),
+            "MacroCode round-trip changed the lane layout.");
+        Expect(back.Steps[0].Lanes![2][0].Text == "并行", "MacroCode round-trip changed lane text.");
+        Console.WriteLine("Parallel editing: MacroCode write/read keeps 3 lanes and their text");
+
+        dialog.RemoveLane();
+        dialog.RemoveLane();
+        Expect(dialog.Lanes.Count == 1, "Removing lanes should leave the last lane visible for validation.");
+        string? error = ParallelGroupDialog.ValidateGroup(dialog.BuildGroup());
+        Expect(error is not null && error.Contains("2–8 条轨"), "One lane should be rejected with the 2–8 lane message.");
+        Console.WriteLine($"Parallel editing: 1 lane rejected with \"{error}\"");
+
+        var save = typeof(ParallelGroupDialog).GetMethod("Save", instance)!;
+        save.Invoke(dialog, null);
+        var hintLabel = (Label)typeof(ParallelGroupDialog).GetField("hint", instance)!.GetValue(dialog)!;
+        Expect(dialog.DialogResult != DialogResult.OK && dialog.Result is null,
+            "Saving a one-lane group must keep the dialog open.");
+        Expect(hintLabel.Text.Contains("2–8 条轨") && hintLabel.ForeColor == Color.Firebrick,
+            "The lane validation error should be shown in red inside the dialog.");
+        Console.WriteLine("Parallel editing: saving 1 lane stays open with a red error");
+        dialog.AddLane();
+        dialog.AppendStep(1, new MacroStep { Kind = ActionKind.Keys, Key = Keys.B });
+        save.Invoke(dialog, null);
+        Expect(dialog.DialogResult == DialogResult.OK && dialog.Result is { Kind: ActionKind.Parallel },
+            "A valid two-lane group should close the dialog with a Parallel step.");
+        Console.WriteLine("Parallel editing: saving a valid 2-lane group returns a Parallel step");
+
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-parallel-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            var seeded = new MacroRecipe { Name = "Parallel fixture", Steps = [Delay(100)] };
+            Expect(store.TrySave(MacroWorkspace.Create([seeded])), "Could not seed the palette fixture.");
+            using var page = new MacroPage(store);
+            var palette = (FlowLayoutPanel)typeof(MacroPage).GetField("palette", instance)!.GetValue(page)!;
+            Expect(palette.Controls.OfType<Button>().Any(button => button.Text == "并行组"),
+                "The palette still filters the parallel group entry.");
+            Console.WriteLine("Parallel editing: palette offers 并行组 in the 流程 category");
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
     private static void CheckEditorExecutionOrder()
     {
         const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
@@ -710,6 +781,25 @@ internal static class Program
             lane.Cursor.Advance();
         }
         return executed;
+    }
+
+    private static void RenderParallelDialog(string output)
+    {
+        Application.EnableVisualStyles();
+        using var dialog = new ParallelGroupDialog(null, "ms")
+        {
+            StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000), ShowInTaskbar = false,
+        };
+        dialog.AppendStep(0, new MacroStep { Kind = ActionKind.Keys, Key = Keys.W, Hold = 80 });
+        dialog.AppendStep(0, Delay(120));
+        dialog.AppendStep(1, new MacroStep { Kind = ActionKind.Click, X = 720, Y = 530 });
+        dialog.Show();
+        Application.DoEvents();
+        using var bitmap = new Bitmap(dialog.Width, dialog.Height);
+        dialog.DrawToBitmap(bitmap, new Rectangle(Point.Empty, dialog.Size));
+        bitmap.Save(output, System.Drawing.Imaging.ImageFormat.Png);
+        dialog.Close();
+        Console.WriteLine($"Parallel dialog screenshot: {output}");
     }
 
     private static void RenderForm(string output, bool compact = false, bool openPalette = false, bool timeline = false)
