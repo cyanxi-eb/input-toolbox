@@ -25,6 +25,16 @@ internal static class LaneChecks
     {
         CheckValidationAndJson();
 
+        var paced = new MacroLane([new MacroStep { Kind = ActionKind.Click }],
+            new ClockSettings { Kind = ClockKind.Milliseconds }, 0);
+        MacroRuntimeManager.AdvanceSendAt(paced, 1000, 200);
+        Check(paced.SendAt == 1200, "The first send deadline did not use one interval.");
+        MacroRuntimeManager.AdvanceSendAt(paced, 1201, 200);
+        Check(paced.SendAt == 1400, "The next send deadline did not stay on the cadence grid.");
+        MacroRuntimeManager.AdvanceSendAt(paced, 1850, 200);
+        Check(paced.SendAt == 2000 && paced.SendAt > 1850,
+            "A missed cadence slot was replayed instead of skipped.");
+
         long now = 0;
         var events = new List<(long At, string Input)>();
         var desktop = new Desktop();

@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 
 namespace KeyboardTyper.Checks;
 
@@ -19,14 +21,41 @@ internal static class SettingsChecks
                 PowerGuard.Release();
             }
             Check(PowerGuard.Count == 0, "Power guard reference count leaked.");
+            int worker = PowerGuard.WorkerThreadId;
+            Check(worker != 0, "Power guard worker thread did not start.");
+            var threads = new List<int>();
+            Task.Run(() =>
+            {
+                for (int i = 0; i < 5; i++)
+                {
+                    PowerGuard.Acquire(keepScreenOn: true);
+                    threads.Add(PowerGuard.LastThreadId);
+                }
+            }).Wait();
+            for (int i = 0; i < 5; i++)
+            {
+                PowerGuard.Release();
+                threads.Add(PowerGuard.LastThreadId);
+            }
+            Check(threads.All(thread => thread == worker) && PowerGuard.Count == 0,
+                "Acquire/Release did not stay on the power guard worker thread.");
+            Task.Run(() => PowerGuard.Acquire(keepScreenOn: false)).Wait();
+            Check(PowerGuard.Count == 1, "Cross-thread acquire did not count the run.");
+            PowerGuard.ReleaseAll();
+            Check(PowerGuard.Count == 0 && PowerGuard.LastThreadId == worker,
+                "ReleaseAll did not run on the power guard worker thread.");
             var defaults = AppSettings.Load(dir);
             Check(defaults.StallSeconds == 60 && defaults.MaxConcurrentRuns == 8 &&
                 defaults.HistoryLimit == 200 && defaults.AutoArmTriggers, "Default settings changed.");
             File.WriteAllText(Path.Combine(dir, "settings.json"),
-                """{"StallSeconds":0,"MaxConcurrentRuns":999,"HistoryLimit":1,"DriftCheckSeconds":999}""");
+                """{"StallSeconds":0,"MaxConcurrentRuns":999,"HistoryLimit":1}""");
             var clamped = AppSettings.Load(dir);
             Check(clamped.StallSeconds == 10 && clamped.MaxConcurrentRuns == 16 &&
-                clamped.HistoryLimit == 20 && clamped.DriftCheckSeconds == 300, "Settings were not clamped.");
+                clamped.HistoryLimit == 20, "Settings were not clamped.");
+            File.WriteAllText(Path.Combine(dir, "settings.json"),
+                """{"StallSeconds":42,"DriftCheckSeconds":30,"EmergencyKey":"Ctrl+Alt+Q"}""");
+            var upgraded = AppSettings.Load(dir);
+            Check(upgraded.StallSeconds == 42, "Legacy settings with removed fields lost their values.");
             File.WriteAllText(Path.Combine(dir, "settings.json"), "{broken");
             var damaged = AppSettings.Load(dir);
             Check(damaged.StallSeconds == 60 && damaged.MaxConcurrentRuns == 8, "Damaged settings did not recover.");

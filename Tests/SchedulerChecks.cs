@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace KeyboardTyper.Checks;
@@ -28,6 +29,7 @@ internal static class SchedulerChecks
         bool throwC = false;
         bool rejectWRelease = false;
         long now = 0;
+        double watchdogSeconds = Math.Max(5000, AppSettings.Current.StallSeconds * 1000 + 5000) / 1000.0;
         using var broker = new InputBroker((key, down) =>
         {
             if (down && key == Keys.B && rejectB)
@@ -144,10 +146,58 @@ internal static class SchedulerChecks
         broker.InspectHolds();
         Started(b);
         runtime.TickAll();
-        Check(outcomes[a.Id].Message.Contains("15 秒无响应") && runtime.RunningMacroIds.SequenceEqual(new[] { b.Id }) &&
-            broker.HoldsKey(Keys.W), "A watchdog fault was lost or attributed to the wrong run.");
+        Check(outcomes[a.Id].Message.Contains($"{watchdogSeconds:0.###} 秒无响应") &&
+            runtime.RunningMacroIds.SequenceEqual(new[] { b.Id }) && broker.HoldsKey(Keys.W),
+            "A watchdog fault was lost or attributed to the wrong run.");
         runtime.StopAll();
+
+        int savedMax = AppSettings.Current.MaxConcurrentRuns;
+        try
+        {
+            var capped = Enumerable.Range(1, 5).Select(i => Recipe($"上限 {i}", Wait(10000))).ToArray();
+            foreach (var macro in capped)
+                Started(macro);
+            Check(runtime.RunningCount == 5, "Could not fill the default concurrency limit.");
+            AppSettings.Current.MaxConcurrentRuns = 3;
+            runtime.ConfigureSettings();
+            string? limitError = Start(Recipe("上限之外", Wait(10000)));
+            Check(limitError?.Contains("上限（3 个）") == true && runtime.RunningCount == 5,
+                "Changing the configured limit did not apply to existing runs.");
+        }
+        finally
+        {
+            AppSettings.Current.MaxConcurrentRuns = savedMax;
+            runtime.ConfigureSettings();
+            runtime.StopAll();
+        }
+
+        PowerGuard.ReleaseAll();
+        Started(a);
+        Check(PowerGuard.Count == 1 && PowerGuard.LastThreadId == PowerGuard.WorkerThreadId,
+            "Starting a run did not acquire the power guard on its worker thread.");
+        FromUiThread(() => runtime.StopRun(a.Id));
+        Check(PowerGuard.Count == 0 && PowerGuard.LastThreadId == PowerGuard.WorkerThreadId,
+            "Stopping a run from the UI thread did not release the power guard on its worker.");
+        Started(a);
+        Started(b);
+        FromUiThread(runtime.StopAll);
+        Check(PowerGuard.Count == 0 && PowerGuard.LastThreadId == PowerGuard.WorkerThreadId,
+            "StopAll did not release the power guard on its worker thread.");
         Console.WriteLine("M2-1 scheduler capacity, ordering, shared input, individual stop, fault isolation and global stops passed.");
+    }
+
+    private static void FromUiThread(Action action)
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            try { action(); }
+            catch (Exception caught) { error = caught; }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (error != null) throw error;
     }
 
     private static MacroRecipe Recipe(string name, params MacroStep[] steps) =>

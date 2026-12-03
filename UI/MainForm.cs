@@ -15,6 +15,7 @@ internal sealed class MainForm : Form
     private readonly CommandPage commands;
     private readonly WorkspaceStorage workspaceStorage;
     private readonly RunHistoryStore historyStore;
+    private readonly string dataDirectory;
     private readonly MacroRuntimeManager runtime = new();
     private readonly RunLedger runs = new();
     private readonly ControlService control;
@@ -41,6 +42,7 @@ internal sealed class MainForm : Form
         library ??= new MacroLibrary();
         workspaceStorage = new WorkspaceStorage(library.DirectoryPath);
         historyStore = new RunHistoryStore(library.DirectoryPath);
+        dataDirectory = library.DirectoryPath;
         commandLibrary ??= new CommandLibrary(library.DirectoryPath);
         serverLibrary ??= new ServerLibrary(library.DirectoryPath);
         macros = new MacroPage(library) { Dock = DockStyle.Fill };
@@ -62,13 +64,15 @@ internal sealed class MainForm : Form
         var commandTab = Theme.Button("命令工作台");
         var dataButton = Theme.Button("数据 ▾");
         var settingsButton = Theme.Button("设置");
+        var aboutButton = Theme.Button("关于");
         var dataMenu = new ContextMenuStrip();
         dataMenu.Items.Add("导入数据…", null, (_, _) => ImportData());
         dataMenu.Items.Add("导出数据…", null, (_, _) => ExportData());
         dataButton.Click += (_, _) => dataMenu.Show(dataButton, new Point(0, dataButton.Height));
         settingsButton.Click += (_, _) => ShowSettings();
+        aboutButton.Click += (_, _) => ShowAbout();
         dataButton.Disposed += (_, _) => dataMenu.Dispose();
-        var header = Theme.Row(title, macroTab, commandTab, dataButton, settingsButton);
+        var header = Theme.Row(title, macroTab, commandTab, dataButton, settingsButton, aboutButton);
         var storedHistory = historyStore.Load();
         foreach (var item in storedHistory.Skip(Math.Max(0, storedHistory.Count - AppSettings.Current.HistoryLimit)))
             history.Enqueue(item.Report);
@@ -171,6 +175,12 @@ internal sealed class MainForm : Form
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
             };
         }
+    }
+
+    private void ShowAbout()
+    {
+        using var dialog = new AboutDialog(dataDirectory);
+        dialog.ShowDialog(this);
     }
 
     private void ShowSettings()
@@ -404,7 +414,8 @@ internal sealed class MainForm : Form
 
     private void Record(string report)
     {
-        if (history.Count == AppSettings.Current.HistoryLimit)
+        int limit = Math.Max(1, AppSettings.Current.HistoryLimit);
+        while (history.Count >= limit)
             history.Dequeue();
         history.Enqueue($"{DateTime.Now:HH:mm:ss} · {report}");
         historyStore.Save(history.Select(item => new RunHistoryEntry

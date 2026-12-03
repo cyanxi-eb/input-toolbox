@@ -433,7 +433,8 @@ internal sealed class InputBroker : IDisposable
                     fault = null;
                     if (ReleaseOwner(owner))
                     {
-                        const string message = "输入引擎 15 秒无响应，已释放按住的键。";
+                        int threshold = Volatile.Read(ref watchdogMs);
+                        string message = $"输入引擎 {threshold / 1000.0:0.###} 秒无响应，已释放按住的键。";
                         Fault?.Invoke(message);
                         HoldExpired?.Invoke(owner, message);
                     }

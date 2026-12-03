@@ -59,11 +59,13 @@ internal static class Program
             SettingsChecks.Run();
             DriftChecks.Run();
             LogChecks.Run();
+            bool skipped = false;
             if (args.Length == 1 && args[0] == "--desktop")
-                DesktopChecks.Run();
+                skipped = DesktopChecks.Run();
             else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or "--desktop-triggers" or "--desktop-precision")
-                GestureDesktopChecks.Run(concurrent: args[0] == "--desktop-concurrent", lanes: args[0] == "--desktop-lanes",
-                    triggers: args[0] == "--desktop-triggers", precision: args[0] == "--desktop-precision");
+                skipped = GestureDesktopChecks.Run(args[0], concurrent: args[0] == "--desktop-concurrent",
+                    lanes: args[0] == "--desktop-lanes", triggers: args[0] == "--desktop-triggers",
+                    precision: args[0] == "--desktop-precision");
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")
@@ -72,6 +74,7 @@ internal static class Program
                 RenderForm(args[1], compact: args[0] == "--compact-palette", openPalette: true);
             else if (args.Length is 2 or 3 && args[0] == "--control")
                 CommandChecks.CheckHost(Path.GetFullPath(args[1]), args.Length == 3 ? args[2] : null);
+            if (skipped) return 3;
             Console.WriteLine("Macro checks passed.");
             return 0;
         }

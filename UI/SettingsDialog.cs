@@ -9,7 +9,6 @@ internal sealed class SettingsDialog : Form
 {
     private readonly NumericUpDown stall = Number(10, 600);
     private readonly NumericUpDown maxRuns = Number(1, 16);
-    private readonly NumericUpDown drift = Number(5, 300);
     private readonly NumericUpDown history = Number(20, 1000);
     private readonly CheckBox preventSleep = new() { AutoSize = true, Text = "防止系统休眠" };
     private readonly CheckBox screenOn = new() { AutoSize = true, Text = "保持屏幕常亮" };
@@ -30,7 +29,6 @@ internal sealed class SettingsDialog : Form
         var settings = AppSettings.Current;
         stall.Value = settings.StallSeconds;
         maxRuns.Value = settings.MaxConcurrentRuns;
-        drift.Value = settings.DriftCheckSeconds;
         history.Value = settings.HistoryLimit;
         preventSleep.Checked = settings.PreventSleep;
         screenOn.Checked = settings.KeepScreenOn;
@@ -49,7 +47,7 @@ internal sealed class SettingsDialog : Form
         {
             var value = new AppSettings();
             stall.Value = value.StallSeconds; maxRuns.Value = value.MaxConcurrentRuns;
-            drift.Value = value.DriftCheckSeconds; history.Value = value.HistoryLimit;
+            history.Value = value.HistoryLimit;
             preventSleep.Checked = value.PreventSleep; screenOn.Checked = value.KeepScreenOn;
             autoArm.Checked = value.AutoArmTriggers; actionLog.Checked = value.ActionLog;
         };
@@ -67,13 +65,13 @@ internal sealed class SettingsDialog : Form
         recent.Text = string.Join(Environment.NewLine, RunLog.RecentLines.Reverse());
         Controls.Add(Theme.Stack(new Padding(18),
             (Theme.Label("运行", 12, true), SizeType.AutoSize, 0),
-            (Theme.Row(Theme.Label("卡死判定（秒）"), stall, Theme.Label("同时运行上限"), maxRuns,
-                Theme.Label("时间矫正间隔（秒）"), drift), SizeType.AutoSize, 0),
+            (Theme.Row(Theme.Label("输入看门狗（秒）"), stall, Theme.Label("同时运行上限"), maxRuns), SizeType.AutoSize, 0),
+            (Theme.Label("看门狗只用于输入引擎按住超时；调度线程连续 2 秒无心跳是固定的快速保护，不随此值变化。"), SizeType.AutoSize, 0),
             (Theme.Label("长跑", 12, true), SizeType.AutoSize, 0),
             (Theme.Row(preventSleep, screenOn), SizeType.AutoSize, 0),
             (Theme.Label("触发与数据", 12, true), SizeType.AutoSize, 0),
             (Theme.Row(autoArm, actionLog, Theme.Label("历史上限"), history), SizeType.AutoSize, 0),
-            (Theme.Label("急停键　Ctrl+Alt+Q　（本段不支持修改）"), SizeType.AutoSize, 0),
+            (Theme.Label("急停键　Ctrl+Alt+Q（固定，不可修改）"), SizeType.AutoSize, 0),
             (Theme.Label("最近事件（动作级，不含键入内容）", 11, true), SizeType.AutoSize, 0),
             (recent, SizeType.Percent, 100),
             (Theme.Row(defaults, folder, close, save), SizeType.AutoSize, 0)));
@@ -89,7 +87,6 @@ internal sealed class SettingsDialog : Form
         var settings = AppSettings.Current;
         settings.StallSeconds = (int)stall.Value;
         settings.MaxConcurrentRuns = (int)maxRuns.Value;
-        settings.DriftCheckSeconds = (int)drift.Value;
         settings.HistoryLimit = (int)history.Value;
         settings.PreventSleep = preventSleep.Checked;
         settings.KeepScreenOn = screenOn.Checked;

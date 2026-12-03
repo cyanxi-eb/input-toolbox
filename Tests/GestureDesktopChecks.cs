@@ -33,26 +33,33 @@ internal static class GestureDesktopChecks
         field.KeyUp += (_, e) => Record("up " + e.KeyCode);
         field.MouseUp += (_, e) => Record("up " + e.Button);
         field.MouseWheel += (_, e) => Record("wheel " + e.Delta);
+        Point lastMove = new(int.MinValue, int.MinValue);
+        void RecordMove()
+        {
+            Point point = Cursor.Position;
+            if (point == lastMove) return;
+            lastMove = point;
+            Record($"move {point.X} {point.Y}");
+        }
+        field.MouseMove += (_, _) => RecordMove();
+        using var movement = new Timer { Interval = 15 };
+        movement.Tick += (_, _) => RecordMove();
         using var activation = new Timer { Interval = 120 };
         activation.Tick += (_, _) =>
         {
             if (WindowsInput.GetForegroundWindow() == form.Handle || WindowsInput.SetForegroundWindow(form.Handle))
                 activation.Stop();
         };
-        form.Shown += (_, _) => { form.Activate(); field.Focus(); Record("ready"); activation.Start(); };
+        form.Shown += (_, _) => { form.Activate(); field.Focus(); Record("ready"); RecordMove(); movement.Start(); activation.Start(); };
         using var limit = new Timer { Interval = 120000 };
         limit.Tick += (_, _) => form.Close();
         limit.Start();
         Application.Run(form);
     }
 
-    internal static void Run(bool concurrent = false, bool lanes = false, bool triggers = false, bool precision = false)
+    internal static bool Run(string mode, bool concurrent = false, bool lanes = false, bool triggers = false, bool precision = false)
     {
-        if (precision && TryDescribeLockedDesktop(out string locked))
-        {
-            Console.WriteLine($"M2-5b desktop precision skipped: {locked}. Unlock the Windows session and rerun this check.");
-            return;
-        }
+        if (DesktopGate.TrySkip(mode, out _)) return true;
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
         string log = Path.Combine(directory, "events.txt");
@@ -99,7 +106,8 @@ internal static class GestureDesktopChecks
                         if (titleProcess == receiver.Id) receiverWindow = byTitle;
                     }
                     var target = WindowsInput.TargetFromWindow(receiverWindow);
-                    await Until(() => ActivateWindow(target.Window),
+                    string targetTitle = WindowsInput.WindowTitle(target.Window);
+                    await Until(() => ActivateWindow(target.Window, target.Process, targetTitle),
                         "foreground activation");
                     if (precision)
                     {
@@ -162,15 +170,28 @@ internal static class GestureDesktopChecks
                         drag.X = 800 - bounds.Left;
                         drag.Y = 600 - bounds.Top;
                     }
+                    int traceMark = ReadTrace(log).Length;
                     var dragClock = Stopwatch.StartNew();
                     Start(drag);
                     await Complete();
                     dragClock.Stop();
                     if (dragClock.ElapsedMilliseconds < 570 || dragClock.ElapsedMilliseconds > 900)
                         throw new InvalidOperationException($"Drag duration was {dragClock.ElapsedMilliseconds} ms.");
-                    if (Math.Abs(Cursor.Position.X - bounds.Left - drag.X) > 1 ||
-                        Math.Abs(Cursor.Position.Y - bounds.Top - drag.Y) > 1)
+                    var moves = ReadTrace(log).Skip(traceMark)
+                        .Where(line => line.StartsWith("move ", StringComparison.Ordinal))
+                        .Select(line => line.Split(' '))
+                        .Select(parts => (X: int.Parse(parts[1]), Y: int.Parse(parts[2]), Ms: long.Parse(parts[3])))
+                        .ToArray();
+                    if (moves.Length == 0)
+                        throw new InvalidOperationException("The drag produced no pointer trace.");
+                    var lastMove = moves[moves.Length - 1];
+                    long travel = lastMove.Ms - moves[0].Ms;
+                    if (travel < 570 || travel > 730)
+                        throw new InvalidOperationException($"Drag travel took {travel} ms.");
+                    if (Math.Abs(lastMove.X - (bounds.Left + drag.X)) > 1 ||
+                        Math.Abs(lastMove.Y - (bounds.Top + drag.Y)) > 1)
                         throw new InvalidOperationException("Drag did not reach its endpoint.");
+                    Console.WriteLine($"Drag trace: {moves.Length} moves over {travel} ms, endpoint ({lastMove.X}, {lastMove.Y}).");
                     Start(drag);
                     await Until(() => WindowsInput.IsDown(Keys.LButton) && Cursor.Position.X > bounds.Left + drag.FromX + 5, "drag progress");
                     playback.Cancel();
@@ -194,6 +215,8 @@ internal static class GestureDesktopChecks
         try { Application.Run(form); }
         finally { Directory.Delete(directory, recursive: true); }
         if (failure != null) throw new InvalidOperationException("Desktop gesture checks failed.", failure);
+        if (precision) Console.WriteLine("RESULT: PASSED --desktop-precision");
+        return false;
     }
 
     private static async Task CheckPrecision(MainForm form, MacroRuntimeManager runtime, InputTarget target, string log)
@@ -573,29 +596,8 @@ internal static class GestureDesktopChecks
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? className, string windowName);
 
-    private static bool TryDescribeLockedDesktop(out string reason)
-    {
-        IntPtr foreground = WindowsInput.GetForegroundWindow();
-        string title = WindowsInput.WindowTitle(foreground);
-        if (title.IndexOf("锁屏", StringComparison.Ordinal) >= 0 ||
-            title.IndexOf("Lock Screen", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            title.IndexOf("Default Lock", StringComparison.OrdinalIgnoreCase) >= 0)
-        {
-            reason = $"the Windows session is locked (foreground is '{title}')";
-            return true;
-        }
-        reason = "";
-        return false;
-    }
-
     [DllImport("user32.dll")]
     private static extern bool SetFocus(IntPtr window);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
-
-    [DllImport("user32.dll")]
-    private static extern void SwitchToThisWindow(IntPtr window, bool altTab);
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -604,38 +606,48 @@ internal static class GestureDesktopChecks
     private static extern uint GetCurrentThreadId();
 
     private const int SwRestore = 9;
-    private const uint SwpNoMove = 0x0002;
-    private const uint SwpNoSize = 0x0001;
-    private const uint SwpShowWindow = 0x0040;
-    private static readonly IntPtr HwndTopMost = new(-1);
-    private static readonly IntPtr HwndNoTopMost = new(-2);
-    private static bool ActivateWindow(IntPtr window)
+    private static bool ActivateWindow(IntPtr window, uint process, string title)
     {
         if (window == IntPtr.Zero) return false;
         if (WindowsInput.GetForegroundWindow() == window) return true;
         uint current = GetCurrentThreadId();
-        IntPtr currentForeground = WindowsInput.GetForegroundWindow();
-        uint foreground = WindowsInput.GetWindowThreadProcessId(currentForeground, out _);
-        uint targetThread = WindowsInput.GetWindowThreadProcessId(window, out _);
-        bool attachedForeground = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
-        bool attachedTarget = targetThread != 0 && targetThread != current && targetThread != foreground &&
-            AttachThreadInput(current, targetThread, true);
-        try
+        for (int attempt = 0; attempt < 3; attempt++)
         {
-            ShowWindow(window, SwRestore);
-            SetWindowPos(window, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
-            SetWindowPos(window, HwndNoTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
-            BringWindowToTop(window);
-            SetFocus(window);
-            SwitchToThisWindow(window, true);
-            WindowsInput.SetForegroundWindow(window);
-            return WindowsInput.GetForegroundWindow() == window;
+            IntPtr currentForeground = WindowsInput.GetForegroundWindow();
+            uint foreground = currentForeground == IntPtr.Zero
+                ? 0
+                : WindowsInput.GetWindowThreadProcessId(currentForeground, out _);
+            uint targetThread = WindowsInput.GetWindowThreadProcessId(window, out _);
+            bool attachedForeground = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+            bool attachedTarget = targetThread != 0 && targetThread != current && targetThread != foreground &&
+                AttachThreadInput(current, targetThread, true);
+            try
+            {
+                ShowWindow(window, SwRestore);
+                BringWindowToTop(window);
+                SetFocus(window);
+                WindowsInput.SetForegroundWindow(window);
+            }
+            finally
+            {
+                if (attachedTarget) AttachThreadInput(current, targetThread, false);
+                if (attachedForeground) AttachThreadInput(current, foreground, false);
+            }
+            IntPtr active = WindowsInput.GetForegroundWindow();
+            if (active == window) return true;
+            if (IsExpectedWindow(active, process, title)) return true;
+            if (attempt < 2) System.Threading.Thread.Sleep(150);
         }
-        finally
-        {
-            if (attachedTarget) AttachThreadInput(current, targetThread, false);
-            if (attachedForeground) AttachThreadInput(current, foreground, false);
-        }
+        return false;
+    }
+
+    private static bool IsExpectedWindow(IntPtr window, uint process, string title)
+    {
+        if (window == IntPtr.Zero) return false;
+        GetWindowThreadProcessId(window, out uint actual);
+        if (process != 0 && actual != process) return false;
+        return string.IsNullOrEmpty(title) ||
+            string.Equals(WindowsInput.WindowTitle(window), title, StringComparison.Ordinal);
     }
 
     [DllImport("user32.dll")]
@@ -750,7 +762,8 @@ internal static class GestureDesktopChecks
             await Until(() => { second.Refresh(); return File.Exists(secondLog) && ReadTrace(secondLog).Length != 0 && second.MainWindowHandle != IntPtr.Zero; },
                 "second receiver");
             var nextTarget = WindowsInput.TargetFromWindow(second.MainWindowHandle);
-            await Until(() => ActivateWindow(nextTarget.Window),
+            string nextTitle = WindowsInput.WindowTitle(nextTarget.Window);
+            await Until(() => ActivateWindow(nextTarget.Window, nextTarget.Process, nextTitle),
                 "second receiver foreground");
             string? error = runtime.Start(nextTarget, IntPtr.Zero, Keys.None, holdE, pinFocus: false);
             if (error != null) throw new InvalidOperationException(error);

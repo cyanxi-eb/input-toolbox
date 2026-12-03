@@ -143,9 +143,16 @@ internal sealed class MacroPage : UserControl
         paletteArea = Theme.Stack(new Padding(0, 6, 0, 2),
             (paletteLocation, SizeType.AutoSize, 0), (palette, SizeType.AutoSize, 0));
         paletteArea.Visible = false;
-        foreach (ActionKind kind in Enum.GetValues(typeof(ActionKind)))
-            if (kind != ActionKind.Parallel)
-                AddPaletteButton(kind);
+        foreach (string category in ActionCatalog.Categories)
+        {
+            var heading = Theme.Label(category, 10, bold: true);
+            heading.Margin = new Padding(0, 6, 0, 2);
+            palette.Controls.Add(heading);
+            palette.SetFlowBreak(heading, true);
+            foreach (var descriptor in ActionCatalog.Descriptors.Where(item =>
+                item.Category == category && item.Kind != ActionKind.Parallel))
+                AddPaletteButton(descriptor.Kind);
+        }
 
         var macroList = Theme.Label("宏库", 12, bold: true);
         macroList.Margin = new Padding(0, 13, 0, 4);

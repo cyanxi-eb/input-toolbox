@@ -30,6 +30,7 @@ internal sealed class MacroLane(IReadOnlyList<MacroStep> steps, ClockSettings ti
     internal int Offset;
     internal bool CursorMoved;
     internal long SendAt;
+    internal long PaceOrigin;
     internal long? ModifiersBlockedSince;
     internal bool WaitScheduled, WaitingOnCounter;
     internal double MaxLate;

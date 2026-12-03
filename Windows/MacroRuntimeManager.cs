@@ -13,7 +13,6 @@ namespace KeyboardTyper;
 
 internal sealed class MacroRuntimeManager : IDisposable
 {
-    internal const int MaxConcurrentRuns = 8;
     private const int FocusTimeout = 800;
     private const int ReleaseTimeout = 3000;
     private readonly object gate = new();
@@ -56,7 +55,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         lock (gate)
         {
-            maxConcurrentRuns = Math.Max(runs.Count, Math.Min(16, Math.Max(1, AppSettings.Current.MaxConcurrentRuns)));
+            maxConcurrentRuns = AppSettings.Current.MaxConcurrentRuns;
             broker.ConfigureWatchdog(AppSettings.Current.StallSeconds * 1000 + 5000);
         }
     }
@@ -122,7 +121,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         if (macro.Validate() is string validation)
             return Reject(validation);
         if (RunningCount >= maxConcurrentRuns)
-            return Reject($"同时运行的宏已达上限（{MaxConcurrentRuns} 个），请先停止一个。");
+            return Reject($"同时运行的宏已达上限（{maxConcurrentRuns} 个），请先停止一个。");
         if (runs.Any(run => run.Id == macro.Id))
             return Reject("这个宏已在运行。");
 
@@ -310,7 +309,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         if (lane.Clock.Resumed)
             Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 睡眠恢复后继续运行。"));
         if (lane.Clock.StallStopped)
-            RunLog.Write("StallStop", $"{current.Name} · {AppSettings.Current.StallSeconds} 秒");
+            RunLog.Write("StallStop", $"{current.Name} · 实测 {lane.Clock.LastHeartbeatGap} ms 无心跳（固定阈值 {lane.Clock.HeartbeatLimitMs} ms）");
         if (lane.Clock.Error is string clockError)
         {
             Stop(current, clockError);
@@ -453,7 +452,7 @@ internal sealed class MacroRuntimeManager : IDisposable
             case var input when NeedsInput(input):
                 if (!Send(current, lane, step, now))
                     return;
-                lane.SendAt = now + current.StepInterval;
+                AdvanceSendAt(lane, now, current.StepInterval);
                 break;
         }
         lane.Cursor.Advance();
@@ -780,9 +779,32 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
         lane.Clock.Rebase();
         lane.Cursor.Advance();
-        lane.SendAt = now + current.StepInterval;
+        AdvanceSendAt(lane, now, current.StepInterval);
         if (lane.Cursor.Done)
             CompleteLane(current, lane);
+    }
+
+    /// <summary>
+    /// Advances the next input deadline on a fixed cadence grid instead of measuring a full
+    /// interval from whenever the scheduler tick happened to run. A late tick skips to the
+    /// next future slot (missed slots are not replayed in a burst), so jitter never accumulates.
+    /// </summary>
+    internal static void AdvanceSendAt(MacroLane lane, long now, int interval)
+    {
+        if (interval <= 0)
+        {
+            lane.SendAt = now;
+            return;
+        }
+        if (lane.PaceOrigin == 0)
+            lane.PaceOrigin = now;
+        long next = lane.SendAt > 0 ? lane.SendAt + interval : lane.PaceOrigin + interval;
+        if (next <= now)
+        {
+            long slots = (now - lane.PaceOrigin) / interval + 1;
+            next = lane.PaceOrigin + slots * interval;
+        }
+        lane.SendAt = next;
     }
 
     internal Guid? FindRunId(Guid macroId)

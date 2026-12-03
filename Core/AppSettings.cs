@@ -19,9 +19,7 @@ internal sealed class AppSettings
     [DataMember] internal int StallSeconds { get; set; } = 60;
     [DataMember] internal bool PreventSleep { get; set; }
     [DataMember] internal bool KeepScreenOn { get; set; }
-    [DataMember] internal int DriftCheckSeconds { get; set; } = 30;
     [DataMember] internal int MaxConcurrentRuns { get; set; } = 8;
-    [DataMember] internal string EmergencyKey { get; set; } = "Ctrl+Alt+Q";
     [DataMember] internal int HistoryLimit { get; set; } = 200;
     [DataMember] internal bool AutoArmTriggers { get; set; } = true;
     [DataMember] internal bool ActionLog { get; set; } = true;
@@ -58,10 +56,8 @@ internal sealed class AppSettings
     internal void Clamp()
     {
         StallSeconds = Math.Max(10, Math.Min(600, StallSeconds));
-        DriftCheckSeconds = Math.Max(5, Math.Min(300, DriftCheckSeconds));
         MaxConcurrentRuns = Math.Max(1, Math.Min(16, MaxConcurrentRuns));
         HistoryLimit = Math.Max(20, Math.Min(1000, HistoryLimit));
-        EmergencyKey = string.IsNullOrWhiteSpace(EmergencyKey) ? "Ctrl+Alt+Q" : EmergencyKey.Trim();
     }
 
     internal bool Save(string? directory = null)
