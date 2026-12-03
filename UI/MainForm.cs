@@ -61,14 +61,16 @@ internal sealed class MainForm : Form
         var macroTab = Theme.Button("宏工作台");
         var commandTab = Theme.Button("命令工作台");
         var dataButton = Theme.Button("数据 ▾");
+        var settingsButton = Theme.Button("设置");
         var dataMenu = new ContextMenuStrip();
         dataMenu.Items.Add("导入数据…", null, (_, _) => ImportData());
         dataMenu.Items.Add("导出数据…", null, (_, _) => ExportData());
         dataButton.Click += (_, _) => dataMenu.Show(dataButton, new Point(0, dataButton.Height));
+        settingsButton.Click += (_, _) => ShowSettings();
         dataButton.Disposed += (_, _) => dataMenu.Dispose();
-        var header = Theme.Row(title, macroTab, commandTab, dataButton);
+        var header = Theme.Row(title, macroTab, commandTab, dataButton, settingsButton);
         var storedHistory = historyStore.Load();
-        foreach (var item in storedHistory.Skip(Math.Max(0, storedHistory.Count - 40)))
+        foreach (var item in storedHistory.Skip(Math.Max(0, storedHistory.Count - AppSettings.Current.HistoryLimit)))
             history.Enqueue(item.Report);
         var workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
         workspace.Controls.AddRange([macros, commands]);
@@ -157,6 +159,8 @@ internal sealed class MainForm : Form
                     runtime.FindRunId, (macroId, runId) => runtime.StopRun(macroId, runId));
                 emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
                 quickShortcut.SetArmed(true);
+                if (AppSettings.Current.AutoArmTriggers)
+                    macros.SetTriggersArmed(true);
                 ConfigureTriggers();
                 if (macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
                     .FirstOrDefault(conflict => conflict != null) is string warning)
@@ -167,6 +171,18 @@ internal sealed class MainForm : Form
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
             };
         }
+    }
+
+    private void ShowSettings()
+    {
+        using var dialog = new SettingsDialog(() =>
+        {
+            runtime.ConfigureSettings();
+            if (macros.TriggersArmed)
+                ConfigureTriggers();
+            SetStatus("设置已保存，新的宏运行会使用新的运行参数。");
+        });
+        dialog.ShowDialog(this);
     }
 
     private WorkspaceData SavedData() => new()
@@ -388,7 +404,7 @@ internal sealed class MainForm : Form
 
     private void Record(string report)
     {
-        if (history.Count == 40)
+        if (history.Count == AppSettings.Current.HistoryLimit)
             history.Dequeue();
         history.Enqueue($"{DateTime.Now:HH:mm:ss} · {report}");
         historyStore.Save(history.Select(item => new RunHistoryEntry

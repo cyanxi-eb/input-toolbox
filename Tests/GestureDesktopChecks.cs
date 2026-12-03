@@ -48,6 +48,11 @@ internal static class GestureDesktopChecks
 
     internal static void Run(bool concurrent = false, bool lanes = false, bool triggers = false, bool precision = false)
     {
+        if (precision && TryDescribeLockedDesktop(out string locked))
+        {
+            Console.WriteLine($"M2-5b desktop precision skipped: {locked}. Unlock the Windows session and rerun this check.");
+            return;
+        }
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
         string log = Path.Combine(directory, "events.txt");
@@ -86,9 +91,15 @@ internal static class GestureDesktopChecks
                 {
                     AllowSetForegroundWindow((uint)receiver.Id);
                     await Until(() => { receiver.Refresh(); return File.Exists(log) && ReadTrace(log).Length != 0 && receiver.MainWindowHandle != IntPtr.Zero; }, "receiver startup");
-                    var target = WindowsInput.TargetFromWindow(receiver.MainWindowHandle);
-                    await Until(() => WindowsInput.GetForegroundWindow() == target.Window ||
-                        (WindowsInput.SetForegroundWindow(target.Window) && WindowsInput.GetForegroundWindow() == target.Window),
+                    IntPtr receiverWindow = receiver.MainWindowHandle;
+                    IntPtr byTitle = FindWindow(null, "Input Toolbox gesture check");
+                    if (byTitle != IntPtr.Zero)
+                    {
+                        GetWindowThreadProcessId(byTitle, out uint titleProcess);
+                        if (titleProcess == receiver.Id) receiverWindow = byTitle;
+                    }
+                    var target = WindowsInput.TargetFromWindow(receiverWindow);
+                    await Until(() => ActivateWindow(target.Window),
                         "foreground activation");
                     if (precision)
                     {
@@ -151,8 +162,12 @@ internal static class GestureDesktopChecks
                         drag.X = 800 - bounds.Left;
                         drag.Y = 600 - bounds.Top;
                     }
+                    var dragClock = Stopwatch.StartNew();
                     Start(drag);
                     await Complete();
+                    dragClock.Stop();
+                    if (dragClock.ElapsedMilliseconds < 570 || dragClock.ElapsedMilliseconds > 900)
+                        throw new InvalidOperationException($"Drag duration was {dragClock.ElapsedMilliseconds} ms.");
                     if (Math.Abs(Cursor.Position.X - bounds.Left - drag.X) > 1 ||
                         Math.Abs(Cursor.Position.Y - bounds.Top - drag.Y) > 1)
                         throw new InvalidOperationException("Drag did not reach its endpoint.");
@@ -209,6 +224,7 @@ internal static class GestureDesktopChecks
         }
 
         var page = Field<MacroPage>(form, "macros");
+        page.SetTriggersArmed(false);
         var scratch = Recipe("quick paste fixture", new MacroStep { Kind = ActionKind.Text, Text = "z" });
         typeof(MacroPage).GetProperty("Scratch", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetSetMethod(true)!.Invoke(page, [scratch]);
@@ -546,6 +562,83 @@ internal static class GestureDesktopChecks
     private static extern bool AllowSetForegroundWindow(uint processId);
 
     [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint sourceThreadId, uint targetThreadId, bool attach);
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr window, int command);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindWindow(string? className, string windowName);
+
+    private static bool TryDescribeLockedDesktop(out string reason)
+    {
+        IntPtr foreground = WindowsInput.GetForegroundWindow();
+        string title = WindowsInput.WindowTitle(foreground);
+        if (title.IndexOf("锁屏", StringComparison.Ordinal) >= 0 ||
+            title.IndexOf("Lock Screen", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            title.IndexOf("Default Lock", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            reason = $"the Windows session is locked (foreground is '{title}')";
+            return true;
+        }
+        reason = "";
+        return false;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool SetFocus(IntPtr window);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern void SwitchToThisWindow(IntPtr window, bool altTab);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    private const int SwRestore = 9;
+    private const uint SwpNoMove = 0x0002;
+    private const uint SwpNoSize = 0x0001;
+    private const uint SwpShowWindow = 0x0040;
+    private static readonly IntPtr HwndTopMost = new(-1);
+    private static readonly IntPtr HwndNoTopMost = new(-2);
+    private static bool ActivateWindow(IntPtr window)
+    {
+        if (window == IntPtr.Zero) return false;
+        if (WindowsInput.GetForegroundWindow() == window) return true;
+        uint current = GetCurrentThreadId();
+        IntPtr currentForeground = WindowsInput.GetForegroundWindow();
+        uint foreground = WindowsInput.GetWindowThreadProcessId(currentForeground, out _);
+        uint targetThread = WindowsInput.GetWindowThreadProcessId(window, out _);
+        bool attachedForeground = foreground != 0 && foreground != current && AttachThreadInput(current, foreground, true);
+        bool attachedTarget = targetThread != 0 && targetThread != current && targetThread != foreground &&
+            AttachThreadInput(current, targetThread, true);
+        try
+        {
+            ShowWindow(window, SwRestore);
+            SetWindowPos(window, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+            SetWindowPos(window, HwndNoTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpShowWindow);
+            BringWindowToTop(window);
+            SetFocus(window);
+            SwitchToThisWindow(window, true);
+            WindowsInput.SetForegroundWindow(window);
+            return WindowsInput.GetForegroundWindow() == window;
+        }
+        finally
+        {
+            if (attachedTarget) AttachThreadInput(current, targetThread, false);
+            if (attachedForeground) AttachThreadInput(current, foreground, false);
+        }
+    }
+
+    [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr target, uint msg, IntPtr id, IntPtr data);
 
     private static T Field<T>(object target, string name) =>
@@ -657,8 +750,7 @@ internal static class GestureDesktopChecks
             await Until(() => { second.Refresh(); return File.Exists(secondLog) && ReadTrace(secondLog).Length != 0 && second.MainWindowHandle != IntPtr.Zero; },
                 "second receiver");
             var nextTarget = WindowsInput.TargetFromWindow(second.MainWindowHandle);
-            await Until(() => WindowsInput.GetForegroundWindow() == nextTarget.Window ||
-                (WindowsInput.SetForegroundWindow(nextTarget.Window) && WindowsInput.GetForegroundWindow() == nextTarget.Window),
+            await Until(() => ActivateWindow(nextTarget.Window),
                 "second receiver foreground");
             string? error = runtime.Start(nextTarget, IntPtr.Zero, Keys.None, holdE, pinFocus: false);
             if (error != null) throw new InvalidOperationException(error);

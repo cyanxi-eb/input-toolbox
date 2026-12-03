@@ -25,6 +25,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     private readonly InputBroker broker;
     private readonly Desktop desktop;
     private readonly Func<long>? milliseconds;
+    private int maxConcurrentRuns;
     private bool ticking, disposed;
 
     internal MacroRuntimeManager(InputBroker? broker = null, bool autoStart = true, Desktop? desktop = null,
@@ -33,11 +34,14 @@ internal sealed class MacroRuntimeManager : IDisposable
         this.broker = broker ?? new InputBroker();
         this.desktop = desktop ?? new Desktop();
         this.milliseconds = milliseconds;
+        maxConcurrentRuns = AppSettings.Current.MaxConcurrentRuns;
+        this.broker.ConfigureWatchdog(AppSettings.Current.StallSeconds * 1000 + 5000);
         this.broker.HoldExpired += OnHoldExpired;
         if (autoStart)
         {
             scheduler = new MacroScheduler(() => IsRunning ? 1 : -1);
             scheduler.Tick += TickAll;
+            scheduler.TickFailed += OnSchedulerFault;
             scheduler.Start();
         }
     }
@@ -48,6 +52,15 @@ internal sealed class MacroRuntimeManager : IDisposable
     internal event Action<Guid, int, string>? ProgressChanged;
     internal event Action<string>? DriftCorrected;
     internal ISynchronizeInvoke? Sync { get; set; }
+    internal void ConfigureSettings()
+    {
+        lock (gate)
+        {
+            maxConcurrentRuns = Math.Max(runs.Count, Math.Min(16, Math.Max(1, AppSettings.Current.MaxConcurrentRuns)));
+            broker.ConfigureWatchdog(AppSettings.Current.StallSeconds * 1000 + 5000);
+        }
+    }
+
     internal bool SchedulerJoined => scheduler?.Joined ?? true;
 
     private void Raise(Action callback)
@@ -67,6 +80,14 @@ internal sealed class MacroRuntimeManager : IDisposable
     internal int RunningCount { get { lock (gate) return runs.Count; } }
     internal bool IsRunning => RunningCount != 0;
     internal IReadOnlyList<Guid> RunningMacroIds { get { lock (gate) return runs.Select(run => run.Id).ToArray(); } }
+
+    private void OnSchedulerFault(Exception error)
+    {
+        RunLog.Write("SchedulerFault", error.GetType().Name);
+        Raise(() => DriftCorrected?.Invoke($"SchedulerFault · {error.GetType().Name}"));
+        lock (gate)
+            StopAll();
+    }
 
     private void OnHoldExpired(Guid owner, string message) => watchedOwners.TryUpdate(owner, message, "");
 
@@ -91,6 +112,7 @@ internal sealed class MacroRuntimeManager : IDisposable
 
         try { return scheduler is null ? Admit() : scheduler.Invoke(Admit); }
         catch (ObjectDisposedException) { return Reject("宏引擎已关闭。"); }
+        catch (TimeoutException) { return Reject("宏引擎无响应，请重启工具。"); }
     }
 
     private string? StartLocked(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus, bool requireLock)
@@ -99,7 +121,7 @@ internal sealed class MacroRuntimeManager : IDisposable
             return Reject("宏引擎已关闭。");
         if (macro.Validate() is string validation)
             return Reject(validation);
-        if (RunningCount >= MaxConcurrentRuns)
+        if (RunningCount >= maxConcurrentRuns)
             return Reject($"同时运行的宏已达上限（{MaxConcurrentRuns} 个），请先停止一个。");
         if (runs.Any(run => run.Id == macro.Id))
             return Reject("这个宏已在运行。");
@@ -127,6 +149,8 @@ internal sealed class MacroRuntimeManager : IDisposable
             }
         }
 
+        PowerGuard.Acquire(AppSettings.Current.PreventSleep && AppSettings.Current.KeepScreenOn);
+        RunLog.Write("RunStart", $"{macro.Name}");
         var run = new MacroRun(macro, target, toolbox, triggerKey, pinFocus, focus,
             startsWithInput, requireLock || macro.LockTarget || pinFocus, milliseconds);
         AddLane(run, run.Root);
@@ -276,12 +300,17 @@ internal sealed class MacroRuntimeManager : IDisposable
             fault = watchedOwners[lane.GestureOwner];
         if (fault.Length != 0)
         {
+            RunLog.Write("HoldReleased", $"{current.Name} · {fault}");
             Stop(current, fault);
             return;
         }
 
         bool needsCounter = lane.WaitingOnCounter || (!lane.Cursor.Done && lane.UsesCounterTime(lane.Cursor.Current));
-        lane.Clock.Tick(now, sample, needsCounter);
+        lane.Clock.Tick(now, sample, needsCounter, DateTime.UtcNow);
+        if (lane.Clock.Resumed)
+            Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 睡眠恢复后继续运行。"));
+        if (lane.Clock.StallStopped)
+            RunLog.Write("StallStop", $"{current.Name} · {AppSettings.Current.StallSeconds} 秒");
         if (lane.Clock.Error is string clockError)
         {
             Stop(current, clockError);
@@ -583,8 +612,8 @@ internal sealed class MacroRuntimeManager : IDisposable
                 return step.Kind == ActionKind.Move || broker.ReleaseButton(lane.GestureOwner, ClickButton.Left);
         }
         lane.Segment++;
-        lane.NextMove = now + 8;
-        lane.GestureDue = lane.MotionOrigin + lane.Delay(step, step.Duration) * lane.Segment / 10;
+        lane.NextMove = (long)Math.Round(lane.MotionOrigin + lane.Delay(step, step.Duration) * lane.Segment / 10);
+        lane.GestureDue = lane.NextMove;
         return false;
     }
 
@@ -797,6 +826,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         if (!runs.Remove(current))
             return;
+        PowerGuard.Release();
         Guid priorRun = activeBatch?.RunId ?? Guid.Empty;
         if (activeBatch != null)
             activeBatch.RunId = current.RunId;
@@ -819,6 +849,7 @@ internal sealed class MacroRuntimeManager : IDisposable
             message = fault ?? "无法释放全部输入。";
             state = "failed";
         }
+        RunLog.Write("RunStop", $"{current.Name} · {state} · {message}");
         string summary = $"{current.Name} · 第 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
             $" · 已处理 {current.Root.Cursor.Completed} 次 · {current.Elapsed() / 1000.0:0.0} 秒" +
             (current.ForegroundChanges == 0 ? "" : $" · 切换前台 {current.ForegroundChanges} 次") +

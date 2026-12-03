@@ -38,10 +38,13 @@ internal sealed class StepCursor(IReadOnlyList<MacroStep> steps)
     }
 }
 
-internal sealed class MacroClock(ClockSettings settings, long startedAt)
+internal sealed class MacroClock(ClockSettings settings, long startedAt, int stallMs = 2000)
 {
     private const int CounterTimeout = 3500;
-    private const int MaxHeartbeatGap = 2000;
+    private readonly int maxHeartbeatGap = stallMs;
+    private DateTime previousWall = DateTime.UtcNow;
+    internal bool Resumed { get; private set; }
+    internal bool StallStopped { get; private set; }
     private readonly long start = startedAt;
     private long previousHeartbeat = startedAt;
     private long counterChangedAt = startedAt;
@@ -61,14 +64,30 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
     }
     internal void Rebase() => Due = Position;
 
-    internal void Tick(long now, long? sample = null, bool requireCounter = true)
+    internal void Tick(long now, long? sample = null, bool requireCounter = true, DateTime? utcNow = null)
     {
-        if (now - previousHeartbeat > MaxHeartbeatGap)
+        DateTime wall = utcNow ?? DateTime.UtcNow;
+        long qpcGap = now - previousHeartbeat;
+        double wallGap = (wall - previousWall).TotalMilliseconds;
+        Resumed = false;
+        if (qpcGap > maxHeartbeatGap)
         {
-            Error = "调度长时间暂停，宏已停止。";
-            return;
+            if (wallGap - qpcGap > 5000)
+            {
+                previousHeartbeat = now;
+                previousWall = wall;
+                Due = Position;
+                Resumed = true;
+            }
+            else
+            {
+                StallStopped = true;
+                Error = $"调度 {maxHeartbeatGap / 1000} 秒无响应，宏已停止。";
+                return;
+            }
         }
         previousHeartbeat = now;
+        previousWall = wall;
 
         if (settings.Kind != ClockKind.CounterFile)
         {

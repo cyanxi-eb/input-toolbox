@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Windows.Forms;
+using System.Threading;
 
 namespace KeyboardTyper;
 
@@ -21,6 +22,7 @@ internal sealed class InputBroker : IDisposable
     private readonly Func<long> now;
     private readonly Func<Point, ClickButton, bool> click;
     private readonly System.Threading.Timer watchdog;
+    private int watchdogMs = 15000;
     private bool disposed;
     private string? fault;
 
@@ -383,6 +385,8 @@ internal sealed class InputBroker : IDisposable
         }
     }
 
+    internal void ConfigureWatchdog(int milliseconds) => Interlocked.Exchange(ref watchdogMs, Math.Max(5000, milliseconds));
+
     internal bool HoldsKey(Keys key)
     {
         lock (gate) return heldKeys.ContainsKey(key);
@@ -412,7 +416,7 @@ internal sealed class InputBroker : IDisposable
         {
             if (disposed)
                 return;
-            long cutoff = now() - 15000;
+            long cutoff = now() - Volatile.Read(ref watchdogMs);
             var expired = heldKeys.Values.Concat(heldButtons.Values).SelectMany(x => x)
                 .Where(x => x.Value <= cutoff).Select(x => x.Key).Distinct().ToArray();
             if (expired.Length == 0)

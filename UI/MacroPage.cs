@@ -401,6 +401,7 @@ internal sealed class MacroPage : UserControl
     internal IReadOnlyList<MacroScheme> SavedSchemes => workspace.Schemes;
     internal MacroWorkspace SavedWorkspace => workspace;
     internal bool LoadFailed => storage.ReadFailed;
+    internal void SetTriggersArmed(bool value) => arm.Checked = value;
     internal bool TriggersArmed => arm.Checked;
     internal bool EditingText => name.Focused || inlineValue.ContainsFocus;
     internal MacroRecipe Current => new()

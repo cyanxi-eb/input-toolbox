@@ -56,6 +56,9 @@ internal static class Program
             LaneChecks.Run();
             TriggerChecks.Run();
             PrecisionChecks.Run();
+            SettingsChecks.Run();
+            DriftChecks.Run();
+            LogChecks.Run();
             if (args.Length == 1 && args[0] == "--desktop")
                 DesktopChecks.Run();
             else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or "--desktop-triggers" or "--desktop-precision")

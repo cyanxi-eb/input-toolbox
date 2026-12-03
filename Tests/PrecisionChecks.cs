@@ -23,6 +23,7 @@ internal static class PrecisionChecks
     internal static void Run()
     {
         CheckLifecycle();
+        CheckTickFault();
         CheckGrid();
         CheckBatch();
         CheckWatchdogDuringBatch();
@@ -62,6 +63,24 @@ internal static class PrecisionChecks
         int stopped = Volatile.Read(ref ticks);
         idleDelay.Wait(30);
         Check(scheduler.Joined && Volatile.Read(ref ticks) == stopped, "Disposed scheduler kept ticking.");
+    }
+
+    private static void CheckTickFault()
+    {
+        using var gate = new ManualResetEventSlim();
+        int count = 0;
+        using var scheduler = new MacroScheduler(() => 0);
+        scheduler.Tick += () =>
+        {
+            if (Interlocked.Increment(ref count) == 1)
+                throw new InvalidOperationException("fixture");
+            gate.Set();
+        };
+        scheduler.TickFailed += _ => { };
+        scheduler.Start();
+        scheduler.Wake();
+        Check(gate.Wait(1000) && count >= 2, "Scheduler did not survive a tick exception.");
+        Check(scheduler.Invoke(() => 7) == 7, "Scheduler invoke failed after a tick exception.");
     }
 
     private static void CheckGrid()

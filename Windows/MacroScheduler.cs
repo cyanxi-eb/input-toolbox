@@ -16,6 +16,7 @@ internal sealed class MacroScheduler : IDisposable
     private volatile bool running = true;
 
     internal event Action? Tick;
+    internal event Action<Exception>? TickFailed;
 
     internal MacroScheduler(Func<int> nextWait)
     {
@@ -43,6 +44,8 @@ internal sealed class MacroScheduler : IDisposable
             });
             Wake();
         }
+        if (!completion.Task.Wait(TimeSpan.FromSeconds(5)))
+            throw new TimeoutException("调度线程在 5 秒内没有响应。");
         return completion.Task.GetAwaiter().GetResult();
     }
 
@@ -68,7 +71,8 @@ internal sealed class MacroScheduler : IDisposable
                     wake.WaitOne();
                     continue;
                 }
-                Tick?.Invoke();
+                try { Tick?.Invoke(); }
+                catch (Exception error) { TickFailed?.Invoke(error); }
                 if (!running)
                     break;
                 wake.WaitOne(Math.Min(Math.Max(1, wait), 50));
@@ -76,6 +80,7 @@ internal sealed class MacroScheduler : IDisposable
         }
         finally
         {
+            running = false;
             RunRequests();
             if (periodChanged)
                 TimeEndPeriod(1);

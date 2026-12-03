@@ -27,7 +27,7 @@ internal sealed class RunHistoryStore
             if (!File.Exists(path))
                 return [];
             var entries = MacroLibrary.Read<List<RunHistoryEntry>>(path, format);
-            return entries.Count <= 200 && entries.TrueForAll(entry =>
+            return entries.Count <= AppSettings.Current.HistoryLimit && entries.TrueForAll(entry =>
                 entry is not null && entry.Report.Length <= 2000) ? entries : [];
         }
         catch (Exception error) when (MacroLibrary.IsStorageError(error))
@@ -39,7 +39,7 @@ internal sealed class RunHistoryStore
     internal bool Save(IEnumerable<RunHistoryEntry> source)
     {
         var entries = new List<RunHistoryEntry>(source);
-        return entries.Count <= 200 && entries.TrueForAll(entry =>
+        return entries.Count <= AppSettings.Current.HistoryLimit && entries.TrueForAll(entry =>
             entry is not null && entry.Report.Length <= 2000) &&
             MacroLibrary.Write(path, format, entries);
     }

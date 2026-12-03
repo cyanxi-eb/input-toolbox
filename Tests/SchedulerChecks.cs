@@ -140,7 +140,7 @@ internal static class SchedulerChecks
         desktop.Foreground = Desktop.First;
         Started(a);
         runtime.TickAll();
-        now += 15001;
+        now += 65001;
         broker.InspectHolds();
         Started(b);
         runtime.TickAll();
