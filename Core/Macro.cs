@@ -82,6 +82,9 @@ internal sealed class MacroStep
             case ActionKind.Keys:
             case ActionKind.Click:
                 return Convert((long)Hold * Repeat + (long)Interval * (Repeat - 1));
+            case ActionKind.Launch:
+            case ActionKind.Ai:
+                return UnknownDuration;
             case ActionKind.Parallel:
                 long longest = 0;
                 foreach (var lane in Lanes ?? [])

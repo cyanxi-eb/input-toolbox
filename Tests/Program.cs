@@ -469,6 +469,22 @@ internal static class Program
         };
         Expect(uncertain.EstimateMs(null) == MacroStep.UnknownDuration && uncertain.Description.EndsWith("?", StringComparison.Ordinal),
             "A parallel lane with an unknown clock duration must stay unknown: " + uncertain.Description);
+        var launch = new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" };
+        var ai = new MacroStep
+        {
+            Kind = ActionKind.Ai, Variable = "answer", Model = "qa-model", Prompt = "test prompt",
+        };
+        Expect(launch.EstimateMs(null) == MacroStep.UnknownDuration &&
+            ai.EstimateMs(null) == MacroStep.UnknownDuration,
+            "Launch and AI actions must report an unknown duration.");
+        var mixed = new MacroStep
+        {
+            Kind = ActionKind.Parallel,
+            Lanes = new List<List<MacroStep>> { new() { launch }, new() { Delay(100) } },
+        };
+        Expect(mixed.EstimateMs(null) == MacroStep.UnknownDuration &&
+            mixed.Description.IndexOf("?", StringComparison.Ordinal) >= 0,
+            "A parallel lane with a launch action must stay unknown: " + mixed.Description);
         Console.WriteLine("Timeline layout: parallel summary reuses EstimateMs");
 
         var resized = new List<(int Index, long Ms)>();
