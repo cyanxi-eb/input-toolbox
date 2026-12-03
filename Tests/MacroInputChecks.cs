@@ -120,11 +120,13 @@ internal static class MacroInputChecks
         Check(time == 60000 && broker.HoldsKey(Keys.W) && broker.HoldsButton(ClickButton.Right) &&
             faults.Count == 0 && events.Count == 0, "Renewing a hold released or injected input.");
 
-        time += 15001;
+        broker.ConfigureWatchdog(65000);
+        time += 65001;
         broker.InspectHolds();
         Check(!broker.HoldsKey(Keys.W) && !broker.HoldsButton(ClickButton.Right) &&
             events.SequenceEqual(new[] { "W:False", "Right:False" }) &&
-            faults.Single().Contains("15 秒"), "Watchdog failed to release a stale owner.");
+            faults.Single().Contains("65 秒"), "Configurable watchdog did not use its new threshold.");
+        broker.ConfigureWatchdog(15000);
 
         faults.Clear();
         Check(broker.PressKey(a, Keys.W) && broker.PressKey(b, Keys.W) &&

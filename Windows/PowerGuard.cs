@@ -20,6 +20,7 @@ internal static class PowerGuard
     private static readonly BlockingCollection<Action> Work = new();
     private static readonly Thread Worker;
     private static int count;
+    private static int lastFlags;
     private static int workerThreadId;
     private static int lastThreadId;
 
@@ -44,15 +45,45 @@ internal static class PowerGuard
     /// <summary>Managed id of the thread that executed the most recent request.</summary>
     internal static int LastThreadId => Volatile.Read(ref lastThreadId);
 
-    internal static void Acquire(bool keepScreenOn) =>
+    /// <summary>Execution-state flags applied by the most recent request; exposed for checks.</summary>
+    internal static int LastFlags => Volatile.Read(ref lastFlags);
+
+    internal static void Acquire(bool keepScreenOn) => Acquire(true, keepScreenOn);
+
+    internal static void Acquire(bool preventSleep, bool keepScreenOn) =>
         Run(() =>
         {
             lock (Gate)
             {
                 count++;
-                SetThreadExecutionState(Continuous | SystemRequired | (keepScreenOn ? DisplayRequired : 0));
+                Apply(preventSleep, keepScreenOn);
             }
         });
+
+    /// <summary>
+    /// Re-applies the current sleep/screen flags to runs that are already in flight, without
+    /// changing the reference count. Settings that say "immediate" must not wait for a restart.
+    /// </summary>
+    internal static void Reapply(bool preventSleep, bool keepScreenOn) =>
+        Run(() =>
+        {
+            lock (Gate)
+            {
+                if (count == 0)
+                    return;
+                Apply(preventSleep, keepScreenOn);
+            }
+        });
+
+    private static void Apply(bool allowSleepPrevention, bool screenAlwaysOn)
+    {
+        // The two switches are independent: screen-on can be requested without
+        // preventing system sleep, and vice versa.
+        uint flags = Continuous | (allowSleepPrevention ? SystemRequired : 0) |
+            (screenAlwaysOn ? DisplayRequired : 0);
+        Volatile.Write(ref lastFlags, unchecked((int)flags));
+        SetThreadExecutionState(flags);
+    }
 
     internal static void Release() =>
         Run(() =>
@@ -62,7 +93,7 @@ internal static class PowerGuard
                 if (count == 0)
                     return;
                 if (--count == 0)
-                    SetThreadExecutionState(Continuous);
+                    Clear();
             }
         });
 
@@ -72,9 +103,15 @@ internal static class PowerGuard
             lock (Gate)
             {
                 count = 0;
-                SetThreadExecutionState(Continuous);
+                Clear();
             }
         });
+
+    private static void Clear()
+    {
+        Volatile.Write(ref lastFlags, unchecked((int)Continuous));
+        SetThreadExecutionState(Continuous);
+    }
 
     private static void Loop()
     {

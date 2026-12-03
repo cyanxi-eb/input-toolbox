@@ -19,6 +19,7 @@ internal static class DriftChecks
         resume.Tick(0, utcNow: new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         resume.Tick(40_000, utcNow: new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddSeconds(90));
         Check(resume.Error == null && resume.Resumed, "Sleep-like gap did not resume.");
+        Check(resume.LastSleepMs == 50000, "Sleep duration was not recorded.");
         Console.WriteLine("M2-5 stall stop, sleep resume and clock boundary checks passed.");
     }
 

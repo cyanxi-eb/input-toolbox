@@ -8,7 +8,7 @@ namespace KeyboardTyper;
 
 internal sealed class AboutDialog : Form
 {
-    internal AboutDialog(string dataDirectory)
+    internal AboutDialog(string dataDirectory, string quickHotkey)
     {
         Text = "关于输入工具箱";
         ClientSize = new Size(680, 580);
@@ -27,7 +27,7 @@ internal sealed class AboutDialog : Form
         Controls.Add(Theme.Stack(new Padding(18),
             (Theme.Label("输入工具箱 · KeyboardTyper", 16, true), SizeType.AutoSize, 0),
             (Theme.Label($"版本 {VersionText}"), SizeType.AutoSize, 0),
-            (Theme.Label("急停键：Ctrl+Alt+Q（固定，不可修改） · 快速粘贴：Ctrl+Alt+F8"), SizeType.AutoSize, 0),
+            (Theme.Label($"急停键：Ctrl+Alt+Q（固定，不可修改） · 快速粘贴：{quickHotkey}"), SizeType.AutoSize, 0),
             (Theme.Label("动作分类", 11, true), SizeType.AutoSize, 0),
             (body, SizeType.Percent, 100),
             (Theme.Row(close), SizeType.AutoSize, 0)));
@@ -36,7 +36,7 @@ internal sealed class AboutDialog : Form
     private static string VersionText =>
         typeof(AboutDialog).Assembly.GetName().Version is Version version
             ? $"{version.Major}.{version.Minor}.{version.Build}"
-            : "0.5.0";
+            : "0.5.1";
 
     private static string Describe(string dataDirectory)
     {

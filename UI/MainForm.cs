@@ -179,7 +179,7 @@ internal sealed class MainForm : Form
 
     private void ShowAbout()
     {
-        using var dialog = new AboutDialog(dataDirectory);
+        using var dialog = new AboutDialog(dataDirectory, quickShortcut.Configured.ToString());
         dialog.ShowDialog(this);
     }
 
@@ -190,7 +190,7 @@ internal sealed class MainForm : Form
             runtime.ConfigureSettings();
             if (macros.TriggersArmed)
                 ConfigureTriggers();
-            SetStatus("设置已保存，新的宏运行会使用新的运行参数。");
+            SetStatus("设置已保存，并已应用到正在运行的宏。");
         });
         dialog.ShowDialog(this);
     }
@@ -560,6 +560,8 @@ internal sealed class MainForm : Form
         private bool armed;
         private readonly int firstId;
         private readonly Action<Keys> run;
+
+        internal Hotkey Configured => configured;
         private Hotkey active;
         private int id;
 

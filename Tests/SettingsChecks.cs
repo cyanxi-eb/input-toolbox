@@ -44,6 +44,17 @@ internal static class SettingsChecks
             PowerGuard.ReleaseAll();
             Check(PowerGuard.Count == 0 && PowerGuard.LastThreadId == worker,
                 "ReleaseAll did not run on the power guard worker thread.");
+            PowerGuard.Acquire(preventSleep: true, keepScreenOn: false);
+            Check((PowerGuard.LastFlags & 1) != 0 && (PowerGuard.LastFlags & 2) == 0,
+                "Prevent-sleep flags were not applied to a running run.");
+            PowerGuard.Reapply(preventSleep: false, keepScreenOn: false);
+            Check((PowerGuard.LastFlags & 3) == 0, "Disabling sleep prevention did not take effect immediately.");
+            PowerGuard.Reapply(preventSleep: true, keepScreenOn: true);
+            Check((PowerGuard.LastFlags & 3) == 3, "Reapply did not add display-required for a running run.");
+            Check(PowerGuard.LastThreadId == worker, "Reapply did not run on the power guard worker thread.");
+            PowerGuard.ReleaseAll();
+            Check(PowerGuard.Count == 0 && PowerGuard.LastThreadId == worker,
+                "Power guard cleanup after reapply failed.");
             var defaults = AppSettings.Load(dir);
             Check(defaults.StallSeconds == 60 && defaults.MaxConcurrentRuns == 8 &&
                 defaults.HistoryLimit == 200 && defaults.AutoArmTriggers, "Default settings changed.");

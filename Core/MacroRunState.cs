@@ -46,6 +46,7 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt, int sta
     internal bool Resumed { get; private set; }
     internal int HeartbeatLimitMs => maxHeartbeatGap;
     internal long LastHeartbeatGap { get; private set; }
+    internal long LastSleepMs { get; private set; }
     internal bool StallStopped { get; private set; }
     private readonly long start = startedAt;
     private long previousHeartbeat = startedAt;
@@ -77,6 +78,7 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt, int sta
         {
             if (wallGap - qpcGap > 5000)
             {
+                LastSleepMs = (long)Math.Max(0, wallGap - qpcGap);
                 previousHeartbeat = now;
                 previousWall = wall;
                 Due = Position;

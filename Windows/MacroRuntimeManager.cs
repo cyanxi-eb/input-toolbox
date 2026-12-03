@@ -55,8 +55,10 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         lock (gate)
         {
-            maxConcurrentRuns = AppSettings.Current.MaxConcurrentRuns;
-            broker.ConfigureWatchdog(AppSettings.Current.StallSeconds * 1000 + 5000);
+            var settings = AppSettings.Current;
+            maxConcurrentRuns = settings.MaxConcurrentRuns;
+            broker.ConfigureWatchdog(settings.StallSeconds * 1000 + 5000);
+            PowerGuard.Reapply(settings.PreventSleep, settings.KeepScreenOn);
         }
     }
 
@@ -148,7 +150,7 @@ internal sealed class MacroRuntimeManager : IDisposable
             }
         }
 
-        PowerGuard.Acquire(AppSettings.Current.PreventSleep && AppSettings.Current.KeepScreenOn);
+        PowerGuard.Acquire(AppSettings.Current.PreventSleep, AppSettings.Current.KeepScreenOn);
         RunLog.Write("RunStart", $"{macro.Name}");
         var run = new MacroRun(macro, target, toolbox, triggerKey, pinFocus, focus,
             startsWithInput, requireLock || macro.LockTarget || pinFocus, milliseconds);
@@ -307,7 +309,11 @@ internal sealed class MacroRuntimeManager : IDisposable
         bool needsCounter = lane.WaitingOnCounter || (!lane.Cursor.Done && lane.UsesCounterTime(lane.Cursor.Current));
         lane.Clock.Tick(now, sample, needsCounter, DateTime.UtcNow);
         if (lane.Clock.Resumed)
-            Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 睡眠恢复后继续运行。"));
+        {
+            double sleepSeconds = lane.Clock.LastSleepMs / 1000.0;
+            RunLog.Write("StallResume", $"{current.Name} · 睡眠 {sleepSeconds:0.0} 秒 · 恢复后继续运行");
+            Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 睡眠 {sleepSeconds:0.0} 秒后继续运行。"));
+        }
         if (lane.Clock.StallStopped)
             RunLog.Write("StallStop", $"{current.Name} · 实测 {lane.Clock.LastHeartbeatGap} ms 无心跳（固定阈值 {lane.Clock.HeartbeatLimitMs} ms）");
         if (lane.Clock.Error is string clockError)
@@ -633,12 +639,16 @@ internal sealed class MacroRuntimeManager : IDisposable
                 lane.ScheduleOrigin = position;
             else if (period > 0 && position - lane.GestureDue >= 2 * period)
             {
-                lane.ScheduleIndex = Math.Min(step.Repeat - 1, (long)((position - lane.ScheduleOrigin) / period));
+                long target = Math.Min(step.Repeat - 1, (long)((position - lane.ScheduleOrigin) / period));
+                long skipped = Math.Max(0, target - lane.ScheduleIndex);
+                lane.ScheduleIndex = target;
                 long now = current.Elapsed();
-                if (current.LastDriftReport == null || now - current.LastDriftReport.Value >= 1000)
+                if (skipped > 0 && (current.LastDriftReport == null || now - current.LastDriftReport.Value >= 1000))
                 {
                     current.LastDriftReport = now;
-                    Raise(() => DriftCorrected?.Invoke($"{current.Name} · DriftCorrect 跳过已错过的重复动作。"));
+                    double late = Math.Max(0, position - lane.GestureDue);
+                    RunLog.Write("DriftCorrect", $"{current.Name} · 第 {lane.Cursor.Index + 1} 步 · 跳过 {skipped} 次重复 · 累计错过 {skipped * period:0.##} {current.Timing.Unit} · 当前偏差 {late:0.##} {current.Timing.Unit}");
+                    Raise(() => DriftCorrected?.Invoke($"{current.Name} · DriftCorrect · 跳过 {skipped} 次重复。"));
                 }
             }
         }
@@ -871,11 +881,14 @@ internal sealed class MacroRuntimeManager : IDisposable
             message = fault ?? "无法释放全部输入。";
             state = "failed";
         }
-        RunLog.Write("RunStop", $"{current.Name} · {state} · {message}");
+        double maxLate = Math.Max(current.MaxLate, current.Lanes.Max(lane => lane.MaxLate));
+        RunLog.Write("RunStop", $"{current.Name} · {state} · 步数 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)}/{current.StepCount}" +
+            $" · 已处理 {current.Root.Cursor.Completed} 次 · 用时 {current.Elapsed() / 1000.0:0.0} 秒" +
+            $" · 最大延迟 {maxLate:0.##} {current.Timing.Unit} · {message}");
         string summary = $"{current.Name} · 第 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
             $" · 已处理 {current.Root.Cursor.Completed} 次 · {current.Elapsed() / 1000.0:0.0} 秒" +
             (current.ForegroundChanges == 0 ? "" : $" · 切换前台 {current.ForegroundChanges} 次") +
-            $" · 最大延迟 {Math.Max(current.MaxLate, current.Lanes.Max(lane => lane.MaxLate)):0.##} {current.Timing.Unit}";
+            $" · 最大延迟 {maxLate:0.##} {current.Timing.Unit}";
         void Report(bool batchFailed)
         {
             string finalMessage = batchFailed ? "注入被系统拒绝。" : message;
