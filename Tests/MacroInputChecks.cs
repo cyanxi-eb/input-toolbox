@@ -75,7 +75,7 @@ internal static class MacroInputChecks
             catch (FormatException e) when (e.Message.Contains("第 2 步")) { }
         }
         CheckBroker();
-        Console.WriteLine("M1 action validation, time units, v1 migration, JSON round trips and input ownership passed.");
+        Console.WriteLine("M1 action validation, time units, v1 migration, JSON round trips, input ownership and watchdog renewal passed.");
     }
 
     private static MacroStep Copy(MacroStep step) => MacroCode.ReadMacro(MacroCode.Write(
@@ -105,9 +105,37 @@ internal static class MacroInputChecks
         rejectRelease = false;
         Check(broker.ReleaseAll() && events.SequenceEqual(new[] { "W:True", "Left:True", "Left:False", "W:False" }),
             "Failed release was not retried.");
-        broker.PressButton(a, ClickButton.Right);
-        time = 15001;
+        Check(!broker.HoldsKey(Keys.W) && !broker.HoldsButton(ClickButton.Left), "Released inputs still reported as held.");
+        Check(broker.PressKey(a, Keys.W) && broker.HoldsKey(Keys.W), "Held key was not detected.");
+        Check(broker.PressButton(a, ClickButton.Right) && broker.HoldsButton(ClickButton.Right), "Held button was not detected.");
+
+        faults.Clear();
+        events.Clear();
+        for (int i = 0; i < 12; i++)
+        {
+            time += 5000;
+            broker.Touch(a);
+            broker.InspectHolds();
+        }
+        Check(time == 60000 && broker.HoldsKey(Keys.W) && broker.HoldsButton(ClickButton.Right) &&
+            faults.Count == 0 && events.Count == 0, "Renewing a hold released or injected input.");
+
+        time += 15001;
         broker.InspectHolds();
-        Check(events.Last() == "Right:False" && faults.Last().Contains("15 秒"), "Watchdog failed to release.");
+        Check(!broker.HoldsKey(Keys.W) && !broker.HoldsButton(ClickButton.Right) &&
+            events.SequenceEqual(new[] { "W:False", "Right:False" }) &&
+            faults.Single().Contains("15 秒"), "Watchdog failed to release a stale owner.");
+
+        faults.Clear();
+        Check(broker.PressKey(a, Keys.W) && broker.PressKey(b, Keys.W) &&
+            broker.PressButton(b, ClickButton.Left), "Could not set up two owners.");
+        time += 10000;
+        broker.Touch(a);
+        time += 5001;
+        broker.InspectHolds();
+        Check(broker.HoldsKey(Keys.W) && !broker.HoldsButton(ClickButton.Left) && faults.Count == 1,
+            "Renewing one owner also renewed another or released the shared key.");
+        broker.ReleaseOwner(a);
+        Check(!broker.HoldsKey(Keys.W), "Expired owner still held its share of the key.");
     }
 }

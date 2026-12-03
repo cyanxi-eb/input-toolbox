@@ -407,10 +407,14 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        playback.Cancel();
         if (e.CloseReason == CloseReason.UserClosing && (!macros.ConfirmDiscard() || !commands.ConfirmDiscard()))
+        {
             e.Cancel = true;
+            return;
+        }
         base.OnFormClosing(e);
+        if (!e.Cancel)
+            playback.Cancel();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)

@@ -158,6 +158,29 @@ internal sealed class InputBroker : IDisposable
         }
     }
 
+    internal bool HoldsKey(Keys key)
+    {
+        lock (gate) return heldKeys.ContainsKey(key);
+    }
+
+    internal bool HoldsButton(ClickButton button)
+    {
+        lock (gate) return heldButtons.ContainsKey(button);
+    }
+
+    internal void Touch(Guid owner)
+    {
+        lock (gate)
+        {
+            if (disposed)
+                return;
+            long timestamp = now();
+            foreach (var owners in heldKeys.Values.Concat(heldButtons.Values))
+                if (owners.ContainsKey(owner))
+                    owners[owner] = timestamp;
+        }
+    }
+
     internal void InspectHolds()
     {
         lock (gate)
@@ -171,7 +194,7 @@ internal sealed class InputBroker : IDisposable
             foreach (var owner in expired)
                 released &= ReleaseOwner(owner);
             if (released && expired.Length > 0)
-                Fault?.Invoke("输入按住达到 15 秒，已触发保护性释放。");
+                Fault?.Invoke("输入引擎 15 秒无响应，已释放按住的键。");
         }
     }
 

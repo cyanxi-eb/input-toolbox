@@ -128,6 +128,8 @@ internal sealed class Playback : IDisposable
     private void Advance()
     {
         var current = run!;
+        broker.Touch(current.Owner);
+        broker.Touch(current.GestureOwner);
         if (inputFault is string fault)
         {
             Stop(fault);
@@ -396,6 +398,16 @@ internal sealed class Playback : IDisposable
         return false;
     }
 
+    private string? HeldInput(MacroStep step)
+    {
+        if (step.Kind == ActionKind.Click)
+            return broker.HoldsButton(step.Button) ? MacroStep.ButtonName(step.Button) : null;
+        foreach (var key in WindowsInput.Chord(step.Modifiers, step.Key))
+            if (broker.HoldsKey(key))
+                return Hotkey.KeyName(key);
+        return null;
+    }
+
     private bool TapOrHold(Run current, MacroStep step, Point point)
     {
         if (current.PendingRelease)
@@ -403,6 +415,11 @@ internal sealed class Playback : IDisposable
             if (!broker.ReleaseOwner(current.GestureOwner))
                 return false;
             current.PendingRelease = false;
+        }
+        else if (HeldInput(step) is string held)
+        {
+            Stop($"第 {current.Cursor.Index + 1} 步不会生效：{held}已被本宏按住，请先添加松开动作。");
+            return false;
         }
         else if (step.Hold > 0)
         {
