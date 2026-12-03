@@ -48,10 +48,11 @@ internal static class Program
             CheckSequenceEditing();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
+            LaneChecks.Run();
             if (args.Length == 1 && args[0] == "--desktop")
                 DesktopChecks.Run();
-            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent")
-                GestureDesktopChecks.Run(concurrent: args[0] == "--desktop-concurrent");
+            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes")
+                GestureDesktopChecks.Run(concurrent: args[0] == "--desktop-concurrent", lanes: args[0] == "--desktop-lanes");
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")

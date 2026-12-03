@@ -128,7 +128,7 @@ internal sealed class MacroTimeline : UserControl
                 TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             var step = steps[i];
             var bounds = StepBounds(i);
-            using var fill = new SolidBrush(TrackColors[Track(step.Kind)]);
+            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Color.Gainsboro : TrackColors[Track(step.Kind)]);
             g.FillRectangle(fill, bounds);
             if (i == selected)
                 g.DrawRectangle(marker, bounds);

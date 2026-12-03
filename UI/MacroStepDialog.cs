@@ -128,7 +128,7 @@ internal sealed class MacroStepDialog : Form
         options = [textOptions, keyOptions, clickOptions, delayOptions, Theme.Row(executable, browse),
             Theme.Row(count, Theme.Label("次")), Theme.Label("返回最近的循环开始。"), aiOptions,
             keyOptions, keyOptions, clickOptions, clickOptions, clickOptions, clickOptions, clickOptions];
-        kind.Items.AddRange(Enum.GetValues(typeof(ActionKind)).Cast<ActionKind>()
+        kind.Items.AddRange(Enum.GetValues(typeof(ActionKind)).Cast<ActionKind>().Where(value => value != ActionKind.Parallel)
             .Select(value => (object)new MacroStep { Kind = value }.TypeName).ToArray());
         clickButton.Items.AddRange(Enum.GetValues(typeof(ClickButton)).Cast<ClickButton>()
             .Select(value => (object)MacroStep.ButtonName(value)).ToArray());

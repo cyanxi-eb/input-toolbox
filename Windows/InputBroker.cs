@@ -16,6 +16,7 @@ internal sealed class InputBroker : IDisposable
     private readonly bool useKeyEventsForTap;
     private readonly Func<ClickButton, bool, bool> buttonEvent;
     private readonly Func<long> now;
+    private readonly Func<Point, ClickButton, bool> click;
     private readonly System.Threading.Timer watchdog;
     private bool disposed;
     private string? fault;
@@ -23,11 +24,12 @@ internal sealed class InputBroker : IDisposable
     internal event Action<string>? Fault;
     internal event Action<Guid, string>? HoldExpired;
     internal InputBroker(Func<Keys, bool, bool>? keys = null, Func<ClickButton, bool, bool>? buttons = null,
-        Func<long>? milliseconds = null)
+        Func<long>? milliseconds = null, Func<Point, ClickButton, bool>? click = null)
     {
         useKeyEventsForTap = keys != null;
         keyEvent = keys ?? ((key, down) => down ? WindowsInput.KeyDown(key) : WindowsInput.KeyUp(key));
         buttonEvent = buttons ?? ((button, down) => down ? WindowsInput.MouseDown(button) : WindowsInput.MouseUp(button));
+        this.click = click ?? WindowsInput.SendClick;
         now = milliseconds ?? (() => clock.ElapsedMilliseconds);
         watchdog = new System.Threading.Timer(_ => InspectHolds(), null, 500, 500);
         AppDomain.CurrentDomain.ProcessExit += OnExit;
@@ -139,7 +141,7 @@ internal sealed class InputBroker : IDisposable
     internal bool TapButton(Point point, ClickButton button)
     {
         lock (gate)
-            return heldButtons.ContainsKey(button) ? MoveTo(point) : Checked(WindowsInput.SendClick(point, button));
+            return heldButtons.ContainsKey(button) ? MoveTo(point) : Checked(click(point, button));
     }
 
     internal bool MoveTo(Point point)

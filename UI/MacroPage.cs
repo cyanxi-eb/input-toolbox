@@ -142,7 +142,8 @@ internal sealed class MacroPage : UserControl
             (paletteLocation, SizeType.AutoSize, 0), (palette, SizeType.AutoSize, 0));
         paletteArea.Visible = false;
         foreach (ActionKind kind in Enum.GetValues(typeof(ActionKind)))
-            AddPaletteButton(kind);
+            if (kind != ActionKind.Parallel)
+                AddPaletteButton(kind);
 
         var macroList = Theme.Label("宏库", 12, bold: true);
         macroList.Margin = new Padding(0, 13, 0, 4);
@@ -681,8 +682,40 @@ internal sealed class MacroPage : UserControl
             EditSelectedStep(index);
     }
 
+    private void ShowParallel(MacroStep group)
+    {
+        using var dialog = new Form
+        {
+            Text = $"并行组 · {Describe(group)}", ClientSize = new Size(490, 325),
+            StartPosition = FormStartPosition.CenterParent, Font = Font, ShowInTaskbar = false
+        };
+        var lanes = new TextBox
+        {
+            Dock = DockStyle.Fill, ReadOnly = true, Multiline = true,
+            ScrollBars = ScrollBars.Vertical,
+            Text = string.Join(Environment.NewLine + Environment.NewLine,
+                group.Lanes!.Select((lane, index) => $"轨 {index + 1}" + Environment.NewLine +
+                    string.Join(Environment.NewLine, lane.Select((step, stepIndex) =>
+                        $"  {stepIndex + 1}. {step.TypeName} · {Describe(step)}"))))
+        };
+        var close = Theme.Button("关闭");
+        close.DialogResult = DialogResult.OK;
+        dialog.AcceptButton = dialog.CancelButton = close;
+        dialog.Controls.Add(Theme.Stack(new Padding(12),
+            (lanes, SizeType.Percent, 100),
+            (Theme.Label("并行组不能用界面编辑，请在「宏代码」里改。"), SizeType.AutoSize, 0),
+            (Theme.Row(close), SizeType.AutoSize, 0)));
+        dialog.ShowDialog(this);
+    }
+
     private void EditStep(int index, ActionKind kind, int insertion)
     {
+        if (kind == ActionKind.Parallel)
+        {
+            if (index >= 0)
+                ShowParallel(steps[index]);
+            return;
+        }
         using var dialog = new MacroStepDialog(index >= 0 ? steps[index] : null, kind, Unit);
         if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not MacroStep step)
             return;

@@ -23,13 +23,16 @@ internal sealed class MacroRuntimeManager : IDisposable
     private readonly InputBroker broker;
     private readonly bool autoStart;
     private readonly Desktop desktop;
+    private readonly Func<long>? milliseconds;
     private bool ticking, disposed;
 
-    internal MacroRuntimeManager(InputBroker? broker = null, bool autoStart = true, Desktop? desktop = null)
+    internal MacroRuntimeManager(InputBroker? broker = null, bool autoStart = true, Desktop? desktop = null,
+        Func<long>? milliseconds = null)
     {
         this.broker = broker ?? new InputBroker();
         this.autoStart = autoStart;
         this.desktop = desktop ?? new Desktop();
+        this.milliseconds = milliseconds;
         this.broker.HoldExpired += OnHoldExpired;
         timer.Tick += (_, _) => TickAll();
     }
@@ -51,6 +54,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         internal virtual IntPtr ForegroundWindow() => WindowsInput.GetForegroundWindow();
         internal virtual IntPtr FocusedControl(InputTarget target) => WindowsInput.FocusedControl(target.Window, target.Process);
         internal virtual bool IsDesktopSwitcher(IntPtr window) => WindowsInput.IsDesktopSwitcher(window);
+        internal virtual bool IsOnScreen(Point point) => WindowsInput.IsOnScreen(point);
         internal virtual bool IsDown(Keys key) => WindowsInput.IsDown(key);
     }
 
@@ -89,9 +93,8 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
 
         var run = new MacroRun(macro, target, toolbox, triggerKey, pinFocus, focus,
-            startsWithInput, requireLock || macro.LockTarget || pinFocus);
-        watchedOwners.TryAdd(run.Owner, "");
-        watchedOwners.TryAdd(run.GestureOwner, "");
+            startsWithInput, requireLock || macro.LockTarget || pinFocus, milliseconds);
+        AddLane(run, run.Root);
         runs.Add(run);
         StatusChanged?.Invoke($"正在运行 {macro.Name} · Ctrl+Alt+Q 急停或按住 Esc");
         if (autoStart && IsRunning)
@@ -105,7 +108,8 @@ internal sealed class MacroRuntimeManager : IDisposable
         {
             if (step.Kind == ActionKind.Launch || (!requireBoundTarget && step.Kind == ActionKind.Click && step.Coordinate == ClickCoordinate.Screen))
                 return false;
-            if (NeedsTarget(step))
+            if (NeedsTarget(step) || (step.Kind == ActionKind.Parallel &&
+                step.Lanes?.Any(lane => lane.Any(NeedsTarget)) == true))
                 return true;
         }
         return false;
@@ -115,11 +119,12 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         var issues = new List<string>();
         if (macro.Validate() is string validation)
-            issues.Add(validation);
+            return [validation];
         if (NeedsInitialTarget(macro) && (target.Window == IntPtr.Zero || target.Process == 0))
             issues.Add("这个宏需要目标窗口，请先绑定或点选目标。");
         var variables = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var step in macro.Steps)
+        foreach (var step in macro.Steps.SelectMany(step => step.Kind == ActionKind.Parallel
+            ? step.Lanes!.SelectMany(lane => lane) : new[] { step }))
         {
             if (step.Kind == ActionKind.Launch && !File.Exists(step.Executable))
                 issues.Add($"找不到要启动的应用：{Path.GetFileName(step.Executable)}。");
@@ -183,91 +188,122 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
     }
 
+    private void AddLane(MacroRun current, MacroLane lane)
+    {
+        watchedOwners.TryAdd(lane.Owner, "");
+        watchedOwners.TryAdd(lane.GestureOwner, "");
+        current.Lanes.Add(lane);
+    }
+
+    private bool ReleaseLane(MacroLane lane)
+    {
+        watchedOwners.TryRemove(lane.Owner, out _);
+        watchedOwners.TryRemove(lane.GestureOwner, out _);
+        return broker.ReleaseOwner(lane.GestureOwner) & broker.ReleaseOwner(lane.Owner);
+    }
+
     private void Advance(MacroRun current)
     {
-        broker.Touch(current.Owner);
-        broker.Touch(current.GestureOwner);
-        string fault = watchedOwners[current.Owner];
+        long now = current.Elapsed();
+        long? sample = current.Counter?.Poll(now);
+        if (sample.HasValue)
+            current.CounterSample = sample;
+        foreach (var lane in current.Lanes.ToArray())
+        {
+            if (!runs.Contains(current))
+                return;
+            AdvanceLane(current, lane, now, sample);
+        }
+    }
+
+    private void AdvanceLane(MacroRun current, MacroLane lane, long now, long? sample)
+    {
+        broker.Touch(lane.Owner);
+        broker.Touch(lane.GestureOwner);
+        string fault = watchedOwners[lane.Owner];
         if (fault.Length == 0)
-            fault = watchedOwners[current.GestureOwner];
+            fault = watchedOwners[lane.GestureOwner];
         if (fault.Length != 0)
         {
             Stop(current, fault);
             return;
         }
 
-        long now = current.Host.ElapsedMilliseconds;
-        bool needsCounter = current.WaitingOnCounter || (!current.Cursor.Done && current.UsesCounterTime(current.Cursor.Current));
-        current.Clock.Tick(now, current.Counter?.Poll(now), needsCounter);
-        if (current.Clock.Error is string clockError)
+        bool needsCounter = lane.WaitingOnCounter || (!lane.Cursor.Done && lane.UsesCounterTime(lane.Cursor.Current));
+        lane.Clock.Tick(now, sample, needsCounter);
+        if (lane.Clock.Error is string clockError)
         {
             Stop(current, clockError);
             return;
         }
-        if (current.LastReportedStep != current.Cursor.Index || now >= current.NextReport)
+        if (lane.Parent is null && (lane.LastReportedStep != lane.Cursor.Index || now >= lane.NextReport))
         {
-            current.LastReportedStep = current.Cursor.Index;
-            current.NextReport = now + 250;
-            string clock = current.Clock.Ready ? $"{current.Clock.Position:0.##} {current.Timing.Unit}" : "等待外部时钟";
-            ProgressChanged?.Invoke(current.Id, current.Cursor.Index,
-                $"第 {Math.Min(current.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步 · {clock}");
+            lane.LastReportedStep = lane.Cursor.Index;
+            lane.NextReport = now + 250;
+            string clock = lane.Clock.Ready ? $"{lane.Clock.Position:0.##} {current.Timing.Unit}" : "等待外部时钟";
+            ProgressChanged?.Invoke(current.Id, lane.Cursor.Index,
+                $"第 {Math.Min(lane.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步 · {clock}");
             if (!runs.Contains(current))
                 return;
         }
 
-        if (current.Strict && current.Locked && current.Launch is null && !CheckForeground(current, now))
+        if (current.Strict && current.Locked && lane.Launch is null && !CheckForeground(current, lane, now))
             return;
 
-        if (current.Launch is not null || current.Ai is not null)
+        // Keep ticking the parent during the join, including external counter heartbeats.
+        if (lane.Parallel is not null)
+            return;
+
+        if (lane.Launch is not null || lane.Ai is not null)
         {
-            CompletePending(current, now);
+            CompletePending(current, lane, now);
             return;
         }
 
-        if ((needsCounter && !current.Clock.Ready) || current.Clock.Position < current.Clock.Due || now < current.HostWaitUntil)
+        if ((needsCounter && !lane.Clock.Ready) || lane.Clock.Position < lane.Clock.Due || now < lane.HostWaitUntil)
             return;
 
-        if (current.WaitScheduled)
+        if (lane.WaitScheduled)
         {
-            current.WaitScheduled = false;
-            current.WaitingOnCounter = false;
-            current.MaxLate = Math.Max(current.MaxLate, current.Clock.LateBy);
+            lane.WaitScheduled = false;
+            lane.WaitingOnCounter = false;
+            lane.MaxLate = Math.Max(lane.MaxLate, lane.Clock.LateBy);
             if (current.Timing.Kind != ClockKind.CounterFile &&
-                current.Clock.LateBy * 1000 / current.Timing.PerSecond > 250)
-                current.Clock.Rebase();
+                lane.Clock.LateBy * 1000 / current.Timing.PerSecond > 250)
+                lane.Clock.Rebase();
         }
 
-        if (current.Cursor.Done)
+        if (lane.Cursor.Done)
         {
-            Stop(current, "已完成。", "succeeded");
+            CompleteLane(current, lane);
             return;
         }
 
-        var step = current.Cursor.Current;
-        if (NeedsInput(step.Kind) && now < current.SendAt)
+        var step = lane.Cursor.Current;
+        if (NeedsInput(step.Kind) && now < lane.SendAt)
             return;
-        if (!current.CursorMoved && (broker.ForeignModifiersDown(desktop.IsDown) ||
+        if (!lane.CursorMoved && (broker.ForeignModifiersDown(desktop.IsDown) ||
             (current.TriggerKey != Keys.None && desktop.IsDown(current.TriggerKey))))
         {
-            if (now >= ReleaseTimeout)
+            if (now - lane.StartedAt >= ReleaseTimeout)
                 Stop(current, "触发按键仍处于按下状态。");
             return;
         }
-        for (int i = 0; i < 32 && !current.Cursor.Done &&
-            current.Cursor.Current.Kind is ActionKind.LoopStart or ActionKind.LoopEnd; i++)
+        for (int i = 0; i < 32 && !lane.Cursor.Done &&
+            lane.Cursor.Current.Kind is ActionKind.LoopStart or ActionKind.LoopEnd; i++)
         {
-            current.CursorMoved = true;
-            current.Cursor.Advance();
+            lane.CursorMoved = true;
+            lane.Cursor.Advance();
         }
-        if (current.Cursor.Done)
+        if (lane.Cursor.Done)
         {
-            Stop(current, "已完成。", "succeeded");
+            CompleteLane(current, lane);
             return;
         }
-        step = current.Cursor.Current;
-        if ((current.UsesCounterTime(step) && !current.Clock.Ready) ||
+        step = lane.Cursor.Current;
+        if ((lane.UsesCounterTime(step) && !lane.Clock.Ready) ||
             step.Kind is ActionKind.LoopStart or ActionKind.LoopEnd ||
-            (NeedsInput(step.Kind) && now < current.SendAt))
+            (NeedsInput(step.Kind) && now < lane.SendAt))
             return;
 
         if (NeedsInput(step.Kind))
@@ -277,7 +313,7 @@ internal sealed class MacroRuntimeManager : IDisposable
                 if (!current.Locked || (!current.Strict && !step.IsPointer))
                 {
                     var active = desktop.TargetFromWindow(desktop.ForegroundWindow());
-                    if (active.Window == current.Toolbox && !current.CursorMoved && now < FocusTimeout)
+                    if (active.Window == current.Toolbox && !lane.CursorMoved && now - lane.StartedAt < FocusTimeout)
                         return;
                     if (active.Window == IntPtr.Zero || active.Process == 0 ||
                         active.Process == WindowsInput.GetCurrentProcessId() || desktop.IsDesktopSwitcher(active.Window))
@@ -290,78 +326,113 @@ internal sealed class MacroRuntimeManager : IDisposable
                     current.Target = active;
                     current.Locked = true;
                 }
-                if (current.Strict && !CheckForeground(current, now))
+                if (current.Strict && !CheckForeground(current, lane, now))
                     return;
             }
-            bool releasing = current.PendingRelease || step.Kind is ActionKind.KeyUp or ActionKind.MouseUp;
+            bool releasing = lane.PendingRelease || step.Kind is ActionKind.KeyUp or ActionKind.MouseUp;
             if (!releasing && broker.ForeignModifiersDown(desktop.IsDown))
             {
                 // Give the user time to release a shortcut that may be starting another macro.
-                current.ModifiersBlockedSince ??= now;
-                if (now - current.ModifiersBlockedSince.Value >= ReleaseTimeout)
+                lane.ModifiersBlockedSince ??= now;
+                if (now - lane.ModifiersBlockedSince.Value >= ReleaseTimeout)
                     Stop(current, "检测到修饰键按住，宏已停止。");
                 return;
             }
-            current.ModifiersBlockedSince = null;
+            lane.ModifiersBlockedSince = null;
         }
 
-        current.CursorMoved = true;
+        lane.CursorMoved = true;
         switch (step.Kind)
         {
+            case ActionKind.Parallel:
+                lane.Parallel = step;
+                foreach (var steps in step.Lanes!)
+                {
+                    var child = new MacroLane(steps, current.Timing, now, lane);
+                    child.Clock.Tick(now, current.CounterSample, requireCounter: false);
+                    AddLane(current, child);
+                }
+                return;
             case ActionKind.Launch:
-                StartApplication(current, step.Executable!, now);
+                StartApplication(current, lane, step.Executable!, now);
                 return;
             case ActionKind.Ai:
-                current.Ai = OllamaClient.Generate(step.Model!, step.Prompt!, current.Cancel.Token);
-                current.PendingSince = now;
+                lane.Ai = OllamaClient.Generate(step.Model!, step.Prompt!, current.Cancel.Token);
+                lane.PendingSince = now;
                 return;
             case ActionKind.Wait:
                 if (step.Unit == TimeUnit.Milliseconds && current.Timing.Kind == ClockKind.CounterFile)
-                    current.HostWaitUntil = now + step.Duration;
+                    lane.HostWaitUntil = now + step.Duration;
                 else
-                    current.Clock.Wait(step.Unit == TimeUnit.Clock ? step.Duration :
+                    lane.Clock.Wait(step.Unit == TimeUnit.Clock ? step.Duration :
                         step.Duration * current.Timing.PerSecond / 1000.0);
-                current.WaitingOnCounter = current.UsesCounterTime(step);
-                current.WaitScheduled = true;
+                lane.WaitingOnCounter = lane.UsesCounterTime(step);
+                lane.WaitScheduled = true;
                 break;
             case var input when NeedsInput(input):
-                if (!Send(current, step, now))
+                if (!Send(current, lane, step, now))
                     return;
-                current.SendAt = now + current.StepInterval;
+                lane.SendAt = now + current.StepInterval;
                 break;
         }
-        current.Cursor.Advance();
-        current.GestureDue = 0;
-        current.Segment = current.Iteration = 0;
-        current.Offset = 0;
-        current.StepText = null;
-        if (current.Cursor.Done && !current.WaitScheduled)
-            Stop(current, "已完成。", "succeeded");
+        lane.Cursor.Advance();
+        lane.GestureDue = 0;
+        lane.Segment = lane.Iteration = 0;
+        lane.Offset = 0;
+        lane.StepText = null;
+        if (lane.Cursor.Done && !lane.WaitScheduled)
+            CompleteLane(current, lane);
     }
 
-    private bool CheckForeground(MacroRun current, long now)
+    private void CompleteLane(MacroRun current, MacroLane lane)
+    {
+        if (lane.Parent is not MacroLane parent)
+        {
+            Stop(current, "已完成。", "succeeded");
+            return;
+        }
+        if (!ReleaseLane(lane))
+        {
+            Stop(current, broker.TakeFault() ?? "无法释放并行轨的输入。");
+            return;
+        }
+        lane.Done = true;
+        current.MaxLate = Math.Max(current.MaxLate, lane.MaxLate);
+        lane.Dispose();
+        current.Lanes.Remove(lane);
+        if (current.Lanes.Any(other => other.Parent == parent))
+            return;
+
+        parent.Parallel = null;
+        parent.Clock.Rebase();
+        parent.Cursor.Advance();
+        if (parent.Cursor.Done)
+            CompleteLane(current, parent);
+    }
+
+    private bool CheckForeground(MacroRun current, MacroLane lane, long now)
     {
         var active = desktop.TargetFromWindow(desktop.ForegroundWindow());
         if (active.Window == current.Target.Window && active.Process == current.Target.Process)
             return true;
-        if (!current.CursorMoved && active.Window == current.Toolbox && now < FocusTimeout)
+        if (!lane.CursorMoved && active.Window == current.Toolbox && now - lane.StartedAt < FocusTimeout)
             return false;
         Stop(current, "目标窗口已切换，宏已停止。");
         return false;
     }
 
-    private bool Send(MacroRun current, MacroStep step, long now)
+    private bool Send(MacroRun current, MacroLane lane, MacroStep step, long now)
     {
         if (!step.IsPointer)
         {
             IntPtr focus = desktop.FocusedControl(current.Target);
             if (current.PinFocus && current.Focus == IntPtr.Zero)
                 current.Focus = focus;
-            if (current.Offset == 0)
-                current.StepFocus = focus;
-            if (focus == IntPtr.Zero || focus != current.StepFocus || (current.PinFocus && focus != current.Focus))
+            if (lane.Offset == 0)
+                lane.StepFocus = focus;
+            if (focus == IntPtr.Zero || focus != lane.StepFocus || (current.PinFocus && focus != current.Focus))
             {
-                if (focus == IntPtr.Zero && current.Cursor.Index == 0 && now < FocusTimeout)
+                if (focus == IntPtr.Zero && lane.Cursor.Index == 0 && now - lane.StartedAt < FocusTimeout)
                     return false;
                 Stop(current, "输入焦点不可用或已切换，宏已停止。");
                 return false;
@@ -371,7 +442,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         bool sent;
         if (step.Kind == ActionKind.Text)
         {
-            if (current.StepText is null)
+            if (lane.StepText is null)
             {
                 string? text = step.Text;
                 if (!string.IsNullOrEmpty(step.Variable) && !current.Variables.TryGetValue(step.Variable!, out text))
@@ -379,15 +450,15 @@ internal sealed class MacroRuntimeManager : IDisposable
                     Stop(current, $"变量 {step.Variable} 尚无内容。");
                     return false;
                 }
-                current.StepText = text!.Replace("\r\n", "\r").Replace('\n', '\r');
+                lane.StepText = text!.Replace("\r\n", "\r").Replace('\n', '\r');
             }
-            sent = broker.Text(current.StepText, ref current.Offset);
-            if (sent && current.Offset < current.StepText.Length)
+            sent = broker.Text(lane.StepText, ref lane.Offset);
+            if (sent && lane.Offset < lane.StepText.Length)
                 return false;
         }
         else
         {
-            sent = SendGesture(current, step, now);
+            sent = SendGesture(current, lane, step, now);
             if (broker.TakeFault() is string fault)
             {
                 Stop(current, fault);
@@ -400,15 +471,15 @@ internal sealed class MacroRuntimeManager : IDisposable
         return sent;
     }
 
-    private bool SendGesture(MacroRun current, MacroStep step, long now)
+    private bool SendGesture(MacroRun current, MacroLane lane, MacroStep step, long now)
     {
-        if (current.Position(step) < current.GestureDue)
+        if (lane.Position(step, current.Elapsed()) < lane.GestureDue)
             return false;
         Point point = default;
         if (step.IsPointer && !TryPoint(current, step, step.X, step.Y, out point))
             return false;
 
-        var owner = current.Owner;
+        var owner = lane.Owner;
         switch (step.Kind)
         {
             case ActionKind.KeyDown:
@@ -422,45 +493,45 @@ internal sealed class MacroRuntimeManager : IDisposable
                 return broker.MoveTo(point) && broker.Wheel(step.Delta);
             case ActionKind.Drag:
             case ActionKind.Move:
-                return MovePointer(current, step, point, now);
+                return MovePointer(current, lane, step, point, now);
             case ActionKind.Keys:
             case ActionKind.Click:
-                return TapOrHold(current, step, point);
+                return TapOrHold(current, lane, step, point);
             default:
                 Stop(current, "无法执行此输入动作。");
                 return false;
         }
     }
 
-    private bool MovePointer(MacroRun current, MacroStep step, Point point, long now)
+    private bool MovePointer(MacroRun current, MacroLane lane, MacroStep step, Point point, long now)
     {
         if (step.Kind == ActionKind.Move && step.Duration == 0)
             return broker.MoveTo(point);
-        if (current.Segment == 0)
+        if (lane.Segment == 0)
         {
-            current.MotionStart = Cursor.Position;
+            lane.MotionStart = Cursor.Position;
             if (step.Kind == ActionKind.Drag &&
-                (!TryPoint(current, step, step.FromX, step.FromY, out current.MotionStart) ||
-                !broker.MoveTo(current.MotionStart) || !broker.PressButton(current.GestureOwner, ClickButton.Left)))
+                (!TryPoint(current, step, step.FromX, step.FromY, out lane.MotionStart) ||
+                !broker.MoveTo(lane.MotionStart) || !broker.PressButton(lane.GestureOwner, ClickButton.Left)))
                 return false;
-            current.MotionOrigin = current.Position(step);
+            lane.MotionOrigin = lane.Position(step, current.Elapsed());
         }
         else
         {
-            if (now < current.NextMove)
+            if (now < lane.NextMove)
                 return false;
-            var from = current.MotionStart;
-            double fraction = current.Segment / 10.0;
+            var from = lane.MotionStart;
+            double fraction = lane.Segment / 10.0;
             var next = new Point((int)Math.Round(from.X + (point.X - (double)from.X) * fraction),
                 (int)Math.Round(from.Y + (point.Y - (double)from.Y) * fraction));
             if (!ValidPoint(current, step, next) || !broker.MoveTo(next))
                 return false;
-            if (current.Segment == 10)
-                return step.Kind == ActionKind.Move || broker.ReleaseButton(current.GestureOwner, ClickButton.Left);
+            if (lane.Segment == 10)
+                return step.Kind == ActionKind.Move || broker.ReleaseButton(lane.GestureOwner, ClickButton.Left);
         }
-        current.Segment++;
-        current.NextMove = now + 8;
-        current.GestureDue = current.MotionOrigin + current.Delay(step, step.Duration) * current.Segment / 10;
+        lane.Segment++;
+        lane.NextMove = now + 8;
+        lane.GestureDue = lane.MotionOrigin + lane.Delay(step, step.Duration) * lane.Segment / 10;
         return false;
     }
 
@@ -471,31 +542,31 @@ internal sealed class MacroRuntimeManager : IDisposable
         return broker.HoldsKey(step.Key) ? Hotkey.KeyName(step.Key) : null;
     }
 
-    private bool TapOrHold(MacroRun current, MacroStep step, Point point)
+    private bool TapOrHold(MacroRun current, MacroLane lane, MacroStep step, Point point)
     {
-        if (current.PendingRelease)
+        if (lane.PendingRelease)
         {
-            if (!broker.ReleaseOwner(current.GestureOwner))
+            if (!broker.ReleaseOwner(lane.GestureOwner))
                 return false;
-            current.PendingRelease = false;
+            lane.PendingRelease = false;
         }
         else if (HeldInput(step) is string held)
         {
-            Stop(current, $"第 {current.Cursor.Index + 1} 步不会生效：{held}已被宏按住，请先添加松开动作。");
+            Stop(current, $"第 {lane.Cursor.Index + 1} 步不会生效：{held}已被宏按住，请先添加松开动作。");
             return false;
         }
         else if (step.Hold > 0)
         {
-            bool pressed = step.IsChord ? broker.SetChord(current.GestureOwner, step.Modifiers, step.Key, true) :
-                broker.MoveTo(point) && broker.PressButton(current.GestureOwner, step.Button);
+            bool pressed = step.IsChord ? broker.SetChord(lane.GestureOwner, step.Modifiers, step.Key, true) :
+                broker.MoveTo(point) && broker.PressButton(lane.GestureOwner, step.Button);
             if (pressed)
             {
-                current.PendingRelease = true;
-                current.GestureDue = current.Position(step) + current.Delay(step, step.Hold);
+                lane.PendingRelease = true;
+                lane.GestureDue = lane.Position(step, current.Elapsed()) + lane.Delay(step, step.Hold);
             }
             return false;
         }
-        else if (!(step.IsChord ? broker.TapKeys(current.GestureOwner, step.Modifiers, step.Key) : broker.TapButton(point, step.Button)))
+        else if (!(step.IsChord ? broker.TapKeys(lane.GestureOwner, step.Modifiers, step.Key) : broker.TapButton(point, step.Button)))
             return false;
 
         if (step.Kind == ActionKind.Click && !current.Locked)
@@ -503,9 +574,9 @@ internal sealed class MacroRuntimeManager : IDisposable
             current.Target = WindowsInput.TargetFromPoint(point);
             current.Locked = current.Target.Window != IntPtr.Zero && !desktop.IsDesktopSwitcher(current.Target.Window);
         }
-        if (++current.Iteration >= step.Repeat)
+        if (++lane.Iteration >= step.Repeat)
             return true;
-        current.GestureDue = current.Position(step) + current.Delay(step, step.Interval);
+        lane.GestureDue = lane.Position(step, current.Elapsed()) + lane.Delay(step, step.Interval);
         return false;
     }
 
@@ -521,25 +592,25 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     private bool ValidPoint(MacroRun current, MacroStep step, Point point)
     {
-        if (step.Coordinate == ClickCoordinate.Screen ? WindowsInput.IsOnScreen(point) :
+        if (step.Coordinate == ClickCoordinate.Screen ? desktop.IsOnScreen(point) :
             WindowsInput.CanClick(current.Target, point))
             return true;
         Stop(current, "鼠标位置超出所选坐标范围，宏已停止。");
         return false;
     }
 
-    private void StartApplication(MacroRun current, string executable, long now)
+    private void StartApplication(MacroRun current, MacroLane lane, string executable, long now)
     {
         try
         {
-            current.LaunchParent = WindowsInput.GetForegroundWindow();
-            current.LaunchActivationAttempted = false;
-            current.Launch = Process.Start(new ProcessStartInfo(executable)
+            lane.LaunchParent = WindowsInput.GetForegroundWindow();
+            lane.LaunchActivationAttempted = false;
+            lane.Launch = Process.Start(new ProcessStartInfo(executable)
             {
                 WorkingDirectory = Path.GetDirectoryName(executable),
                 UseShellExecute = false,
             }) ?? throw new InvalidOperationException();
-            current.PendingSince = now;
+            lane.PendingSince = now;
         }
         catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException
             or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
@@ -548,13 +619,13 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
     }
 
-    private void CompletePending(MacroRun current, long now)
+    private void CompletePending(MacroRun current, MacroLane lane, long now)
     {
-        if (current.Ai is Task<string> ai)
+        if (lane.Ai is Task<string> ai)
         {
             if (!ai.IsCompleted)
             {
-                if (now - current.PendingSince >= 90_000)
+                if (now - lane.PendingSince >= 90_000)
                     Stop(current, "本机 AI 响应超时。");
                 return;
             }
@@ -565,13 +636,13 @@ internal sealed class MacroRuntimeManager : IDisposable
                 Stop(current, "本机 AI 请求失败。请检查 Ollama 和模型。");
                 return;
             }
-            current.Variables[current.Cursor.Current.Variable!] = ai.Result;
-            current.Ai = null;
+            current.Variables[lane.Cursor.Current.Variable!] = ai.Result;
+            lane.Ai = null;
         }
         else
         {
-            var process = current.Launch!;
-            if (now - current.PendingSince >= 10000)
+            var process = lane.Launch!;
+            if (now - lane.PendingSince >= 10000)
             {
                 Stop(current, "应用未在 10 秒内取得前台窗口。");
                 return;
@@ -589,10 +660,10 @@ internal sealed class MacroRuntimeManager : IDisposable
                 if (foreground.Process != (uint)process.Id || foreground.Window == IntPtr.Zero)
                 {
                     var candidate = process.MainWindowHandle;
-                    if (!current.LaunchActivationAttempted && foreground.Window == current.LaunchParent &&
+                    if (!lane.LaunchActivationAttempted && foreground.Window == lane.LaunchParent &&
                         candidate != IntPtr.Zero)
                     {
-                        current.LaunchActivationAttempted = true;
+                        lane.LaunchActivationAttempted = true;
                         WindowsInput.SetForegroundWindow(candidate);
                     }
                     return;
@@ -600,7 +671,7 @@ internal sealed class MacroRuntimeManager : IDisposable
                 current.Target = foreground;
                 current.Locked = true;
                 process.Dispose();
-                current.Launch = null;
+                lane.Launch = null;
             }
             catch (Exception error) when (error is Win32Exception or InvalidOperationException)
             {
@@ -608,11 +679,11 @@ internal sealed class MacroRuntimeManager : IDisposable
                 return;
             }
         }
-        current.Clock.Rebase();
-        current.Cursor.Advance();
-        current.SendAt = now + current.StepInterval;
-        if (current.Cursor.Done)
-            Stop(current, "已完成。", "succeeded");
+        lane.Clock.Rebase();
+        lane.Cursor.Advance();
+        lane.SendAt = now + current.StepInterval;
+        if (lane.Cursor.Done)
+            CompleteLane(current, lane);
     }
 
     internal bool StopRun(Guid macroId)
@@ -644,11 +715,11 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         if (!runs.Remove(current))
             return;
-        watchedOwners.TryRemove(current.Owner, out _);
-        watchedOwners.TryRemove(current.GestureOwner, out _);
         if (!IsRunning)
             timer.Stop();
-        bool released = broker.ReleaseOwner(current.GestureOwner) & broker.ReleaseOwner(current.Owner);
+        bool released = true;
+        foreach (var lane in current.Lanes)
+            released &= ReleaseLane(lane);
         string? fault = broker.TakeFault();
         try
         {
@@ -665,10 +736,10 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
         StatusChanged?.Invoke(message);
         Completed?.Invoke(current.Id, state, message);
-        Finished?.Invoke($"{current.Name} · 第 {Math.Min(current.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
-            $" · 已处理 {current.Cursor.Completed} 次 · {current.Host.Elapsed.TotalSeconds:0.0} 秒" +
+        Finished?.Invoke($"{current.Name} · 第 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
+            $" · 已处理 {current.Root.Cursor.Completed} 次 · {current.Elapsed() / 1000.0:0.0} 秒" +
             (current.ForegroundChanges == 0 ? "" : $" · 切换前台 {current.ForegroundChanges} 次") +
-            $" · 最大延迟 {current.MaxLate:0.##} {current.Timing.Unit} · {message}");
+            $" · 最大延迟 {Math.Max(current.MaxLate, current.Lanes.Max(lane => lane.MaxLate)):0.##} {current.Timing.Unit} · {message}");
     }
 
     public void Dispose()

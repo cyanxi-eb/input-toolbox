@@ -34,6 +34,7 @@ internal static class ActionCatalog
         new(ActionKind.Move, "移动指针", "将鼠标移到目标位置"),
         new(ActionKind.Wheel, "滚动滚轮", "在指定位置向上或向下滚动"),
         new(ActionKind.Drag, "鼠标拖拽", "按住左键从起点拖至终点"),
+        new(ActionKind.Parallel, "并行组", "同时运行多条轨，等待所有轨结束"),
     ];
 
     internal static string NameOf(ActionKind kind) =>

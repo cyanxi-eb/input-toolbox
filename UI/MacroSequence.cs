@@ -129,7 +129,8 @@ internal sealed class MacroSequence : UserControl
             {
                 var step = steps[i];
                 var accent = step.IsChord ? Accents[(int)ActionKind.Keys] :
-                    step.IsPointer ? Accents[(int)ActionKind.Click] : Accents[(int)step.Kind];
+                    step.IsPointer ? Accents[(int)ActionKind.Click] :
+                    step.Kind == ActionKind.Parallel ? Theme.Muted : Accents[(int)step.Kind];
                 if (i % Columns < Columns - 1)
                     graphics.DrawLine(line, bounds.Right, bounds.Top + bounds.Height / 2,
                         bounds.Right + Gap, bounds.Top + bounds.Height / 2);

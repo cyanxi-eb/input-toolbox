@@ -125,7 +125,7 @@ internal static class MacroCode
                     Key = Parse(trigger.Key, Keys.None), Seconds = trigger.Seconds ?? 60,
                     MinuteOfDay = trigger.MinuteOfDay ?? 540, TargetExe = trigger.Target,
                 } : null,
-                Steps = Steps?.Select((step, i) => BuildStep(step, i, version)).ToList() ?? [],
+                Steps = Steps?.Select((step, i) => BuildStep(step, $"第 {i + 1} 步", version)).ToList() ?? [],
                 Favorite = Favorite, LockTarget = version == 1 || LockTarget,
             };
             if (result.Validate() is string error)
@@ -134,18 +134,18 @@ internal static class MacroCode
         }
     }
 
-    private static MacroStep BuildStep(StepData? data, int index, int version)
+    private static MacroStep BuildStep(StepData? data, string position, int version, bool insideLane = false)
     {
         try
         {
-            var step = data?.Build(version) ?? throw new FormatException("步骤不能为空。");
+            var step = data?.Build(version, insideLane) ?? throw new FormatException("步骤不能为空。");
             if (!step.IsValid())
                 throw new FormatException("动作类型或参数无效。");
             return step;
         }
         catch (FormatException error)
         {
-            throw new FormatException($"第 {index + 1} 步：{error.Message}", error);
+            throw new FormatException($"{position}：{error.Message}", error);
         }
     }
 
@@ -193,6 +193,7 @@ internal static class MacroCode
         [DataMember(Name = "fromX", EmitDefaultValue = false)] public int? FromX { get; set; }
         [DataMember(Name = "fromY", EmitDefaultValue = false)] public int? FromY { get; set; }
         [DataMember(Name = "units", EmitDefaultValue = false)] public int? Units { get; set; }
+        [DataMember(Name = "lanes", EmitDefaultValue = false)] public List<List<StepData>>? Lanes { get; set; }
         internal static StepData From(MacroStep step) => new()
         {
             Type = step.Kind.ToString(), Text = string.IsNullOrEmpty(step.Text) ? null : step.Text,
@@ -210,18 +211,34 @@ internal static class MacroCode
             Delta = step.Kind == ActionKind.Wheel ? step.Delta : null,
             FromX = step.Kind == ActionKind.Drag ? step.FromX : null, FromY = step.Kind == ActionKind.Drag ? step.FromY : null,
             Executable = step.Executable,
+            Lanes = step.Kind == ActionKind.Parallel ? step.Lanes?.Select(lane => lane.Select(From).ToList()).ToList() : null,
         };
 
-        internal MacroStep Build(int version)
+        internal MacroStep Build(int version, bool insideLane)
         {
             if (string.IsNullOrWhiteSpace(Type))
                 throw new FormatException("每个动作都需要 type。");
             if (Type!.Contains(",") || !Enum.TryParse(Type, true, out ActionKind kind) ||
                 !Enum.IsDefined(typeof(ActionKind), kind))
                 throw new FormatException($"无法识别动作类型 {Type}。");
+            List<List<MacroStep>>? lanes = null;
+            if (kind == ActionKind.Parallel)
+            {
+                if (insideLane)
+                    throw new FormatException("不能再嵌套并行组。");
+                if (Lanes is not { Count: >= 2 and <= 8 })
+                    throw new FormatException("并行组需要 2–8 条轨。");
+                lanes = Lanes.Select((lane, index) =>
+                {
+                    if (lane is not { Count: >= 1 and <= 200 })
+                        throw new FormatException($"第 {index + 1} 轨需要 1–200 个动作。");
+                    return lane.Select((child, step) =>
+                        BuildStep(child, $"第 {index + 1} 轨，第 {step + 1} 步", version, insideLane: true)).ToList();
+                }).ToList();
+            }
             return new MacroStep
             {
-                Kind = kind, Text = Text ?? "", Variable = Variable,
+                Kind = kind, Text = Text ?? "", Variable = Variable, Lanes = lanes,
                 Model = Model, Prompt = Prompt, Key = Parse(Key, Keys.None),
                 Modifiers = Parse<Modifiers>(Modifiers, 0), Button = Parse(Button, ClickButton.Left),
                 Coordinate = Parse(Coordinate, ClickCoordinate.Screen),

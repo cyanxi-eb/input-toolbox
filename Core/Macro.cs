@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace KeyboardTyper;
 
-internal enum ActionKind { Text, Keys, Click, Wait, Launch, LoopStart, LoopEnd, Ai, KeyDown, KeyUp, MouseDown, MouseUp, Move, Wheel, Drag }
+internal enum ActionKind { Text, Keys, Click, Wait, Launch, LoopStart, LoopEnd, Ai, KeyDown, KeyUp, MouseDown, MouseUp, Move, Wheel, Drag, Parallel }
 internal enum TimeUnit { Milliseconds = 0, Clock = 1 }
 internal enum ClickButton { Left, Right, Middle }
 internal enum ClickCoordinate { Screen, TargetWindow }
@@ -41,6 +41,8 @@ internal sealed class MacroStep
     [DataMember] internal int Delta { get; set; }
     [DataMember] internal int FromX { get; set; }
     [DataMember] internal int FromY { get; set; }
+
+    [DataMember(EmitDefaultValue = false)] internal List<List<MacroStep>>? Lanes { get; set; }
 
     [OnDeserializing]
     private void SetDefaults(StreamingContext _) => Repeat = 1;
@@ -76,6 +78,7 @@ internal sealed class MacroStep
         ActionKind.Move => ValidPoint(X, Y) && Duration is >= 0 and <= 86_400_000,
         ActionKind.Drag => ValidPoint(X, Y) && ValidPoint(FromX, FromY) && (X != FromX || Y != FromY) &&
             Duration is >= 0 and <= 86_400_000,
+        ActionKind.Parallel => true,
         ActionKind.Wait => Duration is >= 1 and <= 86_400_000,
         ActionKind.Launch => IsLocalPath(Executable) && Executable!.EndsWith(".exe", StringComparison.OrdinalIgnoreCase),
         ActionKind.LoopStart => Repetitions is >= 2 and <= 100000,
@@ -108,12 +111,36 @@ internal sealed class MacroStep
         ActionKind.Click when Repeat > 1 || Hold > 0 => Gesture(ButtonName(Button)),
         ActionKind.Click => $"{ButtonName(Button)}  ({X}, {Y})" +
             (Coordinate == ClickCoordinate.TargetWindow ? " · 窗口" : " · 屏幕"),
+        ActionKind.Parallel => ParallelSummary(),
         ActionKind.Wait => Duration.ToString(),
         ActionKind.Launch => Path.GetFileName(Executable),
         ActionKind.LoopStart => $"重复 {Repetitions} 次",
         ActionKind.LoopEnd => "返回循环起点",
         _ => $"{Model} → {Variable}",
     };
+
+    private string ParallelSummary()
+    {
+        long longest = 0;
+        foreach (var lane in Lanes ?? [])
+        {
+            long duration = 0;
+            foreach (var step in lane)
+            {
+                if ((step.Kind is ActionKind.LoopStart or ActionKind.LoopEnd or ActionKind.Text) ||
+                    (step.Unit == TimeUnit.Clock && (step.Duration > 0 || step.Hold > 0 || step.Interval > 0)))
+                    return $"{Lanes!.Count} 轨 · 最长 ?";
+                duration += step.Kind switch
+                {
+                    ActionKind.Wait or ActionKind.Move or ActionKind.Drag => step.Duration,
+                    ActionKind.Keys or ActionKind.Click => (long)step.Hold * step.Repeat + (long)step.Interval * (step.Repeat - 1),
+                    _ => 0
+                };
+            }
+            longest = Math.Max(longest, duration);
+        }
+        return $"{Lanes?.Count ?? 0} 轨 · 最长约 {longest} ms";
+    }
 
     private string Gesture(string name)
     {
@@ -152,17 +179,8 @@ internal sealed class MacroRecipe
     {
         if (Version is < 0 or > 2)
             throw new MacroFormatException("宏版本不受支持。");
-        if (Steps != null)
-            for (int i = 0; i < Steps.Count; i++)
-            {
-                var step = Steps[i];
-                if (step == null || !Enum.IsDefined(typeof(ActionKind), step.Kind))
-                    throw new MacroFormatException($"第 {i + 1} 步的动作类型未知。");
-                if (Version < 2)
-                    step.Unit = step.Units == 0 ? TimeUnit.Milliseconds : TimeUnit.Clock;
-                if (!step.IsValid())
-                    throw new MacroFormatException($"第 {i + 1} 步的参数无效。");
-            }
+        if (Steps != null && ValidateSteps(Steps, legacy: Version < 2) is string error)
+            throw new MacroFormatException(error);
         if (Version < 2)
             LockTarget = true;
         Version = 2;
@@ -181,20 +199,47 @@ internal sealed class MacroRecipe
         if (Trigger is not null && !Trigger.IsValid())
             return "触发设置无效。";
 
+        return ValidateSteps(Steps);
+    }
+
+    private static string? ValidateSteps(IReadOnlyList<MacroStep> steps, string prefix = "", bool legacy = false)
+    {
         int depth = 0;
-        for (int i = 0; i < Steps.Count; i++)
+        for (int i = 0; i < steps.Count; i++)
         {
-            var step = Steps[i];
-            if (step is null || !step.IsValid())
-                return $"第 {i + 1} 步的参数无效。";
+            var step = steps[i];
+            string position = $"{prefix}第 {i + 1} 步";
+            if (step is null || !Enum.IsDefined(typeof(ActionKind), step.Kind))
+                return $"{position}的动作类型未知。";
+            if (prefix.Length != 0 && step.Kind is (ActionKind.Launch or ActionKind.Ai))
+                return $"{position}不能使用打开应用或 AI 文本。";
+            if (legacy)
+                step.Unit = step.Units == 0 ? TimeUnit.Milliseconds : TimeUnit.Clock;
+            if (!step.IsValid())
+                return $"{position}的参数无效。";
+            if (step.Kind == ActionKind.Parallel)
+            {
+                if (prefix.Length != 0)
+                    return $"{position}不能再嵌套并行组。";
+                if (step.Lanes is not { Count: >= 2 and <= 8 } lanes)
+                    return $"{position}的并行组需要 2–8 条轨。";
+                for (int j = 0; j < lanes.Count; j++)
+                {
+                    string lanePosition = $"{position}的并行组，第 {j + 1} 轨";
+                    if (lanes[j] is not { Count: >= 1 and <= 200 } lane)
+                        return $"{lanePosition}需要 1–200 个动作。";
+                    if (ValidateSteps(lane, lanePosition + "，", legacy) is string error)
+                        return error;
+                }
+            }
             if (step.Kind == ActionKind.LoopStart && ++depth > 32)
-                return "循环最多嵌套 32 层。";
-            if (step.Kind == ActionKind.LoopEnd && i > 0 && Steps[i - 1].Kind == ActionKind.LoopStart)
-                return $"第 {i} 步的循环至少需要一个动作。";
+                return $"{position}超过循环嵌套上限（32 层）。";
+            if (step.Kind == ActionKind.LoopEnd && i > 0 && steps[i - 1].Kind == ActionKind.LoopStart)
+                return $"{prefix}第 {i} 步的循环至少需要一个动作。";
             if (step.Kind == ActionKind.LoopEnd && --depth < 0)
-                return $"第 {i + 1} 步缺少对应的循环开始。";
+                return $"{position}缺少对应的循环开始。";
         }
-        return depth == 0 ? null : "有循环缺少结束动作。";
+        return depth == 0 ? null : $"{prefix}有循环缺少结束动作。";
     }
 }
 
