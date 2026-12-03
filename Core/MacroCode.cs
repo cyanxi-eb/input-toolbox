@@ -89,6 +89,7 @@ internal static class MacroCode
         [DataMember(Name = "trigger", Order = 2, EmitDefaultValue = false)] public TriggerData? Trigger { get; set; }
         [DataMember(Name = "steps", Order = 3)] public List<StepData>? Steps { get; set; }
         [DataMember(Name = "favorite", EmitDefaultValue = false)] public bool Favorite { get; set; }
+        [DataMember(Name = "enabled", EmitDefaultValue = false)] public bool? Enabled { get; set; }
 
         [DataMember(Name = "lockTarget", EmitDefaultValue = false)] public bool LockTarget { get; set; }
 
@@ -104,9 +105,11 @@ internal static class MacroCode
                 Type = trigger.Kind.ToString(), Modifiers = trigger.Modifiers == 0 ? null : trigger.Modifiers.ToString(),
                 Key = trigger.Key == Keys.None ? null : trigger.Key.ToString(), Seconds = trigger.Seconds,
                 MinuteOfDay = trigger.MinuteOfDay, Target = trigger.TargetExe,
+                Mode = trigger.Mode == TriggerMode.Press ? null : trigger.Mode.ToString(),
+                Button = trigger.Kind == TriggerKind.MouseButton ? trigger.Button.ToString() : null,
             } : null,
             Steps = macro.Steps.Select(StepData.From).ToList(),
-            Favorite = macro.Favorite, LockTarget = macro.LockTarget,
+            Favorite = macro.Favorite, LockTarget = macro.LockTarget, Enabled = macro.Enabled ? null : false,
         };
 
         internal MacroRecipe Build(int version)
@@ -124,9 +127,10 @@ internal static class MacroCode
                     Kind = Parse(trigger.Type, TriggerKind.Manual), Modifiers = Parse<Modifiers>(trigger.Modifiers, 0),
                     Key = Parse(trigger.Key, Keys.None), Seconds = trigger.Seconds ?? 60,
                     MinuteOfDay = trigger.MinuteOfDay ?? 540, TargetExe = trigger.Target,
+                    Mode = Parse(trigger.Mode, TriggerMode.Press), Button = Parse(trigger.Button, ClickButton.Left),
                 } : null,
                 Steps = Steps?.Select((step, i) => BuildStep(step, $"第 {i + 1} 步", version)).ToList() ?? [],
-                Favorite = Favorite, LockTarget = version == 1 || LockTarget,
+                Favorite = Favorite, LockTarget = version == 1 || LockTarget, Enabled = Enabled ?? true,
             };
             if (result.Validate() is string error)
                 throw new FormatException(error);
@@ -166,6 +170,8 @@ internal static class MacroCode
         [DataMember(Name = "seconds", EmitDefaultValue = false)] public int? Seconds { get; set; }
         [DataMember(Name = "minuteOfDay", EmitDefaultValue = false)] public int? MinuteOfDay { get; set; }
         [DataMember(Name = "target", EmitDefaultValue = false)] public string? Target { get; set; }
+        [DataMember(Name = "mode", EmitDefaultValue = false)] public string? Mode { get; set; }
+        [DataMember(Name = "button", EmitDefaultValue = false)] public string? Button { get; set; }
     }
 
     [DataContract]

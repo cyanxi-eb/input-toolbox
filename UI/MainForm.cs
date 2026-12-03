@@ -26,6 +26,7 @@ internal sealed class MainForm : Form
     private readonly ShortcutBinding macroShortcut;
     private readonly Form shortcutWindow;
     private MacroTriggers? triggers;
+    private int triggerShortcutFailures;
     private LocalControlServer? localServer;
     private readonly Dictionary<Guid, WorkbenchRun> programMacros = [];
     private InputTarget lastTarget;
@@ -110,9 +111,18 @@ internal sealed class MainForm : Form
         shortcutWindow = CreateShortcutWindow(quickPicker, macroPicker);
         quickShortcut = new ShortcutBinding(this, quickPicker, "Hotkey", Hotkey.Default, 1, SendQuickText);
         macroShortcut = new ShortcutBinding(this, macroPicker, "MacroHotkey", Hotkey.MacroDefault, 3,
-            key => Start(macros.Current, key, previous: false));
+            key =>
+            {
+                var macro = macros.Current;
+                if (macro.Enabled)
+                    Start(macro, key, previous: false);
+            });
         macros.PlayRequested += () => Start(macros.Current, Keys.None, previous: true);
-        macros.StopRequested += runtime.StopAll;
+        macros.StopRequested += () =>
+        {
+            runtime.StopAll();
+            triggers?.DiscardPendingInput();
+        };
         macros.StopCurrentRequested += id => runtime.StopRun(id);
         macros.StatusChanged += SetStatus;
         macros.ShortcutSettingsRequested += () => shortcutWindow.ShowDialog(this);
@@ -141,11 +151,14 @@ internal sealed class MainForm : Form
             {
                 foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
                 triggers = new MacroTriggers(Handle, () => Enabled,
-                    (macro, key) => Start(macro, key, previous: false), Record);
+                    (macro, key) => Start(macro, key, previous: false), Record,
+                    runtime.FindRunId, (macroId, runId) => runtime.StopRun(macroId, runId));
                 emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
-                quickShortcut.RegisterInitial();
-                macroShortcut.RegisterInitial();
-                if (!emergencyRegistered)
+                ConfigureTriggers();
+                if (macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
+                    .FirstOrDefault(conflict => conflict != null) is string warning)
+                    SetStatus(warning);
+                else if (!emergencyRegistered)
                     SetStatus("急停键 Ctrl+Alt+Q 被占用，运行时可按住 Esc 停止。");
                 else if (foregroundHook == IntPtr.Zero)
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
@@ -216,8 +229,9 @@ internal sealed class MainForm : Form
             }
             macros.ApplyImportedData(merged.Data.Macros);
             commands.ApplyImportedData(merged.Data.Commands, merged.Data.Servers);
-            SetStatus($"已导入：{merged.Schemes} 个宏方案、{merged.Macros} 个宏、" +
-                $"{merged.Commands} 条命令、{merged.Servers} 个服务器方案。");
+            SetStatus(macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
+                .FirstOrDefault(conflict => conflict != null) ??
+                $"已导入：{merged.Schemes} 个宏方案、{merged.Macros} 个宏、{merged.Commands} 条命令、{merged.Servers} 个服务器方案。");
         }
         catch (FormatException error)
         {
@@ -245,9 +259,18 @@ internal sealed class MainForm : Form
 
     private void ConfigureTriggers()
     {
-        int failures = triggers?.Configure(macros.ArmedRecipes, macros.TriggersArmed) ?? 0;
-        if (failures > 0)
-            SetStatus($"有 {failures} 个方案快捷键无法注册。");
+        if (triggers is null)
+            return;
+        bool armed = macros.TriggersArmed;
+        quickShortcut.SetArmed(armed);
+        macroShortcut.SetArmed(armed);
+        triggerShortcutFailures = triggers.Configure(macros.ArmedRecipes, armed);
+        if (macros.TriggerConflict is string warning)
+            SetStatus(warning);
+        else if (triggerShortcutFailures > 0)
+            SetStatus(TriggerShortcutWarning);
+        else if (triggers.HooksFailed)
+            SetStatus(HookFailure);
     }
 
     private void RunCommandFromUi(CommandEntry entry)
@@ -399,10 +422,13 @@ internal sealed class MainForm : Form
             int id = message.WParam.ToInt32();
             if (id == EmergencyId && emergencyRegistered)
             {
-                SetStatus(runtime.EmergencyStop());
+                string result = runtime.EmergencyStop();
+                triggers?.DiscardPendingInput();
+                SetStatus(result);
                 return;
             }
-            if (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)
+            if (macros.TriggersArmed &&
+                (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true))
                 return;
         }
         base.WndProc(ref message);
@@ -472,8 +498,15 @@ internal sealed class MainForm : Form
         targetLabel.Text = $"上一个窗口 · {WindowsInput.WindowTitle(window)}";
     }
 
+    private const string HookFailure = "低级钩子安装失败，单键/鼠标触发不可用。";
+    private string TriggerShortcutWarning => $"有 {triggerShortcutFailures} 个方案快捷键无法注册。";
+
     private void SetStatus(string message)
     {
+        if (triggerShortcutFailures > 0 && message != TriggerShortcutWarning && macros.TriggerConflict == null)
+            message = TriggerShortcutWarning + " " + message;
+        if (triggers?.HooksFailed == true && message != HookFailure)
+            message = HookFailure + " " + message;
         status.Text = runtime.RunningCount <= 1 ? message :
             $"正在运行 {runtime.RunningCount} 个宏 · " + (message.StartsWith("正在运行 ", StringComparison.Ordinal)
                 ? "Ctrl+Alt+Q 急停或按住 Esc" : message);
@@ -485,7 +518,8 @@ internal sealed class MainForm : Form
         private readonly MainForm owner;
         private readonly ShortcutPicker picker;
         private readonly string setting;
-        private readonly Hotkey initial;
+        private Hotkey configured;
+        private bool armed;
         private readonly int firstId;
         private readonly Action<Keys> run;
         private Hotkey active;
@@ -499,16 +533,28 @@ internal sealed class MainForm : Form
             this.setting = setting;
             this.firstId = firstId;
             this.run = run;
-            initial = Hotkey.Load(setting, fallback);
-            picker.SelectShortcut(initial);
+            configured = Hotkey.Load(setting, fallback);
+            picker.SelectShortcut(configured);
             picker.SaveRequested += shortcut => Update(shortcut, save: true);
         }
 
-        internal void RegisterInitial() => Update(initial, save: false);
+        internal void SetArmed(bool value)
+        {
+            if (armed == value)
+                return;
+            armed = value;
+            if (armed)
+                Update(configured, save: false);
+            else
+            {
+                Unregister();
+                picker.ShowShortcut(null);
+            }
+        }
 
         internal bool TryRun(int identifier)
         {
-            if (id == 0 || id != identifier)
+            if (!armed || id == 0 || id != identifier)
                 return false;
             run(active.Key);
             return true;
@@ -518,6 +564,7 @@ internal sealed class MainForm : Form
         {
             if (id != 0)
                 WindowsInput.UnregisterHotKey(owner.Handle, id);
+            id = 0;
         }
 
         private void Update(Hotkey shortcut, bool save)
@@ -525,6 +572,14 @@ internal sealed class MainForm : Form
             if (shortcut.Modifiers == 0)
             {
                 owner.SetStatus("请至少选择一个修饰键。");
+                return;
+            }
+
+            if (!armed)
+            {
+                configured = shortcut;
+                if (save)
+                    owner.SetStatus(shortcut.TrySave(setting) ? "快捷键已保存，打开触发器总开关后生效。" : "快捷键保存失败。");
                 return;
             }
 
@@ -541,6 +596,7 @@ internal sealed class MainForm : Form
                 id = next;
                 active = shortcut;
             }
+            configured = shortcut;
             picker.ShowShortcut(active);
             if (save)
                 owner.SetStatus(shortcut.TrySave(setting) ? "快捷键已保存。" : "快捷键已生效，保存设置失败。");

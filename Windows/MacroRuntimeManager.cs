@@ -686,9 +686,11 @@ internal sealed class MacroRuntimeManager : IDisposable
             CompleteLane(current, lane);
     }
 
-    internal bool StopRun(Guid macroId)
+    internal Guid? FindRunId(Guid macroId) => runs.Find(run => run.Id == macroId)?.RunId;
+
+    internal bool StopRun(Guid macroId, Guid? runId = null)
     {
-        var current = runs.Find(run => run.Id == macroId);
+        var current = runs.Find(run => run.Id == macroId && (runId == null || run.RunId == runId));
         if (current == null)
             return false;
         Stop(current, "已取消。", "cancelled");

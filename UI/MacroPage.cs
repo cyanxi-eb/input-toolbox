@@ -53,8 +53,9 @@ internal sealed class MacroPage : UserControl
     private readonly RadioButton sequenceView = ViewOption("序列");
     private readonly RadioButton timelineView = ViewOption("多轨");
     private readonly RadioButton listView = ViewOption("列表");
-    private readonly CheckBox arm = new() { Text = "启用方案触发器", AutoSize = true, Margin = new Padding(0, 7, 0, 8) };
+    private readonly CheckBox arm = new() { Text = "启用全部触发器", AutoSize = true, Margin = new Padding(0, 7, 0, 8) };
     private readonly ContextMenuStrip menus = new();
+    private readonly ContextMenuStrip presetMenu = new();
     private readonly ContextMenuStrip schemeMenu = new();
     private readonly ContextMenuStrip stepMenu = new();
     private readonly List<(List<MacroStep> Steps, int Selection)> undoSteps = [];
@@ -66,6 +67,7 @@ internal sealed class MacroPage : UserControl
     private MacroTrigger? savedTrigger;
     private bool savedAllowProgram;
     private bool savedFavorite;
+    private bool triggerEnabled = true, savedTriggerEnabled = true;
     private bool lockTarget, savedLockTarget;
     private Guid? activeId;
     private ClockSettings? clock;
@@ -260,6 +262,20 @@ internal sealed class MacroPage : UserControl
         favorite.CheckedChanged += (_, _) => MarkDirty();
         schemes.SelectedIndexChanged += (_, _) => SwitchScheme();
         presets.SelectedIndexChanged += (_, _) => ChangePreset();
+        var toggleTrigger = presetMenu.Items.Add("停用宏触发器", null, (_, _) => ToggleTrigger());
+        presetMenu.Opening += (_, args) =>
+        {
+            if (presets.SelectedItem is not MacroRecipe recipe || recipe.Id != activeId)
+                args.Cancel = true;
+            else
+                toggleTrigger.Text = recipe.Enabled ? "停用宏触发器" : "启用宏触发器";
+        };
+        presets.MouseDown += (_, args) =>
+        {
+            if (args.Button == MouseButtons.Right && presets.IndexFromPoint(args.Location) is int index && index >= 0)
+                presets.SelectedIndex = index;
+        };
+        presets.ContextMenuStrip = presetMenu;
         filter.TextChanged += (_, _) => PopulatePresets();
         arm.CheckedChanged += (_, _) => WorkspaceChanged?.Invoke();
         paste.Click += (_, _) => PasteClipboard();
@@ -371,16 +387,17 @@ internal sealed class MacroPage : UserControl
         e.Graphics.FillRectangle(fill, e.Bounds);
         var bounds = e.Bounds;
         bounds.Inflate(-8, 0);
-        string label = presets.Items[e.Index] is MacroRecipe macro && macro.Favorite
-            ? "★ " + macro : presets.Items[e.Index].ToString()!;
+        var macro = presets.Items[e.Index] as MacroRecipe;
+        string label = (macro?.Favorite == true ? "★ " : "") + presets.Items[e.Index];
         TextRenderer.DrawText(e.Graphics, label, presets.Font, bounds,
-            selectedItem ? Theme.Accent : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
+            macro?.Enabled == false ? Theme.Muted : selectedItem ? Theme.Accent : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
             TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         if ((e.State & DrawItemState.Focus) != 0 && presets.Focused)
             e.DrawFocusRectangle();
     }
     internal MacroRecipe? Scratch { get; private set; }
-    internal IReadOnlyList<MacroRecipe> ArmedRecipes => ActiveScheme.Macros;
+    internal IReadOnlyList<MacroRecipe> ArmedRecipes => ActiveScheme.Macros.Where(macro => macro.Enabled).ToArray();
+    internal string? TriggerConflict => MacroTrigger.ValidateTriggers(ActiveScheme.Macros);
     internal IReadOnlyList<MacroScheme> SavedSchemes => workspace.Schemes;
     internal MacroWorkspace SavedWorkspace => workspace;
     internal bool LoadFailed => storage.ReadFailed;
@@ -390,7 +407,7 @@ internal sealed class MacroPage : UserControl
     {
         Id = draftId, Name = name.Text.Trim().Length == 0 ? "未命名宏" : name.Text.Trim(),
         Steps = steps.ToList(), Timing = clock, Trigger = trigger, AllowProgram = allowProgram,
-        Favorite = favorite.Checked, LockTarget = lockTarget,
+        Favorite = favorite.Checked, LockTarget = lockTarget, Enabled = triggerEnabled,
     };
     private MacroScheme ActiveScheme => workspace.Schemes.First(scheme => scheme.Id == workspace.ActiveScheme);
 
@@ -543,7 +560,7 @@ internal sealed class MacroPage : UserControl
         if (!loading)
         {
             dirty = name.Text != savedName || !ReferenceEquals(clock, savedClock) ||
-                !ReferenceEquals(trigger, savedTrigger) || allowProgram != savedAllowProgram ||
+                !ReferenceEquals(trigger, savedTrigger) || triggerEnabled != savedTriggerEnabled || allowProgram != savedAllowProgram ||
                 favorite.Checked != savedFavorite || lockTarget != savedLockTarget || !steps.SequenceEqual(savedSteps);
             if (temporary)
                 Scratch = steps.Count == 1 && steps[0].Kind == ActionKind.Text &&
@@ -873,6 +890,7 @@ internal sealed class MacroPage : UserControl
         clock = recipe?.Timing;
         savedLockTarget = lockTarget = recipe?.LockTarget ?? false;
         trigger = recipe?.Trigger;
+        savedTriggerEnabled = triggerEnabled = recipe?.Enabled ?? true;
         allowProgram = recipe?.AllowProgram ?? false;
         favorite.Checked = recipe?.Favorite ?? false;
         savedName = name.Text;
@@ -918,6 +936,7 @@ internal sealed class MacroPage : UserControl
         clock = recipe.Timing;
         lockTarget = recipe.LockTarget;
         trigger = recipe.Trigger;
+        triggerEnabled = recipe.Enabled;
         allowProgram = false;
         undoSteps.Clear();
         redoSteps.Clear();
@@ -992,7 +1011,7 @@ internal sealed class MacroPage : UserControl
         PopulateSchemes();
         PopulatePresets();
         LoadDraft(scheme.Macros.FirstOrDefault());
-        StatusChanged?.Invoke("方案已保存。");
+        StatusChanged?.Invoke(TriggerConflict ?? "方案已保存。");
     }
 
     private void Save()
@@ -1014,8 +1033,24 @@ internal sealed class MacroPage : UserControl
         if (SaveMacros(macros))
         {
             LoadDraft(recipe, keepHistory: true);
-            StatusChanged?.Invoke("宏已加密保存。");
+            StatusChanged?.Invoke(TriggerConflict ?? "宏已加密保存。");
         }
+    }
+
+    private void ToggleTrigger()
+    {
+        if (presets.SelectedItem is not MacroRecipe recipe || recipe.Id != activeId)
+            return;
+        bool wasEnabled = recipe.Enabled;
+        recipe.Enabled = !wasEnabled;
+        if (!SaveMacros(ActiveScheme.Macros))
+        {
+            recipe.Enabled = wasEnabled;
+            return;
+        }
+        savedTriggerEnabled = triggerEnabled = recipe.Enabled;
+        MarkDirty();
+        StatusChanged?.Invoke(TriggerConflict ?? (recipe.Enabled ? "已启用宏触发器。" : "已停用宏触发器。"));
     }
 
     private void Delete()
@@ -1106,6 +1141,7 @@ internal sealed class MacroPage : UserControl
         if (disposing)
         {
             menus.Dispose();
+            presetMenu.Dispose();
             schemeMenu.Dispose();
             stepMenu.Dispose();
         }

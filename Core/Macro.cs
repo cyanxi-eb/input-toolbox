@@ -13,7 +13,8 @@ internal enum TimeUnit { Milliseconds = 0, Clock = 1 }
 internal enum ClickButton { Left, Right, Middle }
 internal enum ClickCoordinate { Screen, TargetWindow }
 internal enum ClockKind { Milliseconds, Frames, Ticks, CounterFile }
-internal enum TriggerKind { Manual, Shortcut, Interval, Daily, Foreground }
+internal enum TriggerKind { Manual, Shortcut, Interval, Daily, Foreground, MouseButton, Key }
+internal enum TriggerMode { Press, Hold, Toggle }
 
 [DataContract]
 internal sealed class MacroStep
@@ -174,6 +175,14 @@ internal sealed class MacroRecipe
     [DataMember] internal int Version { get; private set; } = 2;
     [DataMember] internal bool LockTarget { get; set; }
 
+    // An absent value enables legacy recipes. A nullable Boolean also persists explicit false.
+    [DataMember(Name = "Enabled", EmitDefaultValue = false)] private bool? enabled;
+    internal bool Enabled
+    {
+        get => enabled != false;
+        set => enabled = value ? null : false;
+    }
+
     [OnDeserialized]
     private void Upgrade(StreamingContext _)
     {
@@ -280,6 +289,8 @@ internal sealed class MacroTrigger
     [DataMember] internal int Seconds { get; set; } = 60;
     [DataMember] internal int MinuteOfDay { get; set; } = 540;
     [DataMember] internal string? TargetExe { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal ClickButton Button { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal TriggerMode Mode { get; set; }
 
     internal bool IsValid() => Kind switch
     {
@@ -289,8 +300,41 @@ internal sealed class MacroTrigger
         TriggerKind.Interval => Seconds is >= 1 and <= 86400 && IsExeName(TargetExe),
         TriggerKind.Daily => MinuteOfDay is >= 0 and < 1440 && IsExeName(TargetExe),
         TriggerKind.Foreground => IsExeName(TargetExe),
+        TriggerKind.Key => ValidRawTrigger() && Hotkey.AvailableKeys.Contains(Key),
+        TriggerKind.MouseButton => ValidRawTrigger() && Enum.IsDefined(typeof(ClickButton), Button),
         _ => false,
     };
+
+    private bool ValidRawTrigger() => Modifiers == 0 && Enum.IsDefined(typeof(TriggerMode), Mode) &&
+        (string.IsNullOrEmpty(TargetExe) || IsExeName(TargetExe));
+
+    internal static string? ValidateTriggers(IEnumerable<MacroRecipe> macros)
+    {
+        var seen = new Dictionary<(TriggerKind Kind, Modifiers Modifiers, int Code), MacroRecipe>();
+        foreach (var macro in macros)
+        {
+            if (!macro.Enabled || macro.Trigger is not { } trigger)
+                continue;
+            var kind = trigger.Kind;
+            if (kind is not (TriggerKind.Shortcut or TriggerKind.Key or TriggerKind.MouseButton))
+                continue;
+            var binding = (kind, kind == TriggerKind.Shortcut ? trigger.Modifiers : 0,
+                kind == TriggerKind.MouseButton ? (int)trigger.Button : (int)trigger.Key);
+            if (!seen.TryGetValue(binding, out var first))
+            {
+                seen.Add(binding, macro);
+                continue;
+            }
+            string name = kind switch
+            {
+                TriggerKind.Shortcut => $"快捷键 {new Hotkey(trigger.Modifiers, trigger.Key)}",
+                TriggerKind.Key => $"键 {Hotkey.KeyName(trigger.Key)}",
+                _ => $"鼠标键 {MacroStep.ButtonName(trigger.Button)}",
+            };
+            return $"「{first.Name}」和「{macro.Name}」绑定了同一个{name}。";
+        }
+        return null;
+    }
 
     private static bool IsExeName(string? value) => value is { Length: >= 5 and <= 100 } &&
         value.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&

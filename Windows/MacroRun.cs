@@ -12,6 +12,7 @@ internal sealed class MacroRun(MacroRecipe macro, InputTarget target, IntPtr too
     internal readonly bool Strict = strict;
     internal readonly string Name = macro.Name;
     internal readonly Guid Id = macro.Id;
+    internal readonly Guid RunId = Guid.NewGuid();
     internal readonly int StepCount = macro.Steps.Count;
     internal readonly IntPtr Toolbox = toolbox;
     internal readonly Keys TriggerKey = triggerKey;

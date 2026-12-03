@@ -44,7 +44,7 @@ internal static class GestureDesktopChecks
         Application.Run(form);
     }
 
-    internal static void Run(bool concurrent = false, bool lanes = false)
+    internal static void Run(bool concurrent = false, bool lanes = false, bool triggers = false)
     {
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
@@ -63,9 +63,11 @@ internal static class GestureDesktopChecks
             Trigger = new MacroTrigger { Kind = TriggerKind.Shortcut, Key = Keys.F12, Modifiers = Modifiers.Ctrl | Modifiers.Shift },
             Steps = [new MacroStep { Kind = ActionKind.Keys, Key = Keys.W, Hold = 1200 }],
         };
-        if (concurrent && !library.TrySave(MacroWorkspace.Create([a, b])))
+        var triggerFixtures = triggers ? CreateTriggerFixtures() : [];
+        if ((concurrent || triggers) &&
+            !library.TrySave(MacroWorkspace.Create(triggers ? triggerFixtures.ToList() : [a, b])))
             throw new InvalidOperationException("Could not save desktop fixtures.");
-        using var form = new MainForm(watchDesktop: concurrent, library: library);
+        using var form = new MainForm(watchDesktop: concurrent || triggers, library: library);
         var playback = (MacroRuntimeManager)typeof(MainForm).GetField("runtime", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(form)!;
         string state = "", message = "";
         playback.Completed += (_, result, report) => { state = result; message = report; };
@@ -86,6 +88,11 @@ internal static class GestureDesktopChecks
                     await Until(() => WindowsInput.GetForegroundWindow() == target.Window ||
                         (WindowsInput.SetForegroundWindow(target.Window) && WindowsInput.GetForegroundWindow() == target.Window),
                         "foreground activation");
+                    if (triggers)
+                    {
+                        await CheckTriggers(form, playback, log, triggerFixtures);
+                        return;
+                    }
                     if (concurrent)
                     {
                         await CheckConcurrency(form, playback, target, a, b, log);
@@ -165,6 +172,181 @@ internal static class GestureDesktopChecks
         try { Application.Run(form); }
         finally { Directory.Delete(directory, recursive: true); }
         if (failure != null) throw new InvalidOperationException("Desktop gesture checks failed.", failure);
+    }
+
+    private static MacroRecipe[] CreateTriggerFixtures()
+    {
+        MacroRecipe Binding(string name, MacroTrigger trigger, params MacroStep[] steps) =>
+            new() { Name = name, Trigger = trigger, Steps = steps.ToList(), Enabled = false, LockTarget = true };
+        MacroStep Wait(int milliseconds) => new() { Kind = ActionKind.Wait, Milliseconds = milliseconds };
+        MacroStep Hold(Keys key) => new() { Kind = ActionKind.KeyDown, Key = key };
+        MacroTrigger Shortcut(Modifiers modifiers = Modifiers.Ctrl) =>
+            new() { Kind = TriggerKind.Shortcut, Modifiers = modifiers, Key = Keys.F11 };
+        MacroTrigger Key(TriggerMode mode) => new() { Kind = TriggerKind.Key, Key = Keys.W, Mode = mode };
+        return
+        [
+            Binding("快捷键试跑", Shortcut(Modifiers.Ctrl | Modifiers.Shift), Wait(1000)),
+            Binding("快捷键甲", Shortcut(), Wait(1000)),
+            Binding("快捷键乙", Shortcut(), Wait(1000)),
+            Binding("单键按下", Key(TriggerMode.Press), Hold(Keys.E), Wait(700)),
+            Binding("单键按住", Key(TriggerMode.Hold), Hold(Keys.W), Hold(Keys.E), Wait(5000)),
+            Binding("单键切换", Key(TriggerMode.Toggle), Hold(Keys.E), Wait(5000)),
+            Binding("左键触发", new MacroTrigger { Kind = TriggerKind.MouseButton, Button = ClickButton.Left },
+                new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow, X = 100, Y = 100 }, Wait(100)),
+            Binding("可用快捷键冲突", Shortcut(Modifiers.Ctrl | Modifiers.Shift), Wait(1000)),
+        ];
+    }
+
+    private static async Task CheckTriggers(MainForm form, MacroRuntimeManager runtime, string log, MacroRecipe[] recipes)
+    {
+        var shortcut = recipes[0];
+        var firstConflict = recipes[1];
+        var secondConflict = recipes[2];
+        var press = recipes[3];
+        var hold = recipes[4];
+        var toggle = recipes[5];
+        var mouse = recipes[6];
+        var page = Field<MacroPage>(form, "macros");
+        var arm = Field<CheckBox>(page, "arm");
+        var presets = Field<ListBox>(page, "presets");
+        var menu = Field<ContextMenuStrip>(page, "presetMenu");
+        var router = Field<MacroTriggers>(form, "triggers");
+        var registered = Field<Dictionary<int, MacroRecipe>>(router, "shortcuts");
+        var history = Field<Queue<string>>(form, "history");
+        var outcomes = new List<(Guid Macro, string State)>();
+        runtime.Completed += (id, state, _) => outcomes.Add((id, state));
+
+        void Check(bool ok, string error)
+        {
+            if (!ok)
+                throw new InvalidOperationException(error);
+        }
+        void Change(MacroRecipe recipe)
+        {
+            var selected = presets.Items.OfType<MacroRecipe>().Single(item => item.Id == recipe.Id);
+            bool previous = selected.Enabled;
+            presets.SelectedItem = selected;
+            menu.Items[0].PerformClick();
+            bool enabled = presets.Items.OfType<MacroRecipe>().Single(item => item.Id == recipe.Id).Enabled;
+            Check(enabled != previous, "Toggle menu did not persist " + recipe.Name + " · " + Field<Label>(form, "status").Text);
+            if (enabled && recipe.Trigger!.Kind is TriggerKind.Key or TriggerKind.MouseButton)
+                Check(!router.HooksFailed, "Could not install Windows low-level hooks.");
+        }
+        void W(bool down) => router.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.Key, down, Keys.W));
+        void TapW() { W(true); W(false); }
+        void Left()
+        {
+            router.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, true));
+            router.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, false));
+        }
+        long[] Times(string prefix) => File.ReadAllLines(log)
+            .Where(entry => entry.StartsWith(prefix + " ", StringComparison.Ordinal))
+            .Select(entry => long.Parse(entry.Split(' ').Last())).ToArray();
+
+        arm.Checked = true;
+        TapW();
+        Check(runtime.RunningCount == 0 && registered.Count == 0, "Disabled shortcut or key was routed.");
+        Change(shortcut);
+        Check(registered.Values.Any(recipe => recipe.Id == shortcut.Id),
+            "The enabled shortcut could not register · " + Field<Label>(form, "status").Text);
+        int hotkeyId = registered.Single(entry => entry.Value.Id == shortcut.Id).Key;
+        Check(PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(hotkeyId), IntPtr.Zero),
+            "Could not dispatch the registered shortcut.");
+        await Until(() => runtime.FindRunId(shortcut.Id) != null, "enabled shortcut");
+        runtime.StopRun(shortcut.Id);
+        Change(shortcut);
+        Check(registered.Count == 0, "Disabling did not unregister the shortcut.");
+        Console.WriteLine("Master on: disabled shortcut/key had 0 starts, enabled shortcut started once, disabling cleared its registration.");
+
+        Change(press);
+        using (var testInput = new InputBroker())
+            Check(testInput.TapKeys(Guid.NewGuid(), 0, Keys.W), "Could not inject the keyboard loopback event.");
+        var drain = Stopwatch.StartNew();
+        await Until(() => Times("up W").Length == 1 && drain.ElapsedMilliseconds >= 750, "native injected key filter");
+        Check(runtime.RunningCount == 0 && outcomes.All(item => item.Macro != press.Id),
+            "The native keyboard hook accepted an injected W.");
+        int priorW = Times("up W").Length;
+
+        TapW();
+        await Until(() => Times("down E").Length == 1, "Press sent E");
+        Guid? first = runtime.FindRunId(press.Id);
+        TapW();
+        Check(first.HasValue && runtime.FindRunId(press.Id) == first && history.Any(line => line.Contains("已在运行")),
+            "Press restarted or did not log the duplicate.");
+        await Until(() => outcomes.Count(item => item.Macro == press.Id) == 1 && Times("up E").Length == 1,
+            "Press finished");
+        Console.WriteLine($"Press: 1 run, receiver E down/up {Times("down E")[0]}/{Times("up E")[0]} ms, repeated press logged.");
+
+        for (int i = 0; i < 20; i++)
+            TapW();
+        Check(runtime.RunningCount == 1, "Rapid key presses accumulated runs.");
+        await Until(() => runtime.RunningCount == 0 && outcomes.Count(item => item.Macro == press.Id) == 2 &&
+            Times("up E").Length == 2, "rapid presses drained");
+        Console.WriteLine("20 presses: peak 1 run, final 0 runs.");
+        Change(press);
+
+        Change(hold);
+        W(true);
+        await Until(() => Times("down W").Length == priorW + 1 && Times("down E").Length == 3, "Hold sent W and E");
+        W(false);
+        await Until(() => Times("up W").Length == priorW + 1 && Times("up E").Length == 3 && !runtime.IsRunning, "Hold released W and E");
+        Check(outcomes.Last() == (hold.Id, "cancelled") && !WindowsInput.IsDown(Keys.W) && !WindowsInput.IsDown(Keys.E),
+            "Hold release left keys down.");
+        Console.WriteLine($"Hold: W down/up {Times("down W")[priorW]}/{Times("up W")[priorW]} ms; E down/up {Times("down E")[2]}/{Times("up E")[2]} ms.");
+        Change(hold);
+
+        Change(toggle);
+        TapW();
+        Guid? toggleFirst = runtime.FindRunId(toggle.Id);
+        TapW();
+        Check(toggleFirst.HasValue && !runtime.IsRunning, "Second Toggle press did not stop the original run.");
+        TapW();
+        Guid? toggleThird = runtime.FindRunId(toggle.Id);
+        Check(toggleThird.HasValue && toggleThird != toggleFirst, "Third Toggle press did not start a new run.");
+        runtime.StopRun(toggle.Id);
+        Console.WriteLine("Toggle: start / stop / start, two different run IDs.");
+        Change(toggle);
+
+        Change(mouse);
+        Left(); // Route the physical classification at the hook boundary without sending a real user click.
+        await Until(() => outcomes.Count(item => item.Macro == mouse.Id) == 1 && Times("up Left").Length == 1,
+            "Mouse trigger sent its own click");
+        int count = outcomes.Count;
+        drain.Restart();
+        await Until(() => drain.ElapsedMilliseconds >= 750, "three native queue drains");
+        Check(outcomes.Count == count && runtime.RunningCount == 0 && Times("up Left").Length == 1,
+            "The real Windows hook retriggered from the macro's injected left click.");
+        Console.WriteLine($"Mouse: receiver left up {Times("up Left")[0]} ms, 1 run, 0 retriggers across three queue drains.");
+
+        Change(firstConflict);
+        Change(secondConflict);
+        string status = Field<Label>(form, "status").Text;
+        Check(status.Contains(firstConflict.Name) && status.Contains(secondConflict.Name) && status.Contains("Ctrl + F11"),
+            "Save conflict did not show both macro names.");
+        int registeredCount = registered.Count;
+        Check(registeredCount <= 1, "Both conflicting shortcuts were registered.");
+        Console.WriteLine($"Conflicting Ctrl+F11: 2 saved bindings, {registeredCount} registrations, warning names both macros.");
+
+        Change(firstConflict);
+        Change(secondConflict);
+        Change(shortcut);
+        Change(recipes[7]);
+        Check(registered.Count == 1 && registered.Values.Single().Id == shortcut.Id,
+            "A registerable duplicate did not keep the first enabled binding.");
+        Console.WriteLine("Conflicting Ctrl+Shift+F11: one registration, first enabled macro won.");
+        Change(recipes[7]);
+        Change(press);
+        hotkeyId = registered.Single().Key;
+        arm.Checked = false;
+        TapW();
+        Left();
+        Check(PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(hotkeyId), IntPtr.Zero),
+            "Could not deliver the disarmed shortcut message.");
+        drain.Restart();
+        await Until(() => drain.ElapsedMilliseconds >= 300, "master switch time");
+        Check(registered.Count == 0 && runtime.RunningCount == 0 && outcomes.Count == count,
+            "Master switch off accepted an input or left registrations.");
+        Console.WriteLine("Master off: 0 new runs, 0 registered per-macro shortcuts.");
     }
 
     private static async Task CheckLanes(MainForm form, MacroRuntimeManager runtime, InputTarget target, string log)
