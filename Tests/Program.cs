@@ -51,6 +51,8 @@ internal static class Program
             CommandChecks.CheckPrettyOutput();
             CheckEditorExecutionOrder();
             CheckTimelineDrop();
+            CheckTimelineLayout();
+            CheckTimelineInsertion();
             CheckSequenceEditing();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
@@ -71,6 +73,8 @@ internal static class Program
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")
                 RenderForm(args[1], compact: true);
+            else if (args.Length == 2 && args[0] == "--timeline")
+                RenderForm(args[1], timeline: true);
             else if (args.Length == 2 && args[0] is "--palette" or "--compact-palette")
                 RenderForm(args[1], compact: args[0] == "--compact-palette", openPalette: true);
             else if (args.Length is 2 or 3 && args[0] == "--control")
@@ -391,6 +395,136 @@ internal static class Program
 
     private static Task Write(NetworkStream network, byte[] bytes) => network.WriteAsync(bytes, 0, bytes.Length);
 
+    private static void CheckTimelineLayout()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var timelineType = typeof(MacroTimeline);
+        var boundsOf = timelineType.GetMethod("StepBounds", instance)!;
+        var rangeOf = timelineType.GetMethod("StepRange", instance)!;
+        using var timeline = new MacroTimeline { Width = 900, Height = 300 };
+        timeline.ShowSteps(
+            [Delay(1000), new MacroStep { Kind = ActionKind.Keys, Key = Keys.A, Hold = 100, Repeat = 1 }, Delay(500)],
+            -1, "ms");
+        var spans = Enumerable.Range(0, 3)
+            .Select(index => ((long Start, long End))rangeOf.Invoke(timeline, [index])!).ToArray();
+        Expect(spans.SequenceEqual(new[] { (0L, 1000L), (1000L, 1100L), (1100L, 1600L) }),
+            "Timeline ranges are not cumulative durations: " + string.Join(", ", spans));
+        var widths = Enumerable.Range(0, 3)
+            .Select(index => ((Rectangle)boundsOf.Invoke(timeline, [index])!).Width).ToArray();
+        Expect(widths.SequenceEqual([250, 72, 125]),
+            "Timeline block widths do not follow duration at 100%: " + string.Join(", ", widths));
+        var lefts = Enumerable.Range(0, 3)
+            .Select(index => ((Rectangle)boundsOf.Invoke(timeline, [index])!).Left).ToArray();
+        Expect(lefts[0] < lefts[1] && lefts[1] < lefts[2], "Timeline blocks are not laid out left to right.");
+        Console.WriteLine($"Timeline layout: widths {string.Join("/", widths)} at 100%");
+
+        timeline.ZoomPercent = 200;
+        var zoomed = Enumerable.Range(0, 3)
+            .Select(index => ((Rectangle)boundsOf.Invoke(timeline, [index])!).Width).ToArray();
+        Expect(zoomed.SequenceEqual([500, 72, 250]),
+            "Timeline blocks do not scale with zoom: " + string.Join(", ", zoomed));
+        Console.WriteLine("Timeline layout: zoom 200% doubles wide blocks, keeps the minimum width");
+        timeline.ZoomPercent = 100;
+
+        timeline.ShowSteps([Delay(100), Delay(100)], -1, "ms");
+        var stackedA = (Rectangle)boundsOf.Invoke(timeline, [0])!;
+        var stackedB = (Rectangle)boundsOf.Invoke(timeline, [1])!;
+        Expect(!stackedA.IsEmpty && !stackedB.IsEmpty && stackedA.Top != stackedB.Top,
+            "Two overlapping blocks shared one track row.");
+        timeline.ShowSteps([Delay(40), Delay(40), Delay(40), Delay(40)], -1, "ms");
+        Expect(((Rectangle)boundsOf.Invoke(timeline, [3])!).IsEmpty,
+            "A fourth overlapping block should overflow its track, not draw over the others.");
+        Console.WriteLine("Timeline layout: same-track blocks stack, excess blocks overflow");
+
+        var frames = new ClockSettings { Kind = ClockKind.Frames, Rate = 60 };
+        var clockWait = new MacroStep { Kind = ActionKind.Wait, Units = 12, Unit = TimeUnit.Clock };
+        Expect(clockWait.EstimateMs(frames) == 200, "12 frames at 60 Hz did not estimate 200 ms.");
+        Expect(clockWait.EstimateMs(null) == MacroStep.UnknownDuration,
+            "A clock duration without clock settings must be unknown.");
+        var clock = new MacroClock(frames, 0);
+        clock.Wait(12);
+        clock.Tick(200, null, false, DateTime.UtcNow.AddMilliseconds(200));
+        Expect(clock.Ready && clock.Position >= clock.Due,
+            "MacroClock did not consume the 12-unit wait that EstimateMs turned into 200 ms.");
+        timeline.ShowSteps([clockWait], -1, "ms", frames);
+        var clockRange = ((long Start, long End))rangeOf.Invoke(timeline, [0])!;
+        Expect(clockRange == (0L, 200L), "A clock-unit block did not use the clock conversion for its width.");
+        Console.WriteLine("Timeline layout: 12 frames @60Hz = 200 ms, matching MacroClock");
+
+        var group = new MacroStep
+        {
+            Kind = ActionKind.Parallel,
+            Lanes = new List<List<MacroStep>> { new() { Delay(100) }, new() { Delay(200), Delay(50) } },
+        };
+        Expect(group.EstimateMs(null) == 250, "A parallel group should estimate its longest lane.");
+        Expect(group.Description.EndsWith("250 ms", StringComparison.Ordinal),
+            "The parallel summary does not reuse EstimateMs: " + group.Description);
+        var uncertain = new MacroStep
+        {
+            Kind = ActionKind.Parallel,
+            Lanes = new List<List<MacroStep>> { new() { new MacroStep { Kind = ActionKind.Wait, Units = 5, Unit = TimeUnit.Clock } } },
+        };
+        Expect(uncertain.EstimateMs(null) == MacroStep.UnknownDuration && uncertain.Description.EndsWith("?", StringComparison.Ordinal),
+            "A parallel lane with an unknown clock duration must stay unknown: " + uncertain.Description);
+        Console.WriteLine("Timeline layout: parallel summary reuses EstimateMs");
+
+        var resized = new List<(int Index, long Ms)>();
+        timeline.ResizeRequested += (index, ms) => resized.Add((index, ms));
+        timeline.ShowSteps([Delay(1000)], -1, "ms");
+        var block = (Rectangle)boundsOf.Invoke(timeline, [0])!;
+        var down = timelineType.GetMethod("OnMouseDown", instance)!;
+        var mouseMove = timelineType.GetMethod("OnMouseMove", instance)!;
+        var up = timelineType.GetMethod("OnMouseUp", instance)!;
+        down.Invoke(timeline, [new MouseEventArgs(MouseButtons.Left, 1, block.Right - 2, block.Top + 4, 0)]);
+        mouseMove.Invoke(timeline, [new MouseEventArgs(MouseButtons.Left, 0, block.Right + 48, block.Top + 4, 0)]);
+        up.Invoke(timeline, [new MouseEventArgs(MouseButtons.Left, 1, block.Right + 48, block.Top + 4, 0)]);
+        Expect(resized.Count == 1 && resized[0].Index == 0 && Math.Abs(resized[0].Ms - 1200) <= 4,
+            "Dragging the right edge did not request the expected duration: " +
+            string.Join(", ", resized.Select(item => $"{item.Index}:{item.Ms}")));
+        Console.WriteLine($"Timeline layout: right-edge drag requests {resized[0].Ms} ms for a 1000 ms block");
+
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-resize-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            Expect(store.TrySave(MacroWorkspace.Create([new MacroRecipe { Name = "Resize", Steps = [Delay(1000)] }])),
+                "Could not seed the resize fixture.");
+            using var editor = new MacroPage(store);
+            var resizeStep = typeof(MacroPage).GetMethod("ResizeStep", instance)!;
+            var list = (List<MacroStep>)typeof(MacroPage).GetField("steps", instance)!.GetValue(editor)!;
+            var before = list[0];
+            resizeStep.Invoke(editor, [0, 400L]);
+            Expect(list.Count == 1 && !ReferenceEquals(list[0], before) && list[0].Duration == 400 && before.Duration == 1000,
+                "Resizing must replace the step object (undo snapshots are shallow) and leave the old value intact.");
+            Console.WriteLine("Timeline layout: resizing replaces the step for undo");
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void CheckTimelineInsertion()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var timelineType = typeof(MacroTimeline);
+        var insertionOf = timelineType.GetMethod("InsertionAtX", instance)!;
+        using var timeline = new MacroTimeline { Width = 900, Height = 300 };
+        int At(int x) => (int)insertionOf.Invoke(timeline, [x])!;
+        timeline.ShowSteps([Delay(1000), Delay(500), Delay(500)], -1, "ms");
+        Expect(At(105) == 0, "The left edge of the first block should insert at slot 0.");
+        Expect(At(235) == 1, "A drop just inside the second half of block 1 should insert after it.");
+        Expect(At(355) == 1, "A drop exactly on a boundary should choose the later slot.");
+        Expect(At(443) == 2, "A drop inside block 2 should insert at slot 2.");
+        Expect(At(900) == 3, "A drop beyond the content should append at the end.");
+        Expect(At(80) == 0, "A drop left of the gutter should insert at the start.");
+        Console.WriteLine("Timeline insertion: boundaries map by time, not by fixed cell");
+        timeline.ShowSteps([], -1, "ms");
+        Expect(At(400) == 0, "An empty timeline should always insert at slot 0.");
+    }
+
     private static void CheckTimelineDrop()
     {
         using var timeline = new MacroTimeline { Width = 750, Height = 280 };
@@ -401,11 +535,11 @@ internal static class Program
         timeline.MoveRequested += (from, to) => moved = (from, to);
         timeline.AddRequested += (kind, insertion) => added = (kind, insertion);
 
-        var tail = timeline.PointToScreen(new Point(455, 60));
+        var tail = timeline.PointToScreen(new Point(746, 60));
         drop.Invoke(timeline, [new DragEventArgs(new DataObject(0), 0, tail.X, tail.Y,
             DragDropEffects.Move, DragDropEffects.Move)]);
         Expect(moved == (0, 2), "Moving a card to the right did not account for the card being removed.");
-        var first = timeline.PointToScreen(new Point(115, 60));
+        var first = timeline.PointToScreen(new Point(110, 60));
         drop.Invoke(timeline, [new DragEventArgs(new DataObject(ActionKind.Launch), 0, first.X, first.Y,
             DragDropEffects.Copy, DragDropEffects.Copy)]);
         Expect(added == (ActionKind.Launch, 0), "Dropping a palette action did not preserve its type and insertion slot.");
@@ -578,7 +712,7 @@ internal static class Program
         return executed;
     }
 
-    private static void RenderForm(string output, bool compact = false, bool openPalette = false)
+    private static void RenderForm(string output, bool compact = false, bool openPalette = false, bool timeline = false)
     {
         string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-preview-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
@@ -612,12 +746,20 @@ internal static class Program
             };
             if (compact)
                 window.Size = window.MinimumSize;
+            if (timeline)
+                window.Size = new Size(1280, 820);
             window.Show();
             Application.DoEvents();
             const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
             var editor = (MacroPage)typeof(MainForm).GetField("macros", instance)!.GetValue(window)!;
-            typeof(MacroPage).GetMethod("Select", instance)!.Invoke(editor, [1]);
+            typeof(MacroPage).GetMethod("Select", instance)!.Invoke(editor, [timeline ? 0 : 1]);
             Application.DoEvents();
+            if (timeline)
+            {
+                var view = (RadioButton)typeof(MacroPage).GetField("timelineView", instance)!.GetValue(editor)!;
+                view.Checked = true;
+                Application.DoEvents();
+            }
             if (openPalette)
                 CheckPaletteLayout(editor, window);
             using var bitmap = new Bitmap(window.Width, window.Height);

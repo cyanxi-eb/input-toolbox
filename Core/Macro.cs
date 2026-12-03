@@ -56,6 +56,54 @@ internal sealed class MacroStep
 
     internal int Duration => Units == 0 ? Milliseconds : Units;
 
+    internal const long UnknownDuration = -1;
+
+    internal bool DurationUncertain => Kind is ActionKind.Launch or ActionKind.Ai;
+
+    internal long EstimateMs(ClockSettings? settings)
+    {
+        long Convert(long value)
+        {
+            if (value == 0)
+                return 0;
+            if (Unit != TimeUnit.Clock)
+                return value;
+            if (settings is null || settings.PerSecond <= 0)
+                return UnknownDuration;
+            return (long)Math.Round(value * 1000.0 / settings.PerSecond);
+        }
+
+        switch (Kind)
+        {
+            case ActionKind.Wait:
+            case ActionKind.Move:
+            case ActionKind.Drag:
+                return Convert(Duration);
+            case ActionKind.Keys:
+            case ActionKind.Click:
+                return Convert((long)Hold * Repeat + (long)Interval * (Repeat - 1));
+            case ActionKind.Parallel:
+                long longest = 0;
+                foreach (var lane in Lanes ?? [])
+                {
+                    long duration = 0;
+                    foreach (var step in lane)
+                    {
+                        if (step.Kind is ActionKind.LoopStart or ActionKind.LoopEnd)
+                            return UnknownDuration;
+                        long part = step.EstimateMs(settings);
+                        if (part < 0)
+                            return UnknownDuration;
+                        duration += part;
+                    }
+                    longest = Math.Max(longest, duration);
+                }
+                return longest;
+            default:
+                return 0;
+        }
+    }
+
     internal static readonly Keys[] PlaybackKeys =
     [
         ..Hotkey.AvailableKeys, Keys.Enter, Keys.Tab, Keys.Space, Keys.Back, Keys.Delete,
@@ -128,15 +176,12 @@ internal sealed class MacroStep
             long duration = 0;
             foreach (var step in lane)
             {
-                if ((step.Kind is ActionKind.LoopStart or ActionKind.LoopEnd or ActionKind.Text) ||
-                    (step.Unit == TimeUnit.Clock && (step.Duration > 0 || step.Hold > 0 || step.Interval > 0)))
+                if (step.Kind is ActionKind.LoopStart or ActionKind.LoopEnd)
                     return $"{Lanes!.Count} 轨 · 最长 ?";
-                duration += step.Kind switch
-                {
-                    ActionKind.Wait or ActionKind.Move or ActionKind.Drag => step.Duration,
-                    ActionKind.Keys or ActionKind.Click => (long)step.Hold * step.Repeat + (long)step.Interval * (step.Repeat - 1),
-                    _ => 0
-                };
+                long part = step.EstimateMs(null);
+                if (part < 0)
+                    return $"{Lanes!.Count} 轨 · 最长 ?";
+                duration += part;
             }
             longest = Math.Max(longest, duration);
         }

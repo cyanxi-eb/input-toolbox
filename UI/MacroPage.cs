@@ -343,6 +343,7 @@ internal sealed class MacroPage : UserControl
         timeline.EditRequested += EditSelectedStep;
         timeline.AddRequested += AddStep;
         timeline.MoveRequested += MoveStep;
+        timeline.ResizeRequested += ResizeStep;
         stepsView.SelectedIndexChanged += (_, _) =>
         {
             if (!loading && stepsView.SelectedIndices.Count == 1)
@@ -750,6 +751,68 @@ internal sealed class MacroPage : UserControl
         else
             steps.Insert(insertion, step);
         FinishEdit(insertion);
+    }
+
+    private void ResizeStep(int index, long milliseconds)
+    {
+        if (index < 0 || index >= steps.Count)
+            return;
+        var step = steps[index];
+        bool byClock = step.Unit == TimeUnit.Clock && clock is { PerSecond: > 0 };
+        long value = Math.Max(0, milliseconds);
+        if (byClock)
+            value = (long)Math.Round(value * clock!.PerSecond / 1000.0);
+        MacroStep? next = step.Kind switch
+        {
+            ActionKind.Wait => ResizedWait(step, value, byClock),
+            ActionKind.Move or ActionKind.Drag => ResizedMove(step, value, byClock),
+            ActionKind.Keys or ActionKind.Click => ResizedGesture(step, value, byClock),
+            _ => null,
+        };
+        if (next is null || next.EstimateMs(clock) == step.EstimateMs(clock))
+            return;
+        RememberSteps();
+        steps[index] = next;
+        FinishEdit(index);
+    }
+
+    private static MacroStep ResizedWait(MacroStep step, long value, bool byClock)
+    {
+        int size = (int)Math.Min(86_400_000, Math.Max(1, value));
+        return new MacroStep
+        {
+            Kind = ActionKind.Wait,
+            Unit = byClock ? TimeUnit.Clock : TimeUnit.Milliseconds,
+            Units = byClock ? size : 0,
+            Milliseconds = byClock ? 0 : size,
+        };
+    }
+
+    private static MacroStep ResizedMove(MacroStep step, long value, bool byClock)
+    {
+        int size = (int)Math.Min(86_400_000, Math.Max(0, value));
+        return new MacroStep
+        {
+            Kind = step.Kind,
+            X = step.X, Y = step.Y, FromX = step.FromX, FromY = step.FromY, Coordinate = step.Coordinate,
+            Unit = byClock ? TimeUnit.Clock : TimeUnit.Milliseconds,
+            Units = byClock ? size : 0,
+            Milliseconds = byClock ? 0 : size,
+        };
+    }
+
+    private static MacroStep ResizedGesture(MacroStep step, long value, bool byClock)
+    {
+        long interval = (long)step.Interval * Math.Max(0, step.Repeat - 1);
+        long hold = Math.Min(86_400_000, Math.Max(0, value - interval));
+        return new MacroStep
+        {
+            Kind = step.Kind,
+            Key = step.Key, Modifiers = step.Modifiers, Button = step.Button,
+            X = step.X, Y = step.Y, Coordinate = step.Coordinate,
+            Repeat = step.Repeat, Interval = step.Interval, Hold = (int)hold,
+            Unit = byClock ? TimeUnit.Clock : TimeUnit.Milliseconds,
+        };
     }
 
     private void MoveStep(int index, int destination)

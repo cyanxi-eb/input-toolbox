@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 
 namespace KeyboardTyper;
@@ -8,23 +9,42 @@ namespace KeyboardTyper;
 internal sealed class MacroTimeline : UserControl
 {
     private const int Gutter = 105;
-    private const int Cell = 116;
     private const int Lane = 44;
     private const int Header = 28;
+    private const int MinBlock = 72;
+    private const int ResizeHandle = 6;
+    private const int MaxRows = 3;
+    private const double BasePixelsPerMs = 0.25;
     private static readonly string[] LaneNames = ["键盘", "鼠标", "应用", "AI", "控制"];
     private static readonly Color[] TrackColors =
     [
         Color.FromArgb(225, 237, 255), Color.FromArgb(223, 246, 241), Color.FromArgb(250, 234, 213),
         Color.FromArgb(239, 230, 253), Color.FromArgb(230, 235, 244),
     ];
+    private static readonly long[] TickSteps = [100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000,
+        30000, 60000, 120000, 300000, 600000, 1800000];
+
     private IReadOnlyList<MacroStep> steps = Array.Empty<MacroStep>();
-    private string[] offsets = [];
-    private readonly HScrollBar scroll = new() { Dock = DockStyle.Bottom, SmallChange = 1, AccessibleName = "滚动时间轴" };
+    private ClockSettings? settings;
+    private long[] starts = [];
+    private long[] lengths = [];
+    private int[] rows = [];
+    private readonly int[] rowCounts = new int[LaneNames.Length];
+    private readonly int[] overflow = new int[LaneNames.Length];
+    private long totalMs;
+    private int contentPx;
+    private int zoomPercent = 100;
+    private readonly HScrollBar scroll = new() { Dock = DockStyle.Bottom, SmallChange = 24, AccessibleName = "滚动时间轴" };
     private Point? dragOrigin;
     private int selected = -1;
     private int playing = -1;
     private int insert = -1;
     private long lastDragScroll;
+    private bool resizing;
+    private int resizeIndex = -1;
+    private int resizeOriginX;
+    private long resizeOriginal;
+    private long resizeMs;
 
     internal MacroTimeline()
     {
@@ -43,37 +63,35 @@ internal sealed class MacroTimeline : UserControl
     internal event Action<int>? EditRequested;
     internal event Action<ActionKind, int>? AddRequested;
     internal event Action<int, int>? MoveRequested;
+    internal event Action<int, long>? ResizeRequested;
 
-    private int Columns => Math.Max(1, (Width - Gutter) / Cell);
+    internal double PixelsPerMs => BasePixelsPerMs * zoomPercent / 100.0;
+
+    internal int ZoomPercent
+    {
+        get => zoomPercent;
+        set
+        {
+            int next = value <= 50 ? 50 : value >= 200 ? 200 : 100;
+            if (next == zoomPercent)
+                return;
+            zoomPercent = next;
+            Rebuild();
+            UpdateScroll();
+            Invalidate();
+        }
+    }
 
     internal void ShowSteps(IReadOnlyList<MacroStep> items, int index, string timingUnit, ClockSettings? settings = null)
     {
         steps = items;
         selected = index;
-        offsets = new string[steps.Count];
-        long milliseconds = 0, units = 0;
-        for (int i = 0; i < steps.Count; i++)
-        {
-            offsets[i] = timingUnit == "ms" ? $"{milliseconds + units} ms" :
-                milliseconds == 0 ? $"{units} {timingUnit}" :
-                units == 0 ? $"{milliseconds} ms" :
-                settings?.Kind == ClockKind.CounterFile ? $"{milliseconds} ms + {units} ticks" :
-                $"{milliseconds + units * 1000.0 / (settings?.PerSecond ?? 1000):0.##} ms";
-            if (steps[i].Kind == ActionKind.Wait)
-            {
-                if (steps[i].Unit == TimeUnit.Clock) units += steps[i].Duration;
-                else milliseconds += steps[i].Duration;
-            }
-        }
+        this.settings = settings;
+        Rebuild();
         UpdateScroll();
-        if (selected >= 0 && selected < scroll.Value)
-            scroll.Value = selected;
-        if (selected >= scroll.Value + Columns)
-            scroll.Value = Math.Min(MaxScroll, selected - Columns + 1);
+        Reveal(index);
         Invalidate();
     }
-
-    private int MaxScroll => Math.Max(0, steps.Count - Columns + 1);
 
     internal void SetPlaying(int step)
     {
@@ -83,12 +101,76 @@ internal sealed class MacroTimeline : UserControl
         Invalidate();
     }
 
+    private void Rebuild()
+    {
+        int count = steps.Count;
+        starts = new long[count];
+        lengths = new long[count];
+        rows = new int[count];
+        Array.Clear(rowCounts, 0, rowCounts.Length);
+        Array.Clear(overflow, 0, overflow.Length);
+        var taken = new List<(double Left, double Right)>[LaneNames.Length * MaxRows];
+        for (int i = 0; i < taken.Length; i++)
+            taken[i] = [];
+        long cursor = 0;
+        contentPx = 0;
+        for (int i = 0; i < count; i++)
+        {
+            long estimate = steps[i].EstimateMs(settings);
+            lengths[i] = Math.Max(0, estimate);
+            starts[i] = cursor;
+            cursor += lengths[i];
+            int track = Track(steps[i].Kind);
+            double left = starts[i] * PixelsPerMs;
+            double width = Math.Max(MinBlock, lengths[i] * PixelsPerMs);
+            contentPx = Math.Max(contentPx, (int)Math.Ceiling(left + width));
+            rows[i] = -1;
+            for (int row = 0; row < MaxRows; row++)
+            {
+                var spans = taken[track * MaxRows + row];
+                bool fits = true;
+                foreach (var (spanLeft, spanRight) in spans)
+                    if (left < spanRight && spanLeft < left + width)
+                    {
+                        fits = false;
+                        break;
+                    }
+                if (!fits)
+                    continue;
+                spans.Add((left, left + width));
+                rows[i] = row;
+                rowCounts[track] = Math.Max(rowCounts[track], row + 1);
+                break;
+            }
+            if (rows[i] < 0)
+                overflow[track]++;
+        }
+        totalMs = cursor;
+    }
+
+    private int ContentWidth => Gutter + contentPx + 24;
+    private int MaxScroll => Math.Max(0, ContentWidth - Math.Max(Gutter + 24, Width));
+
     private void UpdateScroll()
     {
-        scroll.LargeChange = Columns;
-        scroll.Maximum = Math.Max(Columns - 1, steps.Count);
-        scroll.Value = Math.Min(scroll.Value, MaxScroll);
+        int viewport = Math.Max(Gutter + 24, Width);
+        scroll.LargeChange = Math.Max(1, viewport - Gutter);
+        scroll.Maximum = MaxScroll + scroll.LargeChange - 1;
+        scroll.Value = Math.Min(Math.Max(0, scroll.Value), MaxScroll);
         scroll.Enabled = MaxScroll > 0;
+    }
+
+    private void Reveal(int index)
+    {
+        if (index < 0 || index >= steps.Count)
+            return;
+        int startPx = (int)Math.Round(starts[index] * PixelsPerMs);
+        int width = Math.Max(MinBlock, (int)Math.Round(lengths[index] * PixelsPerMs));
+        int view = Math.Max(1, Width - Gutter - 8);
+        if (startPx < scroll.Value)
+            scroll.Value = Math.Max(0, startPx);
+        else if (startPx + width > scroll.Value + view)
+            scroll.Value = Math.Min(MaxScroll, startPx + width - view);
     }
 
     protected override void OnResize(EventArgs e)
@@ -98,51 +180,51 @@ internal sealed class MacroTimeline : UserControl
             UpdateScroll();
     }
 
-    protected override void OnPaint(PaintEventArgs e)
+    internal Rectangle StepBounds(int index)
     {
-        base.OnPaint(e);
-        var g = e.Graphics;
-        using var lines = new Pen(Theme.Border);
-        using var marker = new Pen(Theme.Accent, 2);
-        using var active = new Pen(Color.FromArgb(20, 113, 92), 2);
-        using var bold = new Font(Font, FontStyle.Bold);
-        TextRenderer.DrawText(g, "累计等待 →", Font, new Point(10, 7), Theme.Muted);
-        for (int i = 0; i < LaneNames.Length; i++)
-        {
-            int top = Header + i * Lane;
-            using var fill = new SolidBrush(i % 2 == 0 ? Color.White : Theme.Background);
-            g.FillRectangle(fill, 0, top, Width, Lane);
-            TextRenderer.DrawText(g, LaneNames[i], bold, new Point(13, top + 12), Theme.Muted);
-            g.DrawLine(lines, 0, top, Width, top);
-        }
-        int start = scroll.Value;
-        int end = start + Columns + 1;
-        for (int i = start; i < end; i++)
-        {
-            int left = Gutter + Cell * (i - start);
-            g.DrawLine(lines, left, Header, left, Height);
-            if (i >= steps.Count)
-                continue;
-            TextRenderer.DrawText(g, $"{i + 1} · {offsets[i]}", Font,
-                new Rectangle(left + 6, 5, Cell - 8, Header - 5), Theme.Muted,
-                TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-            var step = steps[i];
-            var bounds = StepBounds(i);
-            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Color.Gainsboro : TrackColors[Track(step.Kind)]);
-            g.FillRectangle(fill, bounds);
-            if (i == selected)
-                g.DrawRectangle(marker, bounds);
-            if (i == playing)
-                g.DrawLine(active, bounds.Left, bounds.Bottom - 3, bounds.Right, bounds.Bottom - 3);
-            bounds.Inflate(-6, 0);
-            TextRenderer.DrawText(g, step.TypeName, bold, bounds, Theme.Text,
-                TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        }
-        if (insert >= start && insert < end)
-            g.DrawLine(marker, Gutter + Cell * (insert - start), Header - 3, Gutter + Cell * (insert - start), Height);
+        if (index < 0 || index >= steps.Count || rows[index] < 0)
+            return Rectangle.Empty;
+        int track = Track(steps[index].Kind);
+        int rowsHere = Math.Max(1, rowCounts[track]);
+        int height = Math.Max(8, (Lane - 8) / rowsHere);
+        int top = Header + track * Lane + 4 + rows[index] * height;
+        int left = Gutter + (int)Math.Round(starts[index] * PixelsPerMs) - scroll.Value;
+        int width = Math.Max(MinBlock, (int)Math.Round(lengths[index] * PixelsPerMs));
+        return new Rectangle(left, top, width, Math.Max(8, height - 2));
+    }
+
+    internal (long Start, long End) StepRange(int index) =>
+        index >= 0 && index < steps.Count ? (starts[index], starts[index] + lengths[index]) : (0, 0);
+
+    internal int InsertionAtX(int x)
+    {
         if (steps.Count == 0)
-            TextRenderer.DrawText(g, "把动作拖到轨道上，或点击动作菜单添加。", Font,
-                new Point(Gutter + 14, Header + Lane * 2 + 12), Theme.Muted);
+            return 0;
+        double time = (x - Gutter + scroll.Value) / PixelsPerMs;
+        double best = double.MaxValue;
+        int index = steps.Count;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            double start = starts[i];
+            double end = starts[i] + lengths[i];
+            if (Math.Abs(start - time) <= best)
+            {
+                best = Math.Abs(start - time);
+                index = i;
+            }
+            if (Math.Abs(end - time) <= best)
+            {
+                best = Math.Abs(end - time);
+                index = i + 1;
+            }
+        }
+        return Math.Min(steps.Count, Math.Max(0, index));
+    }
+
+    private int InsertX(int index)
+    {
+        long at = index >= steps.Count ? totalMs : starts[Math.Max(0, index)];
+        return Gutter + (int)Math.Round(at * PixelsPerMs) - scroll.Value;
     }
 
     private static int Track(ActionKind kind) => kind switch
@@ -154,14 +236,133 @@ internal sealed class MacroTimeline : UserControl
         _ => 4,
     };
 
-    private Rectangle StepBounds(int index) =>
-        new(Gutter + Cell * (index - scroll.Value) + 5, Header + Track(steps[index].Kind) * Lane + 5, Cell - 10, Lane - 10);
+    private static bool Resizable(MacroStep step) =>
+        step.Kind is ActionKind.Wait or ActionKind.Move or ActionKind.Drag or ActionKind.Keys or ActionKind.Click;
 
     private int At(Point point)
     {
-        int index = scroll.Value + (point.X - Gutter) / Cell;
-        return index >= 0 && index < steps.Count && StepBounds(index).Contains(point) ? index : -1;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            Rectangle bounds = StepBounds(i);
+            if (!bounds.IsEmpty && bounds.Contains(point))
+                return i;
+        }
+        return -1;
     }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        using var lines = new Pen(Theme.Border);
+        using var marker = new Pen(Theme.Accent, 2);
+        using var active = new Pen(Color.FromArgb(20, 113, 92), 2);
+        using var bold = new Font(Font, FontStyle.Bold);
+        using var grip = new Pen(Color.FromArgb(80, 0, 0, 0));
+        TextRenderer.DrawText(g, "时间 →", Font, new Point(10, 7), Theme.Muted);
+        for (int i = 0; i < LaneNames.Length; i++)
+        {
+            int top = Header + i * Lane;
+            using var fill = new SolidBrush(i % 2 == 0 ? Color.White : Theme.Background);
+            g.FillRectangle(fill, 0, top, Width, Lane);
+            TextRenderer.DrawText(g, LaneNames[i], bold, new Point(13, top + 12), Theme.Muted);
+            g.DrawLine(lines, 0, top, Width, top);
+        }
+        DrawTicks(g, lines);
+        TextRenderer.DrawText(g, $"缩放 {zoomPercent}% · Ctrl+滚轮", Font,
+            new Rectangle(Math.Max(Gutter, Width - 200), 5, 190, Header - 5), Theme.Muted,
+            TextFormatFlags.Right | TextFormatFlags.NoPrefix);
+        for (int i = 0; i < steps.Count; i++)
+        {
+            Rectangle bounds = StepBounds(i);
+            if (bounds.IsEmpty)
+                continue;
+            var step = steps[i];
+            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Color.Gainsboro : TrackColors[Track(step.Kind)]);
+            g.FillRectangle(fill, bounds);
+            if (Resizable(step))
+                g.DrawLine(grip, bounds.Right - 2, bounds.Top + 4, bounds.Right - 2, bounds.Bottom - 4);
+            if (i == selected)
+                g.DrawRectangle(marker, bounds);
+            if (i == playing)
+                g.DrawLine(active, bounds.Left, bounds.Bottom - 3, bounds.Right, bounds.Bottom - 3);
+            if (bounds.Height >= 15)
+            {
+                Rectangle text = bounds;
+                text.Inflate(-6, 0);
+                TextRenderer.DrawText(g, BlockLabel(i), bold, text, Theme.Text,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            }
+        }
+        for (int track = 0; track < LaneNames.Length; track++)
+            if (overflow[track] > 0)
+                TextRenderer.DrawText(g, $"+{overflow[track]}", bold,
+                    new Rectangle(Width - 34, Header + track * Lane + 12, 28, 20), Theme.Muted,
+                    TextFormatFlags.Right | TextFormatFlags.NoPrefix);
+        if (resizing && resizeIndex >= 0 && resizeIndex < steps.Count)
+        {
+            Rectangle bounds = StepBounds(resizeIndex);
+            if (!bounds.IsEmpty)
+            {
+                int width = Math.Max(MinBlock, (int)Math.Round(resizeMs * PixelsPerMs));
+                using var dash = new Pen(Theme.Accent, 2) { DashStyle = DashStyle.Dash };
+                g.DrawRectangle(dash, bounds.Left, bounds.Top, width, bounds.Height);
+                TextRenderer.DrawText(g, $"{resizeMs} ms", bold,
+                    new Rectangle(bounds.Left + width + 6, bounds.Top, 100, bounds.Height), Theme.Accent,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+            }
+        }
+        if (insert >= 0)
+        {
+            int x = InsertX(insert);
+            g.DrawLine(marker, x, Header - 3, x, Height);
+        }
+        if (steps.Count == 0)
+            TextRenderer.DrawText(g, "把动作拖到轨道上，或点击动作菜单添加。", Font,
+                new Point(Gutter + 14, Header + Lane * 2 + 12), Theme.Muted);
+    }
+
+    private void DrawTicks(Graphics g, Pen lines)
+    {
+        long interval = TickInterval();
+        double pixels = interval * PixelsPerMs;
+        for (long at = (long)(Math.Floor(scroll.Value / pixels) * interval); ; at += interval)
+        {
+            int x = Gutter + (int)Math.Round(at * PixelsPerMs) - scroll.Value;
+            if (x > Width)
+                break;
+            if (x < Gutter)
+                continue;
+            g.DrawLine(lines, x, Header, x, Height);
+            TextRenderer.DrawText(g, FormatTime(at), Font, new Rectangle(x + 4, 5, 70, Header - 6), Theme.Muted,
+                TextFormatFlags.NoPrefix);
+        }
+    }
+
+    private long TickInterval()
+    {
+        foreach (long step in TickSteps)
+            if (step * PixelsPerMs >= 64)
+                return step;
+        return TickSteps[TickSteps.Length - 1];
+    }
+
+    private string BlockLabel(int index)
+    {
+        var step = steps[index];
+        long estimate = step.EstimateMs(settings);
+        string timing = estimate < 0 || step.DurationUncertain ? "?" : FormatDuration(lengths[index]);
+        return step.Kind == ActionKind.Parallel
+            ? $"{index + 1}. {step.TypeName} · {step.Description}"
+            : $"{index + 1}. {step.TypeName} · {timing}";
+    }
+
+    private static string FormatDuration(long milliseconds) => milliseconds <= 0 ? "0" :
+        milliseconds < 1000 ? $"{milliseconds} ms" : $"{milliseconds / 1000.0:0.##} s";
+
+    private static string FormatTime(long milliseconds) => milliseconds == 0 ? "0" :
+        milliseconds % 1000 == 0 ? $"{milliseconds / 1000}s" :
+        milliseconds < 1000 ? $"{milliseconds}ms" : $"{milliseconds / 1000.0:0.##}s";
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
@@ -171,6 +372,17 @@ internal sealed class MacroTimeline : UserControl
             return;
         Focus();
         Selected?.Invoke(index);
+        Rectangle bounds = StepBounds(index);
+        if (Resizable(steps[index]) && e.X >= bounds.Right - ResizeHandle)
+        {
+            resizing = true;
+            resizeIndex = index;
+            resizeOriginal = lengths[index];
+            resizeMs = lengths[index];
+            resizeOriginX = e.X;
+            dragOrigin = null;
+            return;
+        }
         if (e.Clicks == 2)
             EditRequested?.Invoke(index);
         else
@@ -180,6 +392,16 @@ internal sealed class MacroTimeline : UserControl
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (resizing)
+        {
+            long delta = (long)Math.Round((e.X - resizeOriginX) / PixelsPerMs);
+            resizeMs = Math.Min(86_400_000, Math.Max(0, resizeOriginal + delta));
+            Invalidate();
+            return;
+        }
+        int hover = At(e.Location);
+        Cursor = hover >= 0 && Resizable(steps[hover]) && e.X >= StepBounds(hover).Right - ResizeHandle
+            ? Cursors.SizeWE : Cursors.Default;
         if (dragOrigin is Point origin && e.Button == MouseButtons.Left &&
             Math.Abs(e.X - origin.X) + Math.Abs(e.Y - origin.Y) >= 8 && selected >= 0)
         {
@@ -191,7 +413,28 @@ internal sealed class MacroTimeline : UserControl
     protected override void OnMouseUp(MouseEventArgs e)
     {
         dragOrigin = null;
+        if (resizing)
+        {
+            int index = resizeIndex;
+            long value = resizeMs;
+            resizing = false;
+            resizeIndex = -1;
+            Invalidate();
+            if (index >= 0 && value != resizeOriginal)
+                ResizeRequested?.Invoke(index, value);
+        }
         base.OnMouseUp(e);
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if ((ModifierKeys & Keys.Control) != 0)
+        {
+            ZoomPercent = zoomPercent switch { 50 => 100, 100 => 200, _ => 50 };
+            return;
+        }
+        scroll.Value = Math.Min(MaxScroll, Math.Max(0, scroll.Value - Math.Sign(e.Delta) * 60));
     }
 
     protected override void OnDragOver(DragEventArgs e)
@@ -215,7 +458,8 @@ internal sealed class MacroTimeline : UserControl
         {
             int x = PointToClient(new Point(e.X, e.Y)).X;
             int direction = x >= Width - 28 ? 1 : x < Gutter ? -1 : 0;
-            scroll.Value = Math.Min(MaxScroll, Math.Max(0, scroll.Value + direction));
+            if (direction != 0)
+                scroll.Value = Math.Min(MaxScroll, Math.Max(0, scroll.Value + direction * 40));
             lastDragScroll = Environment.TickCount;
         }
         insert = e.Effect == DragDropEffects.None ? -1 : Insertion(e);
@@ -229,8 +473,7 @@ internal sealed class MacroTimeline : UserControl
         base.OnDragLeave(e);
     }
 
-    private int Insertion(DragEventArgs e) => Math.Min(steps.Count,
-        scroll.Value + Math.Max(0, (PointToClient(new Point(e.X, e.Y)).X - Gutter + Cell / 2) / Cell));
+    private int Insertion(DragEventArgs e) => InsertionAtX(PointToClient(new Point(e.X, e.Y)).X);
 
     protected override void OnDragDrop(DragEventArgs e)
     {
