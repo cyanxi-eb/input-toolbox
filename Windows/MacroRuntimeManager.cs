@@ -8,7 +8,6 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
-using Timer = System.Windows.Forms.Timer;
 
 namespace KeyboardTyper;
 
@@ -17,11 +16,13 @@ internal sealed class MacroRuntimeManager : IDisposable
     internal const int MaxConcurrentRuns = 8;
     private const int FocusTimeout = 800;
     private const int ReleaseTimeout = 3000;
-    private readonly Timer timer = new() { Interval = 12 };
+    private readonly object gate = new();
+    private readonly MacroScheduler? scheduler;
+    private InputBroker.InputBatch? activeBatch;
+    private readonly List<(Guid RunId, Action<bool> Report)> pendingReports = [];
     private readonly List<MacroRun> runs = [];
     private readonly ConcurrentDictionary<Guid, string> watchedOwners = new();
     private readonly InputBroker broker;
-    private readonly bool autoStart;
     private readonly Desktop desktop;
     private readonly Func<long>? milliseconds;
     private bool ticking, disposed;
@@ -30,20 +31,42 @@ internal sealed class MacroRuntimeManager : IDisposable
         Func<long>? milliseconds = null)
     {
         this.broker = broker ?? new InputBroker();
-        this.autoStart = autoStart;
         this.desktop = desktop ?? new Desktop();
         this.milliseconds = milliseconds;
         this.broker.HoldExpired += OnHoldExpired;
-        timer.Tick += (_, _) => TickAll();
+        if (autoStart)
+        {
+            scheduler = new MacroScheduler(() => IsRunning ? 1 : -1);
+            scheduler.Tick += TickAll;
+            scheduler.Start();
+        }
     }
 
     internal event Action<string>? StatusChanged;
     internal event Action<string>? Finished;
     internal event Action<Guid, string, string>? Completed;
     internal event Action<Guid, int, string>? ProgressChanged;
-    internal int RunningCount => runs.Count;
+    internal event Action<string>? DriftCorrected;
+    internal ISynchronizeInvoke? Sync { get; set; }
+    internal bool SchedulerJoined => scheduler?.Joined ?? true;
+
+    private void Raise(Action callback)
+    {
+        var sync = Sync;
+        if (sync is null || !sync.InvokeRequired)
+            callback();
+        else
+        {
+            try { sync.BeginInvoke(callback, Array.Empty<object>()); }
+            catch (InvalidOperationException)
+            {
+                // The UI handle may be destroyed during app shutdown.
+            }
+        }
+    }
+    internal int RunningCount { get { lock (gate) return runs.Count; } }
     internal bool IsRunning => RunningCount != 0;
-    internal IReadOnlyList<Guid> RunningMacroIds => runs.Select(run => run.Id).ToArray();
+    internal IReadOnlyList<Guid> RunningMacroIds { get { lock (gate) return runs.Select(run => run.Id).ToArray(); } }
 
     private void OnHoldExpired(Guid owner, string message) => watchedOwners.TryUpdate(owner, message, "");
 
@@ -59,6 +82,18 @@ internal sealed class MacroRuntimeManager : IDisposable
     }
 
     internal string? Start(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus, bool requireLock = false)
+    {
+        string? Admit()
+        {
+            lock (gate)
+                return StartLocked(target, toolbox, triggerKey, macro, pinFocus, requireLock);
+        }
+
+        try { return scheduler is null ? Admit() : scheduler.Invoke(Admit); }
+        catch (ObjectDisposedException) { return Reject("宏引擎已关闭。"); }
+    }
+
+    private string? StartLocked(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus, bool requireLock)
     {
         if (disposed)
             return Reject("宏引擎已关闭。");
@@ -96,9 +131,8 @@ internal sealed class MacroRuntimeManager : IDisposable
             startsWithInput, requireLock || macro.LockTarget || pinFocus, milliseconds);
         AddLane(run, run.Root);
         runs.Add(run);
-        StatusChanged?.Invoke($"正在运行 {macro.Name} · Ctrl+Alt+Q 急停或按住 Esc");
-        if (autoStart && IsRunning)
-            timer.Start();
+        Raise(() => StatusChanged?.Invoke($"正在运行 {macro.Name} · Ctrl+Alt+Q 急停或按住 Esc"));
+        scheduler?.Wake();
         return null;
     }
 
@@ -145,7 +179,7 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     private string Reject(string message)
     {
-        StatusChanged?.Invoke(message);
+        Raise(() => StatusChanged?.Invoke(message));
         return message;
     }
 
@@ -157,35 +191,52 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     internal void TickAll()
     {
-        if (ticking || disposed)
-            return;
-        ticking = true;
-        try
+        lock (gate)
         {
-            if (desktop.IsDown(Keys.Escape))
-            {
-                StopAll();
+            if (ticking || disposed || !IsRunning)
                 return;
-            }
-
-            foreach (var run in runs.ToArray())
+            ticking = true;
+            try
             {
-                if (!runs.Contains(run))
-                    continue;
-                try
+                if (desktop.IsDown(Keys.Escape))
                 {
-                    Advance(run);
+                    StopAll();
+                    return;
                 }
-                catch (Exception)
+
+                using (var batch = broker.Batch())
                 {
-                    Stop(run, broker.TakeFault() ?? "宏内部错误。");
+                    activeBatch = batch;
+                    foreach (var run in runs.ToArray())
+                    {
+                        if (!runs.Contains(run))
+                            continue;
+                        batch.RunId = run.RunId;
+                        try { Advance(run); }
+                        catch (Exception) { Stop(run, broker.TakeFault() ?? "宏内部错误。"); }
+                    }
                 }
+                FinishBatch();
+            }
+            finally
+            {
+                activeBatch = null;
+                pendingReports.Clear();
+                ticking = false;
             }
         }
-        finally
-        {
-            ticking = false;
-        }
+    }
+
+    private void FinishBatch()
+    {
+        var failedRuns = activeBatch!.FailedRuns;
+        activeBatch = null;
+        foreach (var (runId, report) in pendingReports)
+            report(failedRuns.Contains(runId));
+
+        foreach (var run in runs.ToArray())
+            if (failedRuns.Contains(run.RunId))
+                Stop(run, "注入被系统拒绝。");
     }
 
     private void AddLane(MacroRun current, MacroLane lane)
@@ -205,7 +256,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     private void Advance(MacroRun current)
     {
         long now = current.Elapsed();
-        long? sample = current.Counter?.Poll(now);
+        long? sample = current.Counter?.Latest;
         if (sample.HasValue)
             current.CounterSample = sample;
         foreach (var lane in current.Lanes.ToArray())
@@ -241,8 +292,9 @@ internal sealed class MacroRuntimeManager : IDisposable
             lane.LastReportedStep = lane.Cursor.Index;
             lane.NextReport = now + 250;
             string clock = lane.Clock.Ready ? $"{lane.Clock.Position:0.##} {current.Timing.Unit}" : "等待外部时钟";
-            ProgressChanged?.Invoke(current.Id, lane.Cursor.Index,
-                $"第 {Math.Min(lane.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步 · {clock}");
+            int index = lane.Cursor.Index;
+            Raise(() => ProgressChanged?.Invoke(current.Id, index,
+                $"第 {Math.Min(index + 1, current.StepCount)} / {current.StepCount} 步 · {clock}"));
             if (!runs.Contains(current))
                 return;
         }
@@ -377,7 +429,8 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
         lane.Cursor.Advance();
         lane.GestureDue = 0;
-        lane.Segment = lane.Iteration = 0;
+        lane.Segment = 0;
+        lane.ScheduleIndex = 0;
         lane.Offset = 0;
         lane.StepText = null;
         if (lane.Cursor.Done && !lane.WaitScheduled)
@@ -544,6 +597,23 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     private bool TapOrHold(MacroRun current, MacroLane lane, MacroStep step, Point point)
     {
+        double position = lane.Position(step, current.Elapsed());
+        double period = lane.Delay(step, step.Interval) + lane.Delay(step, step.Hold);
+        if (!lane.PendingRelease)
+        {
+            if (lane.ScheduleIndex == 0)
+                lane.ScheduleOrigin = position;
+            else if (period > 0 && position - lane.GestureDue >= 2 * period)
+            {
+                lane.ScheduleIndex = Math.Min(step.Repeat - 1, (long)((position - lane.ScheduleOrigin) / period));
+                long now = current.Elapsed();
+                if (current.LastDriftReport == null || now - current.LastDriftReport.Value >= 1000)
+                {
+                    current.LastDriftReport = now;
+                    Raise(() => DriftCorrected?.Invoke($"{current.Name} · DriftCorrect 跳过已错过的重复动作。"));
+                }
+            }
+        }
         if (lane.PendingRelease)
         {
             if (!broker.ReleaseOwner(lane.GestureOwner))
@@ -574,9 +644,9 @@ internal sealed class MacroRuntimeManager : IDisposable
             current.Target = WindowsInput.TargetFromPoint(point);
             current.Locked = current.Target.Window != IntPtr.Zero && !desktop.IsDesktopSwitcher(current.Target.Window);
         }
-        if (++lane.Iteration >= step.Repeat)
+        if (++lane.ScheduleIndex >= step.Repeat)
             return true;
-        lane.GestureDue = lane.Position(step, current.Elapsed()) + lane.Delay(step, step.Interval);
+        lane.GestureDue = lane.ScheduleOrigin + lane.ScheduleIndex * period;
         return false;
     }
 
@@ -686,29 +756,39 @@ internal sealed class MacroRuntimeManager : IDisposable
             CompleteLane(current, lane);
     }
 
-    internal Guid? FindRunId(Guid macroId) => runs.Find(run => run.Id == macroId)?.RunId;
+    internal Guid? FindRunId(Guid macroId)
+    {
+        lock (gate) return runs.Find(run => run.Id == macroId)?.RunId;
+    }
 
     internal bool StopRun(Guid macroId, Guid? runId = null)
     {
-        var current = runs.Find(run => run.Id == macroId && (runId == null || run.RunId == runId));
-        if (current == null)
-            return false;
-        Stop(current, "已取消。", "cancelled");
-        return true;
+        lock (gate)
+        {
+            var current = runs.Find(run => run.Id == macroId && (runId == null || run.RunId == runId));
+            if (current == null)
+                return false;
+            Stop(current, "已取消。", "cancelled");
+            return true;
+        }
     }
 
     internal void StopAll()
     {
-        foreach (var run in runs.ToArray())
-            Stop(run, "已取消。", "cancelled");
+        lock (gate)
+            foreach (var run in runs.ToArray())
+                Stop(run, "已取消。", "cancelled");
     }
 
     internal string EmergencyStop()
     {
-        StopAll();
-        bool released = broker.ReleaseAll();
-        string? fault = broker.TakeFault();
-        return released ? "已急停。" : fault ?? "无法释放全部输入。";
+        lock (gate)
+        {
+            StopAll();
+            bool released = broker.ReleaseAll();
+            string? fault = broker.TakeFault();
+            return released ? "已急停。" : fault ?? "无法释放全部输入。";
+        }
     }
 
     internal void Cancel() => StopAll();
@@ -717,11 +797,14 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         if (!runs.Remove(current))
             return;
-        if (!IsRunning)
-            timer.Stop();
+        Guid priorRun = activeBatch?.RunId ?? Guid.Empty;
+        if (activeBatch != null)
+            activeBatch.RunId = current.RunId;
         bool released = true;
         foreach (var lane in current.Lanes)
             released &= ReleaseLane(lane);
+        if (activeBatch != null)
+            activeBatch.RunId = priorRun;
         string? fault = broker.TakeFault();
         try
         {
@@ -736,29 +819,41 @@ internal sealed class MacroRuntimeManager : IDisposable
             message = fault ?? "无法释放全部输入。";
             state = "failed";
         }
-        StatusChanged?.Invoke(message);
-        Completed?.Invoke(current.Id, state, message);
-        Finished?.Invoke($"{current.Name} · 第 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
+        string summary = $"{current.Name} · 第 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
             $" · 已处理 {current.Root.Cursor.Completed} 次 · {current.Elapsed() / 1000.0:0.0} 秒" +
             (current.ForegroundChanges == 0 ? "" : $" · 切换前台 {current.ForegroundChanges} 次") +
-            $" · 最大延迟 {Math.Max(current.MaxLate, current.Lanes.Max(lane => lane.MaxLate)):0.##} {current.Timing.Unit} · {message}");
+            $" · 最大延迟 {Math.Max(current.MaxLate, current.Lanes.Max(lane => lane.MaxLate)):0.##} {current.Timing.Unit}";
+        void Report(bool batchFailed)
+        {
+            string finalMessage = batchFailed ? "注入被系统拒绝。" : message;
+            string finalState = batchFailed ? "failed" : state;
+            Raise(() =>
+            {
+                StatusChanged?.Invoke(finalMessage);
+                Completed?.Invoke(current.Id, finalState, finalMessage);
+                Finished?.Invoke($"{summary} · {finalMessage}");
+            });
+        }
+
+        if (activeBatch != null)
+            pendingReports.Add((current.RunId, Report));
+        else
+            Report(false);
     }
 
     public void Dispose()
     {
-        if (disposed)
-            return;
-        disposed = true;
-        timer.Stop();
-        try
+        lock (gate)
         {
+            if (disposed)
+                return;
+            disposed = true;
             StopAll();
         }
-        finally
-        {
-            broker.HoldExpired -= OnHoldExpired;
-            broker.Dispose();
-            timer.Dispose();
-        }
+
+        // Joining outside the runtime lock lets the worker finish an in-flight wake.
+        scheduler?.Dispose();
+        broker.HoldExpired -= OnHoldExpired;
+        broker.Dispose();
     }
 }

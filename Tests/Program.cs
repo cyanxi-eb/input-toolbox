@@ -32,6 +32,11 @@ internal static class Program
                 GestureDesktopChecks.Receive(args[1]);
                 return 0;
             }
+            if (args.Length == 1 && args[0] == "--precision-idle")
+            {
+                PrecisionChecks.CheckIdle();
+                return 0;
+            }
             CheckLoops();
             CheckClocks();
             CheckLibraryAndCode();
@@ -50,11 +55,12 @@ internal static class Program
             SchedulerChecks.Run();
             LaneChecks.Run();
             TriggerChecks.Run();
+            PrecisionChecks.Run();
             if (args.Length == 1 && args[0] == "--desktop")
                 DesktopChecks.Run();
-            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or "--desktop-triggers")
+            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or "--desktop-triggers" or "--desktop-precision")
                 GestureDesktopChecks.Run(concurrent: args[0] == "--desktop-concurrent", lanes: args[0] == "--desktop-lanes",
-                    triggers: args[0] == "--desktop-triggers");
+                    triggers: args[0] == "--desktop-triggers", precision: args[0] == "--desktop-precision");
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")

@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Threading.Tasks;
+using System.Threading;
 
 namespace KeyboardTyper;
 
@@ -101,26 +101,37 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
     }
 }
 
-internal sealed class CounterFile(string path)
+internal sealed class CounterFile : IDisposable
 {
-    private Task<long?>? reading;
-    private long nextRead;
+    private readonly string path;
+    private readonly Timer timer;
+    private object? latest;
+    private int reading;
 
-    internal long? Poll(long now)
+    internal CounterFile(string path)
     {
-        if (reading is { IsCompleted: true })
-        {
-            long? result = reading.GetAwaiter().GetResult();
-            reading = null;
-            return result;
-        }
-        if (reading is null && now >= nextRead)
-        {
-            nextRead = now + 20;
-            reading = Task.Run(ReadCount);
-        }
-        return null;
+        this.path = path;
+        timer = new Timer(_ => Poll(), null, 0, 250);
     }
+
+    internal long? Latest => Volatile.Read(ref latest) is long count ? count : null;
+
+    private void Poll()
+    {
+        if (Interlocked.Exchange(ref reading, 1) == 1)
+            return;
+        try
+        {
+            if (ReadCount() is long value)
+                Volatile.Write(ref latest, value);
+        }
+        finally
+        {
+            Volatile.Write(ref reading, 0);
+        }
+    }
+
+    public void Dispose() => timer.Dispose();
 
     private long? ReadCount()
     {

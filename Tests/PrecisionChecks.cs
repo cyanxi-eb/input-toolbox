@@ -1,0 +1,214 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Linq;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace KeyboardTyper.Checks;
+
+internal static class PrecisionChecks
+{
+    private sealed class Desktop : MacroRuntimeManager.Desktop
+    {
+        internal static readonly InputTarget Target = new(new IntPtr(700), uint.MaxValue);
+        internal override InputTarget TargetFromWindow(IntPtr window) => new(window, Target.Process);
+        internal override IntPtr ForegroundWindow() => Target.Window;
+        internal override IntPtr FocusedControl(InputTarget target) => Target.Window;
+        internal override bool IsDesktopSwitcher(IntPtr window) => false;
+        internal override bool IsOnScreen(Point point) => true;
+        internal override bool IsDown(Keys key) => false;
+    }
+
+    internal static void Run()
+    {
+        CheckLifecycle();
+        CheckGrid();
+        CheckBatch();
+        CheckWatchdogDuringBatch();
+        CheckTriggerQueue();
+        Console.WriteLine("M2-4 scheduler lifecycle, absolute grid, native batch recovery, concurrent bindings and short Hold passed.");
+    }
+
+    internal static void CheckIdle()
+    {
+        using var runtime = new MacroRuntimeManager();
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        using var timeout = new ManualResetEventSlim();
+        var wall = System.Diagnostics.Stopwatch.StartNew();
+        TimeSpan start = process.TotalProcessorTime;
+        timeout.Wait(60000);
+        double elapsed = wall.Elapsed.TotalSeconds;
+        double cpu = (process.TotalProcessorTime - start).TotalSeconds;
+        runtime.Dispose();
+        Console.WriteLine($"Idle scheduler: {cpu:0.000}s CPU / {elapsed:0.000}s, {100 * cpu / elapsed:0.00}% of one core.");
+        Check(cpu / elapsed < 0.01 && runtime.SchedulerJoined, "Idle scheduler consumed CPU or failed to join.");
+    }
+
+    private static void CheckLifecycle()
+    {
+        using var ticked = new ManualResetEventSlim();
+        using var idleDelay = new ManualResetEventSlim();
+        int ticks = 0;
+        bool work = false;
+        var scheduler = new MacroScheduler(() => Volatile.Read(ref work) ? 1 : -1);
+        scheduler.Tick += () => { Interlocked.Increment(ref ticks); ticked.Set(); };
+        scheduler.Start();
+        Check(!ticked.Wait(100) && Volatile.Read(ref ticks) == 0, "Idle scheduler ticked.");
+        Volatile.Write(ref work, true);
+        scheduler.Wake();
+        Check(ticked.Wait(1000), "Scheduler did not wake.");
+        scheduler.Dispose();
+        int stopped = Volatile.Read(ref ticks);
+        idleDelay.Wait(30);
+        Check(scheduler.Joined && Volatile.Read(ref ticks) == stopped, "Disposed scheduler kept ticking.");
+    }
+
+    private static void CheckGrid()
+    {
+        long now = 0;
+        var clicks = new List<long>();
+        using var runtime = new MacroRuntimeManager(new InputBroker(click: (_, _) => { clicks.Add(now); return true; }),
+            autoStart: false, desktop: new Desktop(), milliseconds: () => now);
+        var recipe = Recipe("grid", new MacroStep { Kind = ActionKind.Click, X = 10, Y = 10, Repeat = 100, Interval = 200 });
+        Start(runtime, recipe);
+        for (int i = 0; i < 100; i++)
+        {
+            now = i * 200;
+            runtime.TickAll();
+        }
+        Check(clicks.SequenceEqual(Enumerable.Range(0, 100).Select(i => i * 200L)) && !runtime.IsRunning,
+            "Repeat grid accumulated error.");
+
+        clicks.Clear();
+        now = 20000;
+        int corrections = 0;
+        runtime.DriftCorrected += _ => corrections++;
+        Start(runtime, recipe);
+        runtime.TickAll();
+        now += 600;
+        runtime.TickAll();
+        runtime.TickAll();
+        Check(clicks.SequenceEqual(new[] { 20000L, 20600L }) && corrections == 1, "Late slots were replayed.");
+        now += 200;
+        runtime.TickAll();
+        Check(clicks.Last() == 20800, "Catch-up changed the grid origin.");
+        runtime.StopAll();
+    }
+
+    private static void CheckBatch()
+    {
+        var calls = new List<WindowsInput.Input[]>();
+        bool partial = false;
+        using var broker = new InputBroker(sendBatch: inputs =>
+        {
+            calls.Add(inputs);
+            if (partial && inputs.Length > 1)
+            {
+                partial = false;
+                return 1;
+            }
+            return inputs.Length;
+        });
+        using (broker.Batch())
+        {
+            for (int i = 0; i < 5; i++)
+                broker.MoveTo(new Point(10 + i, 10));
+            Check(calls.Count == 0, "An input bypassed the open batch.");
+        }
+        Check(calls.Count == 1 && calls[0].Length == 5, "Five same-tick actions did not share a native call.");
+
+        using var runtime = new MacroRuntimeManager(broker, autoStart: false, desktop: new Desktop());
+        var a = Recipe("A", Down(Keys.W), Wait());
+        var b = Recipe("B", Down(Keys.E), Wait());
+        var unrelated = Recipe("Unrelated", Wait());
+        var states = new List<(Guid, string)>();
+        runtime.Completed += (id, state, _) => states.Add((id, state));
+        Start(runtime, a);
+        Start(runtime, b);
+        Start(runtime, unrelated);
+        partial = true;
+        runtime.TickAll();
+        Check(states.Contains((a.Id, "failed")) && states.Contains((b.Id, "failed")) &&
+            runtime.RunningMacroIds.SequenceEqual(new[] { unrelated.Id }), "Partial send stopped the wrong runs.");
+        Check(!broker.HoldsKey(Keys.W) && !broker.HoldsKey(Keys.E), "Partial send left ownership behind.");
+        Check(calls.Skip(1).Select(batch => batch.Length).SequenceEqual(new[] { 2, 1 }) &&
+            calls.Last()[0].Data.Keyboard.VirtualKey == (ushort)Keys.W &&
+            (calls.Last()[0].Data.Keyboard.Flags & 2) != 0, "Partial send did not release its accepted key prefix.");
+    }
+
+    private static void CheckWatchdogDuringBatch()
+    {
+        long now = 0;
+        using var released = new ManualResetEventSlim();
+        using var broker = new InputBroker(milliseconds: () => Interlocked.Read(ref now), sendBatch: inputs =>
+        {
+            if (inputs.Length == 1 && (inputs[0].Data.Keyboard.Flags & 2) != 0)
+                released.Set();
+            return inputs.Length;
+        });
+        Check(broker.PressKey(Guid.NewGuid(), Keys.W), "Watchdog fixture could not hold a key.");
+        using (broker.Batch())
+        {
+            Interlocked.Exchange(ref now, 15001);
+            var watchdog = new Thread(broker.InspectHolds) { IsBackground = true };
+            watchdog.Start();
+            Check(released.Wait(1000) && watchdog.Join(1000), "An open batch blocked the watchdog's physical release.");
+        }
+        Check(!broker.HoldsKey(Keys.W), "Watchdog left an expired owner.");
+    }
+
+    private static void CheckTriggerQueue()
+    {
+        int starts = 0, stops = 0;
+        Guid? current = null;
+        using var router = new MacroTriggers(IntPtr.Zero, () => true, (_, _) => { starts++; current = Guid.NewGuid(); },
+            _ => { }, _ => current, (_, _) => { stops++; current = null; return true; }, installHooks: false);
+        var recipe = Recipe("hold", Wait());
+        recipe.Trigger = new MacroTrigger { Kind = TriggerKind.Key, Key = Keys.W, Mode = TriggerMode.Hold };
+        var down = new TriggerHooks.TriggerEvent(TriggerKind.Key, true, Keys.W);
+        var up = new TriggerHooks.TriggerEvent(TriggerKind.Key, false, Keys.W);
+        router.Configure([recipe], enabled: true);
+        TriggerHooks.DispatchBatch([down, up], router.HandleInput);
+        Check(starts == 0 && stops == 0 && current == null, "Short Hold produced an empty run.");
+
+        recipe.Trigger.Mode = TriggerMode.Press;
+        router.Configure([recipe], enabled: true);
+        TriggerHooks.DispatchBatch([down, up], router.HandleInput);
+        Check(starts == 1 && stops == 0, "Short Press was dropped.");
+        current = null;
+        recipe.Trigger.Mode = TriggerMode.Hold;
+        Exception? failure = null;
+        var writer = new Thread(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 1000; i++)
+                    router.Configure([recipe], (i & 1) == 0);
+            }
+            catch (Exception error) { failure = error; }
+        }) { IsBackground = true };
+        writer.Start();
+        for (int i = 0; i < 50_000; i++)
+        {
+            _ = router.IsBound(down);
+            router.HandleInput(down);
+            router.HandleInput(up);
+        }
+        Check(writer.Join(3000) && failure == null, "Concurrent routing/configuration failed or blocked.");
+    }
+
+    private static MacroRecipe Recipe(string name, params MacroStep[] steps) =>
+        new() { Name = name, Steps = steps.ToList() };
+    private static MacroStep Down(Keys key) => new() { Kind = ActionKind.KeyDown, Key = key };
+    private static MacroStep Wait() => new() { Kind = ActionKind.Wait, Milliseconds = 5000 };
+
+    private static void Start(MacroRuntimeManager runtime, MacroRecipe recipe) =>
+        Check(runtime.Start(Desktop.Target, IntPtr.Zero, Keys.None, recipe, false) == null, "Fixture start failed.");
+
+    private static void Check(bool ok, string message)
+    {
+        if (!ok)
+            throw new InvalidOperationException(message);
+    }
+}

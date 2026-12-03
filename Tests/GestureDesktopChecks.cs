@@ -26,7 +26,9 @@ internal static class GestureDesktopChecks
         var field = new TextBox { Multiline = true, Dock = DockStyle.Fill, ImeMode = ImeMode.Disable };
         form.Controls.Add(field);
         var clock = Stopwatch.StartNew();
-        void Record(string value) => File.AppendAllText(log, $"{value} {clock.ElapsedMilliseconds}{Environment.NewLine}");
+        using var stream = new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
+        using var writer = new StreamWriter(stream) { AutoFlush = true };
+        void Record(string value) => writer.WriteLine($"{value} {clock.ElapsedMilliseconds}");
         field.KeyDown += (_, e) => Record("down " + e.KeyCode);
         field.KeyUp += (_, e) => Record("up " + e.KeyCode);
         field.MouseUp += (_, e) => Record("up " + e.Button);
@@ -38,13 +40,13 @@ internal static class GestureDesktopChecks
                 activation.Stop();
         };
         form.Shown += (_, _) => { form.Activate(); field.Focus(); Record("ready"); activation.Start(); };
-        using var limit = new Timer { Interval = 45000 };
+        using var limit = new Timer { Interval = 120000 };
         limit.Tick += (_, _) => form.Close();
         limit.Start();
         Application.Run(form);
     }
 
-    internal static void Run(bool concurrent = false, bool lanes = false, bool triggers = false)
+    internal static void Run(bool concurrent = false, bool lanes = false, bool triggers = false, bool precision = false)
     {
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
@@ -67,7 +69,7 @@ internal static class GestureDesktopChecks
         if ((concurrent || triggers) &&
             !library.TrySave(MacroWorkspace.Create(triggers ? triggerFixtures.ToList() : [a, b])))
             throw new InvalidOperationException("Could not save desktop fixtures.");
-        using var form = new MainForm(watchDesktop: concurrent || triggers, library: library);
+        using var form = new MainForm(watchDesktop: concurrent || triggers || precision, library: library);
         var playback = (MacroRuntimeManager)typeof(MainForm).GetField("runtime", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(form)!;
         string state = "", message = "";
         playback.Completed += (_, result, report) => { state = result; message = report; };
@@ -83,11 +85,16 @@ internal static class GestureDesktopChecks
                 try
                 {
                     AllowSetForegroundWindow((uint)receiver.Id);
-                    await Until(() => { receiver.Refresh(); return File.Exists(log) && receiver.MainWindowHandle != IntPtr.Zero; }, "receiver startup");
+                    await Until(() => { receiver.Refresh(); return File.Exists(log) && ReadTrace(log).Length != 0 && receiver.MainWindowHandle != IntPtr.Zero; }, "receiver startup");
                     var target = WindowsInput.TargetFromWindow(receiver.MainWindowHandle);
                     await Until(() => WindowsInput.GetForegroundWindow() == target.Window ||
                         (WindowsInput.SetForegroundWindow(target.Window) && WindowsInput.GetForegroundWindow() == target.Window),
                         "foreground activation");
+                    if (precision)
+                    {
+                        await CheckPrecision(form, playback, target, log);
+                        return;
+                    }
                     if (triggers)
                     {
                         await CheckTriggers(form, playback, log, triggerFixtures);
@@ -113,7 +120,7 @@ internal static class GestureDesktopChecks
                         if (state != "succeeded") throw new InvalidOperationException(message);
                         await Task.Delay(60);
                     }
-                    long[] Times(string prefix) => File.ReadAllLines(log).Where(line => line.StartsWith(prefix + " "))
+                    long[] Times(string prefix) => ReadTrace(log).Where(line => line.StartsWith(prefix + " "))
                         .Select(line => long.Parse(line.Split(' ').Last())).ToArray();
                     var key = new MacroStep { Kind = ActionKind.Keys, Key = Keys.W, Hold = 1200 };
                     var click = new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow,
@@ -172,6 +179,107 @@ internal static class GestureDesktopChecks
         try { Application.Run(form); }
         finally { Directory.Delete(directory, recursive: true); }
         if (failure != null) throw new InvalidOperationException("Desktop gesture checks failed.", failure);
+    }
+
+    private static async Task CheckPrecision(MainForm form, MacroRuntimeManager runtime, InputTarget target, string log)
+    {
+        string? state = null, failure = null;
+        runtime.Completed += (_, result, message) => { state = result; if (result == "failed") failure = message; };
+        MacroStep Click(int repeat = 1) => new() { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow,
+            X = 100, Y = 100, Repeat = repeat, Interval = 200 };
+        MacroStep Key(ActionKind kind, int hold = 0) => new() { Kind = kind, Key = Keys.W, Hold = hold };
+        MacroStep Wait(int milliseconds) => new() { Kind = ActionKind.Wait, Milliseconds = milliseconds };
+        MacroRecipe Recipe(string name, params MacroStep[] steps) =>
+            new() { Name = name, Steps = steps.ToList(), LockTarget = true };
+        double slowestStart = 0;
+        void Start(MacroRecipe macro)
+        {
+            var requestTime = Stopwatch.StartNew();
+            if (runtime.Start(target, IntPtr.Zero, Keys.None, macro, false) is string error)
+                throw new InvalidOperationException(error);
+            slowestStart = Math.Max(slowestStart, requestTime.Elapsed.TotalMilliseconds);
+        }
+        long[] Times(string prefix) => ReadTrace(log)
+            .Where(line => line.StartsWith(prefix + " ", StringComparison.Ordinal))
+            .Select(line => long.Parse(line.Split(' ').Last())).ToArray();
+        void Require(bool ok, string message)
+        {
+            if (!ok)
+                throw new InvalidOperationException(failure ?? message);
+        }
+
+        var page = Field<MacroPage>(form, "macros");
+        var scratch = Recipe("quick paste fixture", new MacroStep { Kind = ActionKind.Text, Text = "z" });
+        typeof(MacroPage).GetProperty("Scratch", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .GetSetMethod(true)!.Invoke(page, [scratch]);
+        int quickId = Field<int>(Field<object>(form, "quickShortcut"), "id");
+        long quickCalls = WindowsInput.SendInputCalls;
+        Require(!page.TriggersArmed && quickId != 0 &&
+            PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(quickId), IntPtr.Zero),
+            "Quick paste was gated by the master switch.");
+        await Until(() => state == "succeeded" && WindowsInput.SendInputCalls > quickCalls, "quick paste with master switch off");
+        Console.WriteLine("Ctrl+Alt+F8 registration and quick paste passed with the trigger master switch off.");
+
+        using var self = Process.GetCurrentProcess();
+        TimeSpan cpuBefore = self.TotalProcessorTime;
+        var clock = Stopwatch.StartNew();
+        for (int i = 0; i < 3; i++)
+            Start(Recipe("concurrent wait " + i, Wait(60000)));
+        Start(Recipe("60-second click", Click(300), Wait(200)));
+        Require(runtime.RunningCount == 4, "Could not start four concurrent macros.");
+        await Until(() => !runtime.IsRunning, "60-second precision run", timeout: 68000);
+        double elapsed = clock.Elapsed.TotalSeconds;
+        double cpu = (self.TotalProcessorTime - cpuBefore).TotalSeconds;
+        long[] clicks = Times("up Left");
+        Console.WriteLine($"Precision repeat: {clicks.Length} clicks in {elapsed:0.000}s; first-to-last {clicks.Last() - clicks.First()} ms.");
+        Console.WriteLine($"Four concurrent macros: {cpu:0.000}s CPU / {elapsed:0.000}s, {100 * cpu / elapsed:0.00}% of one core.");
+        Require(clicks.Length is >= 299 and <= 301 && elapsed >= 59.95 && cpu / elapsed < 0.15,
+            "Click count or four-macro CPU outside target.");
+
+        Start(Recipe("10-second hold", Key(ActionKind.Keys, hold: 10000)));
+        await Until(() => Times("up W").Length == 1, "10-second hold release", timeout: 12000);
+        long held = Times("up W")[0] - Times("down W")[0];
+        Console.WriteLine($"10-second hold measured {held} ms at the receiver.");
+        Require(Math.Abs(held - 10000) <= 20, "10-second hold missed tolerance.");
+
+        long calls = WindowsInput.SendInputCalls;
+        Start(Recipe("parallel clicks", new MacroStep { Kind = ActionKind.Parallel,
+            Lanes = [[Key(ActionKind.KeyDown), Wait(1200)], [Click(5)]] }));
+        await Until(() => Times("up W").Length == 2 && Times("up Left").Length >= clicks.Length + 5, "parallel batch");
+        calls = WindowsInput.SendInputCalls - calls;
+        long[] combined = Times("up Left").Skip(clicks.Length).ToArray();
+        long down = Times("down W")[1], up = Times("up W")[1];
+        Console.WriteLine($"Parallel W + five clicks: {calls} SendInput calls, W {down}-{up} ms, clicks {combined.First()}-{combined.Last()} ms.");
+        Require(calls <= 12 && combined.Length == 5 && combined.First() >= down && combined.Last() < up,
+            "Parallel ownership or native batch count outside target.");
+
+        using var testInput = new InputBroker();
+        Guid escOwner = Guid.NewGuid();
+        foreach (bool emergencyShortcut in new[] { true, false })
+        {
+            Start(Recipe("emergency stop", Key(ActionKind.KeyDown), Wait(5000)));
+            await Until(() => WindowsInput.IsDown(Keys.W), "W held before urgent stop");
+            clock.Restart();
+            if (emergencyShortcut)
+                Require(Field<bool>(form, "emergencyRegistered") &&
+                    PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(5), IntPtr.Zero), "Emergency shortcut registration failed.");
+            else
+                Require(testInput.PressKey(escOwner, Keys.Escape), "Could not deliver Esc to the test receiver.");
+            await Until(() => !WindowsInput.IsDown(Keys.W) && !runtime.IsRunning, "urgent release");
+            long stopElapsed = clock.ElapsedMilliseconds;
+            testInput.ReleaseOwner(escOwner);
+            Console.WriteLine($"{(emergencyShortcut ? "Ctrl+Alt+Q" : "Esc")} released W in {stopElapsed} ms.");
+            Require(stopElapsed <= 200 && state == "cancelled", "Urgent stop missed tolerance.");
+        }
+
+        Start(Recipe("close", Key(ActionKind.KeyDown), Wait(5000)));
+        await Until(() => WindowsInput.IsDown(Keys.W), "input held before close");
+        clock.Restart();
+        form.Close();
+        long close = clock.ElapsedMilliseconds;
+        Require(runtime.SchedulerJoined && !WindowsInput.IsDown(Keys.W) && close <= 2000,
+            "Close did not join the scheduler or release W.");
+        Console.WriteLine($"Close released W and joined MacroScheduler in {close} ms. Slowest foreground start request: {slowestStart:0.00} ms.");
     }
 
     private static MacroRecipe[] CreateTriggerFixtures()
@@ -239,7 +347,7 @@ internal static class GestureDesktopChecks
             router.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, true));
             router.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, false));
         }
-        long[] Times(string prefix) => File.ReadAllLines(log)
+        long[] Times(string prefix) => ReadTrace(log)
             .Where(entry => entry.StartsWith(prefix + " ", StringComparison.Ordinal))
             .Select(entry => long.Parse(entry.Split(' ').Last())).ToArray();
 
@@ -368,8 +476,8 @@ internal static class GestureDesktopChecks
             if (runtime.Start(target, IntPtr.Zero, Keys.None, macro, pinFocus: false) is string message)
                 throw new InvalidOperationException(message);
         }
-        int previousEvents = File.ReadAllLines(log).Length;
-        long[] Times(string prefix) => File.ReadAllLines(log).Skip(previousEvents)
+        int previousEvents = ReadTrace(log).Length;
+        long[] Times(string prefix) => ReadTrace(log).Skip(previousEvents)
             .Where(line => line.StartsWith(prefix + " ", StringComparison.Ordinal))
             .Select(line => long.Parse(line.Split(' ').Last())).ToArray();
 
@@ -466,7 +574,7 @@ internal static class GestureDesktopChecks
             string? error = runtime.Start(target, IntPtr.Zero, Keys.None, macro, pinFocus: false);
             if (error != null) throw new InvalidOperationException(error);
         }
-        int Count(string prefix) => File.ReadAllLines(log).Count(line => line.StartsWith(prefix + " ", StringComparison.Ordinal));
+        int Count(string prefix) => ReadTrace(log).Count(line => line.StartsWith(prefix + " ", StringComparison.Ordinal));
 
         using var testInput = new InputBroker();
         Guid owner = Guid.NewGuid();
@@ -546,7 +654,7 @@ internal static class GestureDesktopChecks
         try
         {
             AllowSetForegroundWindow((uint)second.Id);
-            await Until(() => { second.Refresh(); return File.Exists(secondLog) && second.MainWindowHandle != IntPtr.Zero; },
+            await Until(() => { second.Refresh(); return File.Exists(secondLog) && ReadTrace(secondLog).Length != 0 && second.MainWindowHandle != IntPtr.Zero; },
                 "second receiver");
             var nextTarget = WindowsInput.TargetFromWindow(second.MainWindowHandle);
             await Until(() => WindowsInput.GetForegroundWindow() == nextTarget.Window ||
@@ -564,6 +672,16 @@ internal static class GestureDesktopChecks
             Console.WriteLine("Two windows: the run locked to the old foreground stopped, the other ran, and closing released E.");
         }
         finally { second.CloseMainWindow(); second.WaitForExit(2000); }
+    }
+
+    private static string[] ReadTrace(string log)
+    {
+        using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var reader = new StreamReader(stream);
+        string text = reader.ReadToEnd();
+        int lastNewline = text.LastIndexOf('\n');
+        return lastNewline < 0 ? [] : text.Substring(0, lastNewline)
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
     }
 
     private static async Task Until(Func<bool> ready, string condition, int timeout = 6000)

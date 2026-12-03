@@ -81,11 +81,11 @@ internal static class WindowsInput
         }
 
         int inputSize = Marshal.SizeOf<Input>();
-        uint sent = SendInput((uint)events.Length, events, inputSize);
+        uint sent = CallSendInput((uint)events.Length, events, inputSize);
         if (sent != events.Length)
             LastError = Marshal.GetLastWin32Error();
         if ((sent & 1) != 0)
-            SendInput(1, new[] { events[sent] }, inputSize);
+            CallSendInput(1, new[] { events[sent] }, inputSize);
 
         offset += (int)sent / 2;
         return sent == events.Length;
@@ -130,14 +130,36 @@ internal static class WindowsInput
 
     internal static bool SendInputs(Input[] events, Action<int>? recover = null)
     {
-        int sent = (int)SendInput((uint)events.Length, events, Marshal.SizeOf<Input>());
+        int sent = SendInputCount(events);
         if (sent == events.Length)
             return true;
-        int error = Marshal.GetLastWin32Error();
+        int error = LastError;
         recover?.Invoke(sent);
         LastError = error;
         return false;
     }
+
+    private static long sendInputCalls;
+    internal static long SendInputCalls => System.Threading.Interlocked.Read(ref sendInputCalls);
+
+    private static uint CallSendInput(uint count, Input[] inputs, int inputSize)
+    {
+        System.Threading.Interlocked.Increment(ref sendInputCalls);
+        return SendInput(count, inputs, inputSize);
+    }
+
+    internal static int SendInputCount(Input[] inputs)
+    {
+        int sent = (int)CallSendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
+        if (sent != inputs.Length)
+            LastError = Marshal.GetLastWin32Error();
+        return sent;
+    }
+
+    internal static Input KeyInput(Keys key, bool down) => Input.ForKey(key, down ? 0 : KeyUpFlag);
+    internal static Input ButtonInput(ClickButton button, bool down) =>
+        Input.ForMouse(down ? ButtonFlag(button) : ButtonFlag(button) << 1);
+    internal static Input WheelInput(int delta) => Input.ForMouse(0x0800, data: unchecked((uint)delta));
 
     [ThreadStatic] internal static int LastError;
 
@@ -175,7 +197,7 @@ internal static class WindowsInput
         return result;
     }
 
-    private static Input AbsoluteMove(Point point)
+    internal static Input AbsoluteMove(Point point)
     {
         Rectangle desktop = SystemInformation.VirtualScreen;
         int x = (int)((point.X - desktop.Left + 0.5) * 65536 / desktop.Width);
@@ -183,7 +205,7 @@ internal static class WindowsInput
         return Input.ForMouse(0x0001 | 0x4000 | 0x8000, x, y);
     }
 
-    private static uint ButtonFlag(ClickButton button) => button switch
+    internal static uint ButtonFlag(ClickButton button) => button switch
     {
         ClickButton.Left => 0x0002,
         ClickButton.Right => 0x0008,

@@ -129,7 +129,9 @@ internal sealed class MainForm : Form
         macros.WorkspaceChanged += ConfigureTriggers;
         macros.LogRequested += ShowHistory;
         macros.PreflightRequested += PreflightMacro;
+        runtime.Sync = this;
         runtime.StatusChanged += SetStatus;
+        runtime.DriftCorrected += Record;
         runtime.ProgressChanged += macros.SetProgress;
         runtime.Finished += Record;
         runtime.Completed += CompleteProgramMacro;
@@ -154,6 +156,7 @@ internal sealed class MainForm : Form
                     (macro, key) => Start(macro, key, previous: false), Record,
                     runtime.FindRunId, (macroId, runId) => runtime.StopRun(macroId, runId));
                 emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
+                quickShortcut.SetArmed(true);
                 ConfigureTriggers();
                 if (macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
                     .FirstOrDefault(conflict => conflict != null) is string warning)
@@ -262,7 +265,6 @@ internal sealed class MainForm : Form
         if (triggers is null)
             return;
         bool armed = macros.TriggersArmed;
-        quickShortcut.SetArmed(armed);
         macroShortcut.SetArmed(armed);
         triggerShortcutFailures = triggers.Configure(macros.ArmedRecipes, armed);
         if (macros.TriggerConflict is string warning)
@@ -271,6 +273,8 @@ internal sealed class MainForm : Form
             SetStatus(TriggerShortcutWarning);
         else if (triggers.HooksFailed)
             SetStatus(HookFailure);
+        else if (!armed)
+            SetStatus("触发器总开关已关闭，单键、鼠标键和方案快捷键不响应。");
     }
 
     private void RunCommandFromUi(CommandEntry entry)
@@ -427,8 +431,8 @@ internal sealed class MainForm : Form
                 SetStatus(result);
                 return;
             }
-            if (macros.TriggersArmed &&
-                (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true))
+            if (quickShortcut?.TryRun(id) == true || (macros.TriggersArmed &&
+                (macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)))
                 return;
         }
         base.WndProc(ref message);
@@ -462,6 +466,13 @@ internal sealed class MainForm : Form
         if (foregroundHook != IntPtr.Zero)
             WindowsInput.UnhookWinEvent(foregroundHook);
         base.OnFormClosed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            runtime.Dispose();
+        base.Dispose(disposing);
     }
 
     private void SendQuickText(Keys trigger)

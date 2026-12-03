@@ -21,12 +21,17 @@ internal sealed class MacroTriggers : IDisposable
     private readonly Stopwatch clock = Stopwatch.StartNew();
     private readonly Dictionary<int, MacroRecipe> shortcuts = new();
     private readonly List<Entry> others = [];
-    private readonly Dictionary<Keys, MacroRecipe> keys = new();
-    private readonly Dictionary<ClickButton, MacroRecipe> buttons = new();
+    private readonly object gate = new();
+    private sealed class Bindings
+    {
+        internal readonly Dictionary<Keys, MacroRecipe> Keys = new();
+        internal readonly Dictionary<ClickButton, MacroRecipe> Buttons = new();
+    }
+    private volatile Bindings bindings = new();
     private readonly HashSet<Keys> downKeys = [];
     private readonly HashSet<ClickButton> downButtons = [];
     private readonly Dictionary<Guid, Guid> heldRuns = new();
-    private bool armed;
+    private volatile bool armed;
     internal bool HooksFailed { get; private set; }
 
     internal MacroTriggers(IntPtr owner, Func<bool> canRun, Action<MacroRecipe, Keys> run, Action<string> record,
@@ -42,13 +47,15 @@ internal sealed class MacroTriggers : IDisposable
         this.installHooks = installHooks;
         this.foregroundImage = foregroundImage ?? (() => ImageName(
             WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow()).Process));
-        hooks = new TriggerHooks(() => armed, HandleInput, input => input.Kind == TriggerKind.Key
-            ? keys.ContainsKey(input.Key) : buttons.ContainsKey(input.Button));
+        hooks = new TriggerHooks(() => armed, HandleInput, IsBound);
         timer.Tick += (_, _) =>
         {
-            hooks.Drain();
-            if (others.Count > 0)
-                Check();
+            lock (gate)
+            {
+                hooks.Drain();
+                if (others.Count > 0)
+                    Check();
+            }
         };
     }
 
@@ -56,13 +63,25 @@ internal sealed class MacroTriggers : IDisposable
     private long lastPulse;
     private DateTime lastWall;
     private int nextId = 100;
+    internal bool IsBound(TriggerHooks.TriggerEvent input)
+    {
+        var snapshot = bindings;
+        return input.Kind == TriggerKind.Key ? snapshot.Keys.ContainsKey(input.Key) : snapshot.Buttons.ContainsKey(input.Button);
+    }
+
     internal int Configure(IEnumerable<MacroRecipe> recipes, bool enabled)
+    {
+        lock (gate)
+            return ConfigureCore(recipes, enabled);
+    }
+
+    private int ConfigureCore(IEnumerable<MacroRecipe> recipes, bool enabled)
     {
         Reset();
         if (!enabled)
             return 0;
 
-        armed = true;
+        var snapshot = new Bindings();
         int failures = 0;
         lastPulse = clock.ElapsedMilliseconds;
         lastWall = DateTime.Now;
@@ -83,18 +102,20 @@ internal sealed class MacroTriggers : IDisposable
             }
             else if (trigger.Kind == TriggerKind.Key)
             {
-                AddBinding(keys, trigger.Key, recipe, $"键 {Hotkey.KeyName(trigger.Key)}");
+                AddBinding(snapshot.Keys, trigger.Key, recipe, $"键 {Hotkey.KeyName(trigger.Key)}");
             }
             else if (trigger.Kind == TriggerKind.MouseButton)
             {
-                AddBinding(buttons, trigger.Button, recipe, $"鼠标键 {MacroStep.ButtonName(trigger.Button)}");
+                AddBinding(snapshot.Buttons, trigger.Button, recipe, $"鼠标键 {MacroStep.ButtonName(trigger.Button)}");
             }
             else
             {
                 others.Add(new Entry(recipe, trigger, lastPulse + trigger.Seconds * 1000L));
             }
         }
-        bool hasRaw = keys.Count != 0 || buttons.Count != 0;
+        bindings = snapshot;
+        armed = true;
+        bool hasRaw = snapshot.Keys.Count != 0 || snapshot.Buttons.Count != 0;
         if (hasRaw && installHooks)
         {
             HooksFailed = !hooks.Install();
@@ -125,17 +146,24 @@ internal sealed class MacroTriggers : IDisposable
             index.Add(key, recipe);
     }
 
-    internal void HandleInput(TriggerHooks.TriggerEvent input)
+    internal void HandleInput(TriggerHooks.TriggerEvent input, bool releasedInBatch = false)
+    {
+        lock (gate)
+            HandleInputCore(input, releasedInBatch);
+    }
+
+    private void HandleInputCore(TriggerHooks.TriggerEvent input, bool releasedInBatch)
     {
         if (!armed || HooksFailed)
             return;
+        var snapshot = bindings;
         MacroRecipe? macro;
-        if (input.Kind == TriggerKind.Key && keys.TryGetValue(input.Key, out macro))
+        if (input.Kind == TriggerKind.Key && snapshot.Keys.TryGetValue(input.Key, out macro))
         {
             if (!(input.Down ? downKeys.Add(input.Key) : downKeys.Remove(input.Key)))
                 return;
         }
-        else if (input.Kind == TriggerKind.MouseButton && buttons.TryGetValue(input.Button, out macro))
+        else if (input.Kind == TriggerKind.MouseButton && snapshot.Buttons.TryGetValue(input.Button, out macro))
         {
             if (!(input.Down ? downButtons.Add(input.Button) : downButtons.Remove(input.Button)))
                 return;
@@ -157,6 +185,8 @@ internal sealed class MacroTriggers : IDisposable
             return;
 
         var trigger = macro.Trigger!;
+        if (releasedInBatch && trigger.Mode == TriggerMode.Hold)
+            return;
         if (!string.IsNullOrEmpty(trigger.TargetExe) &&
             !string.Equals(trigger.TargetExe, foregroundImage(), StringComparison.OrdinalIgnoreCase))
             return;
@@ -259,10 +289,10 @@ internal sealed class MacroTriggers : IDisposable
     {
         downKeys.Clear();
         downButtons.Clear();
-        foreach (var key in keys.Keys)
+        foreach (var key in bindings.Keys.Keys)
             if (WindowsInput.IsDown(key))
                 downKeys.Add(key);
-        foreach (var button in buttons.Keys)
+        foreach (var button in bindings.Buttons.Keys)
             if (WindowsInput.IsDown(button switch { ClickButton.Left => Keys.LButton,
                 ClickButton.Right => Keys.RButton, _ => Keys.MButton }))
                 downButtons.Add(button);
@@ -277,8 +307,7 @@ internal sealed class MacroTriggers : IDisposable
         foreach (var held in heldRuns)
             stopRun(held.Key, held.Value);
         heldRuns.Clear();
-        keys.Clear();
-        buttons.Clear();
+        bindings = new Bindings();
         downKeys.Clear();
         downButtons.Clear();
         foreach (int id in shortcuts.Keys)

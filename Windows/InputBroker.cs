@@ -14,6 +14,9 @@ internal sealed class InputBroker : IDisposable
     private readonly Dictionary<ClickButton, Dictionary<Guid, long>> heldButtons = [];
     private readonly Func<Keys, bool, bool> keyEvent;
     private readonly bool useKeyEventsForTap;
+    private readonly bool batchKeys, batchButtons, batchClicks;
+    private readonly Func<WindowsInput.Input[], int> sendBatch;
+    private InputBatch? batch;
     private readonly Func<ClickButton, bool, bool> buttonEvent;
     private readonly Func<long> now;
     private readonly Func<Point, ClickButton, bool> click;
@@ -21,14 +24,22 @@ internal sealed class InputBroker : IDisposable
     private bool disposed;
     private string? fault;
 
+    private InputBatch? LocalBatch => batch is { } active && active.ThreadId == System.Threading.Thread.CurrentThread.ManagedThreadId
+        ? active : null;
+
     internal event Action<string>? Fault;
     internal event Action<Guid, string>? HoldExpired;
     internal InputBroker(Func<Keys, bool, bool>? keys = null, Func<ClickButton, bool, bool>? buttons = null,
-        Func<long>? milliseconds = null, Func<Point, ClickButton, bool>? click = null)
+        Func<long>? milliseconds = null, Func<Point, ClickButton, bool>? click = null,
+        Func<WindowsInput.Input[], int>? sendBatch = null)
     {
-        useKeyEventsForTap = keys != null;
-        keyEvent = keys ?? ((key, down) => down ? WindowsInput.KeyDown(key) : WindowsInput.KeyUp(key));
-        buttonEvent = buttons ?? ((button, down) => down ? WindowsInput.MouseDown(button) : WindowsInput.MouseUp(button));
+        useKeyEventsForTap = keys != null || sendBatch != null;
+        batchKeys = keys == null;
+        batchButtons = buttons == null;
+        batchClicks = click == null;
+        this.sendBatch = sendBatch ?? WindowsInput.SendInputCount;
+        keyEvent = keys ?? ((key, down) => this.sendBatch([WindowsInput.KeyInput(key, down)]) == 1);
+        buttonEvent = buttons ?? ((button, down) => this.sendBatch([WindowsInput.ButtonInput(button, down)]) == 1);
         this.click = click ?? WindowsInput.SendClick;
         now = milliseconds ?? (() => clock.ElapsedMilliseconds);
         watchdog = new System.Threading.Timer(_ => InspectHolds(), null, 500, 500);
@@ -36,7 +47,14 @@ internal sealed class InputBroker : IDisposable
     }
 
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private void OnExit(object? sender, EventArgs args) => ReleaseAll();
+    private void OnExit(object? sender, EventArgs args)
+    {
+        lock (gate)
+        {
+            batch?.Flush();
+            ReleaseAll();
+        }
+    }
 
     private bool Checked(bool success)
     {
@@ -70,18 +88,20 @@ internal sealed class InputBroker : IDisposable
             {
                 if (owners == null)
                 {
-                    if (!Checked(inject(item, true)))
+                    if (!(TryQueue(item, true) || Checked(inject(item, true))))
                         return false;
                     held.Add(item, owners = []);
                 }
                 if (owners.ContainsKey(owner))
                     return false;
+                TrackOwnership(item);
                 owners.Add(owner, now());
             }
             else if (owners != null && owners.ContainsKey(owner))
             {
-                if (owners.Count == 1 && !ReleasePhysical(item, inject))
+                if (owners.Count == 1 && !(TryQueue(item, false) || ReleasePhysical(item, inject)))
                     return false; // Keep the entry so cleanup can retry a rejected release.
+                TrackOwnership(item);
                 owners.Remove(owner);
                 if (owners.Count == 0)
                     held.Remove(item);
@@ -131,7 +151,7 @@ internal sealed class InputBroker : IDisposable
     {
         lock (gate)
         {
-            if (!useKeyEventsForTap && !WindowsInput.Chord(modifiers, key).Any(heldKeys.ContainsKey))
+            if (LocalBatch == null && !useKeyEventsForTap && !WindowsInput.Chord(modifiers, key).Any(heldKeys.ContainsKey))
                 return Checked(WindowsInput.SendKeys(modifiers, key));
             bool sent = SetChord(owner, modifiers, key, true);
             return ReleaseOwner(owner) && sent;
@@ -141,22 +161,193 @@ internal sealed class InputBroker : IDisposable
     internal bool TapButton(Point point, ClickButton button)
     {
         lock (gate)
-            return heldButtons.ContainsKey(button) ? MoveTo(point) : Checked(click(point, button));
+        {
+            if (heldButtons.ContainsKey(button))
+                return MoveTo(point);
+            if (LocalBatch is { } active && batchClicks && batchButtons)
+            {
+                active.Add(new PendingInput(WindowsInput.AbsoluteMove(point)));
+                active.Add(new PendingInput(WindowsInput.ButtonInput(button, true), Button: button, Down: true));
+                active.Add(new PendingInput(WindowsInput.ButtonInput(button, false), Button: button, Down: false));
+                return true;
+            }
+            return Checked(click(point, button));
+        }
     }
 
     internal bool MoveTo(Point point)
     {
-        lock (gate) return Checked(WindowsInput.MoveTo(point));
+        lock (gate)
+        {
+            if (LocalBatch is not { } active)
+                return Checked(WindowsInput.MoveTo(point));
+            active.Add(new PendingInput(WindowsInput.AbsoluteMove(point)));
+            return true;
+        }
     }
 
     internal bool Wheel(int delta)
     {
-        lock (gate) return Checked(WindowsInput.Wheel(delta));
+        lock (gate)
+        {
+            if (LocalBatch is not { } active)
+                return Checked(WindowsInput.Wheel(delta));
+            active.Add(new PendingInput(WindowsInput.WheelInput(delta)));
+            return true;
+        }
     }
 
     internal bool Text(string text, ref int offset)
     {
-        lock (gate) return Checked(WindowsInput.SendBatch(text, ref offset));
+        lock (gate)
+        {
+            // Text remains exclusive and must follow earlier queued pointer and key actions.
+            var active = LocalBatch;
+            active?.Flush();
+            if (active != null && active.FailedRuns.Contains(active.RunId))
+                return false;
+            return Checked(WindowsInput.SendBatch(text, ref offset));
+        }
+    }
+
+    private bool TryQueue<T>(T item, bool down) where T : struct
+    {
+        if (LocalBatch is not { } active)
+            return false;
+        if (item is Keys key && batchKeys)
+            active.Add(new PendingInput(WindowsInput.KeyInput(key, down), Key: key, Down: down));
+        else if (item is ClickButton button && batchButtons)
+            active.Add(new PendingInput(WindowsInput.ButtonInput(button, down), Button: button, Down: down));
+        else
+            return false;
+        return true;
+    }
+
+    private void TrackOwnership<T>(T item) where T : struct
+    {
+        if ((item is Keys && batchKeys) || (item is ClickButton && batchButtons))
+            LocalBatch?.TrackRun();
+    }
+
+    internal readonly struct PendingInput(WindowsInput.Input input, Keys? Key = null,
+        ClickButton? Button = null, bool Down = false)
+    {
+        internal readonly WindowsInput.Input Input = input;
+        internal Keys? PhysicalKey { get; } = Key;
+        internal ClickButton? PhysicalButton { get; } = Button;
+        internal bool IsDown { get; } = Down;
+    }
+
+    internal InputBatch Batch() => new(this);
+
+    internal sealed class InputBatch : IDisposable
+    {
+        private readonly InputBroker broker;
+        private readonly List<PendingInput> pending = [];
+        private readonly HashSet<Guid> participants = [];
+        internal readonly HashSet<Guid> FailedRuns = [];
+        internal Guid RunId;
+        internal readonly int ThreadId = System.Threading.Thread.CurrentThread.ManagedThreadId;
+        private bool disposed;
+
+        internal InputBatch(InputBroker broker)
+        {
+            this.broker = broker;
+            lock (broker.gate)
+            {
+                if (broker.batch != null)
+                    throw new InvalidOperationException("Input batch already open.");
+                broker.batch = this;
+            }
+        }
+
+        internal void TrackRun() => participants.Add(RunId);
+        internal void Add(PendingInput input)
+        {
+            TrackRun();
+            pending.Add(input);
+        }
+
+        internal void Flush()
+        {
+            if (pending.Count == 0)
+            {
+                participants.Clear();
+                return;
+            }
+
+            int sent = 0;
+            try
+            {
+                sent = broker.sendBatch(pending.Select(input => input.Input).ToArray());
+            }
+            catch (Exception)
+            {
+                // An unsuccessful native submission leaves the queued inputs unconfirmed.
+            }
+            if (sent != pending.Count)
+            {
+                FailedRuns.UnionWith(participants);
+                broker.Reconcile(pending, sent);
+            }
+            pending.Clear();
+            participants.Clear();
+        }
+
+        public void Dispose()
+        {
+            lock (broker.gate)
+            {
+                if (disposed)
+                    return;
+                try { Flush(); }
+                finally
+                {
+                    disposed = true;
+                    broker.batch = null;
+                }
+            }
+        }
+    }
+
+    private void Reconcile(List<PendingInput> pending, int sent)
+    {
+        // SendInput reports an accepted prefix. Recover only inputs touched by that batch.
+        var keys = new Dictionary<Keys, bool>();
+        var buttons = new Dictionary<ClickButton, bool>();
+        for (int i = 0; i < pending.Count; i++)
+        {
+            var input = pending[i];
+            if (input.PhysicalKey is Keys key)
+            {
+                if (i < sent || !keys.ContainsKey(key))
+                    keys[key] = i < sent ? input.IsDown : !input.IsDown;
+            }
+            if (input.PhysicalButton is ClickButton button)
+            {
+                if (i < sent || !buttons.ContainsKey(button))
+                    buttons[button] = i < sent ? input.IsDown : !input.IsDown;
+            }
+        }
+        foreach (var item in keys)
+            RepairHold(heldKeys, item.Key, item.Value, WindowsInput.KeyInput(item.Key, false));
+        foreach (var item in buttons)
+            RepairHold(heldButtons, item.Key, item.Value, WindowsInput.ButtonInput(item.Key, false));
+    }
+
+    private void RepairHold<T>(Dictionary<T, Dictionary<Guid, long>> held, T item, bool down,
+        WindowsInput.Input release) where T : struct
+    {
+        if (!down)
+            held.Remove(item);
+        else if (!held.ContainsKey(item))
+        {
+            bool released;
+            try { released = sendBatch([release]) == 1; }
+            catch (Exception) { released = false; }
+            if (!released)
+                held[item] = new Dictionary<Guid, long> { [Guid.Empty] = long.MinValue };
+        }
     }
 
     private static readonly Keys[] GuardedModifiers = [Keys.LControlKey, Keys.RControlKey, Keys.LMenu,
@@ -226,6 +417,9 @@ internal sealed class InputBroker : IDisposable
                 .Where(x => x.Value <= cutoff).Select(x => x.Key).Distinct().ToArray();
             if (expired.Length == 0)
                 return;
+
+            // Resolve a queued native prefix before the watchdog releases physical holds.
+            batch?.Flush();
             // Expiration runs on the watchdog thread. Keep its errors with the affected owner.
             string? pendingFault = fault;
             try

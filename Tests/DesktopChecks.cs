@@ -25,7 +25,7 @@ internal static class DesktopChecks
         launcher.Controls.Add(new Label { Text = "Testing keyboard and mouse output on the isolated receiver.",
             Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter });
 
-        using var playback = new MacroRuntimeManager();
+        using var playback = new MacroRuntimeManager { Sync = launcher };
         MacroTriggers? trigger = null;
         using var deadline = new Timer { Interval = 15000 };
         string? error = null;

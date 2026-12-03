@@ -24,6 +24,7 @@ internal sealed class MacroRun(MacroRecipe macro, InputTarget target, IntPtr too
     internal readonly List<MacroLane> Lanes = [];
     internal long? CounterSample;
     internal double MaxLate;
+    internal long? LastDriftReport;
     internal readonly ClockSettings Timing = macro.Timing ?? new();
     internal readonly int StepInterval = macro.Timing?.Kind switch
     {
@@ -44,6 +45,7 @@ internal sealed class MacroRun(MacroRecipe macro, InputTarget target, IntPtr too
     {
         Cancel.Cancel();
         Cancel.Dispose();
+        Counter?.Dispose();
         foreach (var lane in Lanes)
             lane.Dispose();
     }

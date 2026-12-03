@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -25,13 +26,13 @@ internal sealed class TriggerHooks : IDisposable
 
     private readonly Func<bool> armed;
     private readonly Func<TriggerEvent, bool> bound;
-    private readonly Action<TriggerEvent> fire;
+    private readonly Action<TriggerEvent, bool> fire;
     private readonly ConcurrentQueue<TriggerEvent> queue = new();
     private readonly HookProc keyboardProc;
     private readonly HookProc mouseProc;
     private IntPtr keyboard, mouse;
 
-    internal TriggerHooks(Func<bool> armed, Action<TriggerEvent> fire, Func<TriggerEvent, bool>? bound = null)
+    internal TriggerHooks(Func<bool> armed, Action<TriggerEvent, bool> fire, Func<TriggerEvent, bool>? bound = null)
     {
         this.armed = armed;
         this.fire = fire;
@@ -55,9 +56,28 @@ internal sealed class TriggerHooks : IDisposable
 
     internal void Drain()
     {
+        var events = new List<TriggerEvent>();
         while (queue.TryDequeue(out var input))
-            if (armed())
-                fire(input);
+            events.Add(input);
+        if (events.Count != 0)
+            DispatchBatch(events, (input, released) => { if (armed()) fire(input, released); });
+    }
+
+    internal static void DispatchBatch(IReadOnlyList<TriggerEvent> events, Action<TriggerEvent, bool> fire)
+    {
+        var releases = new HashSet<(TriggerKind Kind, Keys Key, ClickButton Button)>();
+        var released = new bool[events.Count];
+        for (int i = events.Count - 1; i >= 0; i--)
+        {
+            var input = events[i];
+            var binding = (input.Kind, input.Key, input.Button);
+            if (!input.Down)
+                releases.Add(binding);
+            else
+                released[i] = releases.Contains(binding);
+        }
+        for (int i = 0; i < events.Count; i++)
+            fire(events[i], released[i]);
     }
 
     internal void Clear()

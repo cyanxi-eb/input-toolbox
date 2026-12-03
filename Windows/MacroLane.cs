@@ -20,7 +20,9 @@ internal sealed class MacroLane(IReadOnlyList<MacroStep> steps, ClockSettings ti
     internal bool Done;
 
     internal bool PendingRelease;
-    internal int Iteration, Segment;
+    internal int Segment;
+    internal long ScheduleIndex;
+    internal double ScheduleOrigin;
     internal double GestureDue, MotionOrigin;
     internal long HostWaitUntil, NextMove;
     internal Point MotionStart;
