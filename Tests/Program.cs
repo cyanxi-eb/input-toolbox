@@ -49,6 +49,7 @@ internal static class Program
             CommandChecks.CheckRunner().GetAwaiter().GetResult();
             CommandChecks.CheckLiveView();
             CommandChecks.CheckPrettyOutput();
+            CheckEditorExecutionOrder();
             CheckTimelineDrop();
             CheckSequenceEditing();
             MacroInputChecks.Run();
@@ -467,6 +468,114 @@ internal static class Program
             File.Delete(Path.Combine(folder, "macros.v2"));
             Directory.Delete(folder);
         }
+    }
+
+    private static void CheckEditorExecutionOrder()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        var pageType = typeof(MacroPage);
+        var move = pageType.GetMethod("MoveStep", instance)!;
+        var save = pageType.GetMethod("Save", instance)!;
+        var timelineField = pageType.GetField("timeline", instance)!;
+        var drop = typeof(MacroTimeline).GetMethod("OnDragDrop", instance)!;
+        var bounds = typeof(MacroTimeline).GetMethod("StepBounds", instance)!;
+
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-order-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            Expect(store.TrySave(MacroWorkspace.Create([OrderFixture("Order fixture")])),
+                "Could not seed the execution-order fixture.");
+            using var editor = new MacroPage(store);
+            move.Invoke(editor, [2, 0]);
+            save.Invoke(editor, null);
+            var order = ExecuteSteps(SavedRecipe(store, "Order fixture")).Select(step => step.Kind).ToArray();
+            Expect(order.Length == 3, "Reordering in the editor changed the number of steps.");
+            Expect(order.SequenceEqual([ActionKind.Keys, ActionKind.Wait, ActionKind.Text]),
+                "The list order after MoveStep is not the order the executor runs.");
+            Console.WriteLine("Editor order: " + string.Join(", ", order));
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+
+        folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-order-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            Expect(store.TrySave(MacroWorkspace.Create([OrderFixture("Timeline order")])),
+                "Could not seed the timeline-order fixture.");
+            using var editor = new MacroPage(store);
+            var timeline = (MacroTimeline)timelineField.GetValue(editor)!;
+            Point target = timeline.PointToScreen(new Point(4000, 60));
+            drop.Invoke(timeline, [new DragEventArgs(new DataObject(0), 0, target.X, target.Y,
+                DragDropEffects.Move, DragDropEffects.Move)]);
+            save.Invoke(editor, null);
+            var order = ExecuteSteps(SavedRecipe(store, "Timeline order")).Select(step => step.Kind).ToArray();
+            Expect(order.SequenceEqual([ActionKind.Text, ActionKind.Keys, ActionKind.Wait]),
+                "Dragging the first card to the end did not move it to the end of the execution order.");
+            Console.WriteLine("Timeline drop order: " + string.Join(", ", order));
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+
+        folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-order-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            var fixture = new MacroRecipe { Name = "Same moment", Steps = [TextStep("A"), TextStep("B")] };
+            Expect(store.TrySave(MacroWorkspace.Create([fixture])), "Could not seed the same-moment fixture.");
+            using var editor = new MacroPage(store);
+            move.Invoke(editor, [1, 0]);
+            var timeline = (MacroTimeline)timelineField.GetValue(editor)!;
+            var visual = Enumerable.Range(0, 2)
+                .OrderBy(index => ((Rectangle)bounds.Invoke(timeline, [index])!).Left).ToArray();
+            Expect(visual.SequenceEqual([0, 1]), "Two same-moment cards are drawn out of execution order.");
+            var texts = ExecuteSteps(editor.Current).Select(step => step.Text).ToArray();
+            Expect(texts.SequenceEqual(["B", "A"]), "Swapping same-moment cards did not change the execution order.");
+            Console.WriteLine("Same-moment order: " + string.Join(", ", texts));
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
+    private static MacroRecipe OrderFixture(string name) => new()
+    {
+        Name = name,
+        Steps =
+        [
+            Delay(100),
+            TextStep("A"),
+            new MacroStep { Kind = ActionKind.Keys, Key = Keys.B },
+        ],
+    };
+
+    private static MacroStep TextStep(string value) => new() { Kind = ActionKind.Text, Text = value };
+
+    private static MacroRecipe SavedRecipe(MacroLibrary store, string name) =>
+        store.Load().Schemes.SelectMany(scheme => scheme.Macros).First(macro => macro.Name == name);
+
+    private static List<MacroStep> ExecuteSteps(MacroRecipe recipe)
+    {
+        using var lane = new MacroLane(recipe.Steps, recipe.Timing ?? new ClockSettings(), 0);
+        var executed = new List<MacroStep>();
+        while (!lane.Cursor.Done)
+        {
+            executed.Add(lane.Cursor.Current);
+            lane.Cursor.Advance();
+        }
+        return executed;
     }
 
     private static void RenderForm(string output, bool compact = false, bool openPalette = false)
