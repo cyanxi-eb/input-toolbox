@@ -65,10 +65,6 @@ internal static class WindowsInput
 
     internal static bool IsDown(Keys key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
 
-    internal static bool TypingKeysAreDown(Keys triggerKey) =>
-        IsDown(Keys.ControlKey) || IsDown(Keys.Menu) || IsDown(Keys.ShiftKey) ||
-        IsDown(Keys.LWin) || IsDown(Keys.RWin) || (triggerKey != Keys.None && IsDown(triggerKey));
-
     internal static bool SendBatch(string text, ref int offset)
     {
         int count = Math.Min(BatchSize, text.Length - offset);

@@ -1,57 +1,77 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Timer = System.Windows.Forms.Timer;
 
 namespace KeyboardTyper;
 
-internal sealed class Playback : IDisposable
+internal sealed class MacroRuntimeManager : IDisposable
 {
+    internal const int MaxConcurrentRuns = 8;
     private const int FocusTimeout = 800;
     private const int ReleaseTimeout = 3000;
     private readonly Timer timer = new() { Interval = 12 };
-    private Run? run;
+    private readonly List<MacroRun> runs = [];
+    private readonly ConcurrentDictionary<Guid, string> watchedOwners = new();
+    private readonly InputBroker broker;
+    private readonly bool autoStart;
+    private readonly Desktop desktop;
+    private bool ticking, disposed;
 
-    private readonly InputBroker broker = new();
-    private volatile string? inputFault;
-
-    internal Playback()
+    internal MacroRuntimeManager(InputBroker? broker = null, bool autoStart = true, Desktop? desktop = null)
     {
-        broker.Fault += message => inputFault = message;
-        timer.Tick += (_, _) => Advance();
+        this.broker = broker ?? new InputBroker();
+        this.autoStart = autoStart;
+        this.desktop = desktop ?? new Desktop();
+        this.broker.HoldExpired += OnHoldExpired;
+        timer.Tick += (_, _) => TickAll();
     }
 
     internal event Action<string>? StatusChanged;
     internal event Action<string>? Finished;
-    internal event Action<string, string>? Completed;
+    internal event Action<Guid, string, string>? Completed;
     internal event Action<Guid, int, string>? ProgressChanged;
-    internal bool IsRunning => run is not null;
+    internal int RunningCount => runs.Count;
+    internal bool IsRunning => RunningCount != 0;
+    internal IReadOnlyList<Guid> RunningMacroIds => runs.Select(run => run.Id).ToArray();
+
+    private void OnHoldExpired(Guid owner, string message) => watchedOwners.TryUpdate(owner, message, "");
+
+    // Keep target and keyboard state checks in the desktop runtime, with a substitute for deterministic scheduler tests.
+    internal class Desktop
+    {
+        internal virtual InputTarget TargetFromWindow(IntPtr window) => WindowsInput.TargetFromWindow(window);
+        internal virtual IntPtr ForegroundWindow() => WindowsInput.GetForegroundWindow();
+        internal virtual IntPtr FocusedControl(InputTarget target) => WindowsInput.FocusedControl(target.Window, target.Process);
+        internal virtual bool IsDesktopSwitcher(IntPtr window) => WindowsInput.IsDesktopSwitcher(window);
+        internal virtual bool IsDown(Keys key) => WindowsInput.IsDown(key);
+    }
 
     internal string? Start(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus, bool requireLock = false)
     {
-        if (IsRunning)
-            return "已有一个桌面宏正在运行。";
-
+        if (disposed)
+            return Reject("宏引擎已关闭。");
         if (macro.Validate() is string validation)
             return Reject(validation);
+        if (RunningCount >= MaxConcurrentRuns)
+            return Reject($"同时运行的宏已达上限（{MaxConcurrentRuns} 个），请先停止一个。");
+        if (runs.Any(run => run.Id == macro.Id))
+            return Reject("这个宏已在运行。");
 
-        if (!broker.ReleaseAll())
-            return Reject(inputFault ?? "无法释放上次运行的按键。");
-        inputFault = null;
         bool startsWithInput = NeedsInitialTarget(macro, requireLock);
         IntPtr focus = IntPtr.Zero;
         if (startsWithInput)
         {
-            var current = WindowsInput.TargetFromWindow(target.Window);
+            var current = desktop.TargetFromWindow(target.Window);
             if (target.Process == 0 || target.Process != current.Process ||
-                target.Process == WindowsInput.GetCurrentProcessId() || WindowsInput.IsDesktopSwitcher(target.Window))
+                target.Process == WindowsInput.GetCurrentProcessId() || desktop.IsDesktopSwitcher(target.Window))
             {
                 return Reject("请先点选目标窗口。");
             }
@@ -64,13 +84,18 @@ internal sealed class Playback : IDisposable
             }
             else if (pinFocus)
             {
-                focus = WindowsInput.FocusedControl(target.Window, target.Process);
+                focus = desktop.FocusedControl(target);
             }
         }
 
-        run = new Run(macro, target, toolbox, triggerKey, pinFocus, focus, startsWithInput, requireLock || macro.LockTarget || pinFocus);
+        var run = new MacroRun(macro, target, toolbox, triggerKey, pinFocus, focus,
+            startsWithInput, requireLock || macro.LockTarget || pinFocus);
+        watchedOwners.TryAdd(run.Owner, "");
+        watchedOwners.TryAdd(run.GestureOwner, "");
+        runs.Add(run);
         StatusChanged?.Invoke($"正在运行 {macro.Name} · Ctrl+Alt+Q 急停或按住 Esc");
-        timer.Start();
+        if (autoStart && IsRunning)
+            timer.Start();
         return null;
     }
 
@@ -125,19 +150,49 @@ internal sealed class Playback : IDisposable
     private static bool NeedsTarget(MacroStep step) => step.IsChord || step.Kind == ActionKind.Text ||
         step.IsPointer && step.Coordinate == ClickCoordinate.TargetWindow;
 
-    private void Advance()
+    internal void TickAll()
     {
-        var current = run!;
+        if (ticking || disposed)
+            return;
+        ticking = true;
+        try
+        {
+            if (desktop.IsDown(Keys.Escape))
+            {
+                StopAll();
+                return;
+            }
+
+            foreach (var run in runs.ToArray())
+            {
+                if (!runs.Contains(run))
+                    continue;
+                try
+                {
+                    Advance(run);
+                }
+                catch (Exception)
+                {
+                    Stop(run, broker.TakeFault() ?? "宏内部错误。");
+                }
+            }
+        }
+        finally
+        {
+            ticking = false;
+        }
+    }
+
+    private void Advance(MacroRun current)
+    {
         broker.Touch(current.Owner);
         broker.Touch(current.GestureOwner);
-        if (inputFault is string fault)
+        string fault = watchedOwners[current.Owner];
+        if (fault.Length == 0)
+            fault = watchedOwners[current.GestureOwner];
+        if (fault.Length != 0)
         {
-            Stop(fault);
-            return;
-        }
-        if (WindowsInput.IsDown(Keys.Escape))
-        {
-            Cancel();
+            Stop(current, fault);
             return;
         }
 
@@ -146,7 +201,7 @@ internal sealed class Playback : IDisposable
         current.Clock.Tick(now, current.Counter?.Poll(now), needsCounter);
         if (current.Clock.Error is string clockError)
         {
-            Stop(clockError);
+            Stop(current, clockError);
             return;
         }
         if (current.LastReportedStep != current.Cursor.Index || now >= current.NextReport)
@@ -156,6 +211,8 @@ internal sealed class Playback : IDisposable
             string clock = current.Clock.Ready ? $"{current.Clock.Position:0.##} {current.Timing.Unit}" : "等待外部时钟";
             ProgressChanged?.Invoke(current.Id, current.Cursor.Index,
                 $"第 {Math.Min(current.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步 · {clock}");
+            if (!runs.Contains(current))
+                return;
         }
 
         if (current.Strict && current.Locked && current.Launch is null && !CheckForeground(current, now))
@@ -182,17 +239,18 @@ internal sealed class Playback : IDisposable
 
         if (current.Cursor.Done)
         {
-            Stop("已完成。", "succeeded");
+            Stop(current, "已完成。", "succeeded");
             return;
         }
 
         var step = current.Cursor.Current;
         if (NeedsInput(step.Kind) && now < current.SendAt)
             return;
-        if (!current.CursorMoved && WindowsInput.TypingKeysAreDown(current.TriggerKey))
+        if (!current.CursorMoved && (broker.ForeignModifiersDown(desktop.IsDown) ||
+            (current.TriggerKey != Keys.None && desktop.IsDown(current.TriggerKey))))
         {
             if (now >= ReleaseTimeout)
-                Stop("触发按键仍处于按下状态。");
+                Stop(current, "触发按键仍处于按下状态。");
             return;
         }
         for (int i = 0; i < 32 && !current.Cursor.Done &&
@@ -203,7 +261,7 @@ internal sealed class Playback : IDisposable
         }
         if (current.Cursor.Done)
         {
-            Stop("已完成。", "succeeded");
+            Stop(current, "已完成。", "succeeded");
             return;
         }
         step = current.Cursor.Current;
@@ -218,13 +276,13 @@ internal sealed class Playback : IDisposable
             {
                 if (!current.Locked || (!current.Strict && !step.IsPointer))
                 {
-                    var active = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+                    var active = desktop.TargetFromWindow(desktop.ForegroundWindow());
                     if (active.Window == current.Toolbox && !current.CursorMoved && now < FocusTimeout)
                         return;
                     if (active.Window == IntPtr.Zero || active.Process == 0 ||
-                        active.Process == WindowsInput.GetCurrentProcessId() || WindowsInput.IsDesktopSwitcher(active.Window))
+                        active.Process == WindowsInput.GetCurrentProcessId() || desktop.IsDesktopSwitcher(active.Window))
                     {
-                        Stop("没有可接收输入的目标窗口。");
+                        Stop(current, "没有可接收输入的目标窗口。");
                         return;
                     }
                     if (current.Locked && current.Target.Window != active.Window)
@@ -235,11 +293,16 @@ internal sealed class Playback : IDisposable
                 if (current.Strict && !CheckForeground(current, now))
                     return;
             }
-            if (broker.ForeignModifiersDown())
+            bool releasing = current.PendingRelease || step.Kind is ActionKind.KeyUp or ActionKind.MouseUp;
+            if (!releasing && broker.ForeignModifiersDown(desktop.IsDown))
             {
-                Stop("检测到修饰键按住，宏已停止。");
+                // Give the user time to release a shortcut that may be starting another macro.
+                current.ModifiersBlockedSince ??= now;
+                if (now - current.ModifiersBlockedSince.Value >= ReleaseTimeout)
+                    Stop(current, "检测到修饰键按住，宏已停止。");
                 return;
             }
+            current.ModifiersBlockedSince = null;
         }
 
         current.CursorMoved = true;
@@ -273,25 +336,25 @@ internal sealed class Playback : IDisposable
         current.Offset = 0;
         current.StepText = null;
         if (current.Cursor.Done && !current.WaitScheduled)
-            Stop("已完成。", "succeeded");
+            Stop(current, "已完成。", "succeeded");
     }
 
-    private bool CheckForeground(Run current, long now)
+    private bool CheckForeground(MacroRun current, long now)
     {
-        var active = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+        var active = desktop.TargetFromWindow(desktop.ForegroundWindow());
         if (active.Window == current.Target.Window && active.Process == current.Target.Process)
             return true;
         if (!current.CursorMoved && active.Window == current.Toolbox && now < FocusTimeout)
             return false;
-        Stop("目标窗口已切换，宏已停止。");
+        Stop(current, "目标窗口已切换，宏已停止。");
         return false;
     }
 
-    private bool Send(Run current, MacroStep step, long now)
+    private bool Send(MacroRun current, MacroStep step, long now)
     {
         if (!step.IsPointer)
         {
-            IntPtr focus = WindowsInput.FocusedControl(current.Target.Window, current.Target.Process);
+            IntPtr focus = desktop.FocusedControl(current.Target);
             if (current.PinFocus && current.Focus == IntPtr.Zero)
                 current.Focus = focus;
             if (current.Offset == 0)
@@ -300,7 +363,7 @@ internal sealed class Playback : IDisposable
             {
                 if (focus == IntPtr.Zero && current.Cursor.Index == 0 && now < FocusTimeout)
                     return false;
-                Stop("输入焦点不可用或已切换，宏已停止。");
+                Stop(current, "输入焦点不可用或已切换，宏已停止。");
                 return false;
             }
         }
@@ -313,7 +376,7 @@ internal sealed class Playback : IDisposable
                 string? text = step.Text;
                 if (!string.IsNullOrEmpty(step.Variable) && !current.Variables.TryGetValue(step.Variable!, out text))
                 {
-                    Stop($"变量 {step.Variable} 尚无内容。");
+                    Stop(current, $"变量 {step.Variable} 尚无内容。");
                     return false;
                 }
                 current.StepText = text!.Replace("\r\n", "\r").Replace('\n', '\r');
@@ -325,16 +388,19 @@ internal sealed class Playback : IDisposable
         else
         {
             sent = SendGesture(current, step, now);
-            if (inputFault != null && run == current)
-                Stop(inputFault);
+            if (broker.TakeFault() is string fault)
+            {
+                Stop(current, fault);
+                return false;
+            }
             return sent;
         }
         if (!sent)
-            Stop(inputFault ?? "Windows 拒绝发送文字。");
+            Stop(current, broker.TakeFault() ?? "Windows 拒绝发送文字。");
         return sent;
     }
 
-    private bool SendGesture(Run current, MacroStep step, long now)
+    private bool SendGesture(MacroRun current, MacroStep step, long now)
     {
         if (current.Position(step) < current.GestureDue)
             return false;
@@ -349,7 +415,7 @@ internal sealed class Playback : IDisposable
             case ActionKind.KeyUp:
                 return broker.SetChord(owner, step.Modifiers, step.Key, step.Kind == ActionKind.KeyDown);
             case ActionKind.MouseDown:
-                return broker.MoveTo(point) && (broker.PressButton(owner, step.Button) || inputFault == null);
+                return broker.MoveTo(point) && (broker.PressButton(owner, step.Button) || broker.HoldsButton(step.Button));
             case ActionKind.MouseUp:
                 return broker.MoveTo(point) && broker.ReleaseButton(owner, step.Button);
             case ActionKind.Wheel:
@@ -361,12 +427,12 @@ internal sealed class Playback : IDisposable
             case ActionKind.Click:
                 return TapOrHold(current, step, point);
             default:
-                Stop("无法执行此输入动作。");
+                Stop(current, "无法执行此输入动作。");
                 return false;
         }
     }
 
-    private bool MovePointer(Run current, MacroStep step, Point point, long now)
+    private bool MovePointer(MacroRun current, MacroStep step, Point point, long now)
     {
         if (step.Kind == ActionKind.Move && step.Duration == 0)
             return broker.MoveTo(point);
@@ -402,13 +468,10 @@ internal sealed class Playback : IDisposable
     {
         if (step.Kind == ActionKind.Click)
             return broker.HoldsButton(step.Button) ? MacroStep.ButtonName(step.Button) : null;
-        foreach (var key in WindowsInput.Chord(step.Modifiers, step.Key))
-            if (broker.HoldsKey(key))
-                return Hotkey.KeyName(key);
-        return null;
+        return broker.HoldsKey(step.Key) ? Hotkey.KeyName(step.Key) : null;
     }
 
-    private bool TapOrHold(Run current, MacroStep step, Point point)
+    private bool TapOrHold(MacroRun current, MacroStep step, Point point)
     {
         if (current.PendingRelease)
         {
@@ -418,7 +481,7 @@ internal sealed class Playback : IDisposable
         }
         else if (HeldInput(step) is string held)
         {
-            Stop($"第 {current.Cursor.Index + 1} 步不会生效：{held}已被本宏按住，请先添加松开动作。");
+            Stop(current, $"第 {current.Cursor.Index + 1} 步不会生效：{held}已被宏按住，请先添加松开动作。");
             return false;
         }
         else if (step.Hold > 0)
@@ -432,13 +495,13 @@ internal sealed class Playback : IDisposable
             }
             return false;
         }
-        else if (!(step.IsChord ? broker.TapKeys(step.Modifiers, step.Key) : broker.TapButton(point, step.Button)))
+        else if (!(step.IsChord ? broker.TapKeys(current.GestureOwner, step.Modifiers, step.Key) : broker.TapButton(point, step.Button)))
             return false;
 
         if (step.Kind == ActionKind.Click && !current.Locked)
         {
             current.Target = WindowsInput.TargetFromPoint(point);
-            current.Locked = current.Target.Window != IntPtr.Zero && !WindowsInput.IsDesktopSwitcher(current.Target.Window);
+            current.Locked = current.Target.Window != IntPtr.Zero && !desktop.IsDesktopSwitcher(current.Target.Window);
         }
         if (++current.Iteration >= step.Repeat)
             return true;
@@ -446,26 +509,26 @@ internal sealed class Playback : IDisposable
         return false;
     }
 
-    private bool TryPoint(Run current, MacroStep step, int x, int y, out Point point)
+    private bool TryPoint(MacroRun current, MacroStep step, int x, int y, out Point point)
     {
         var resolved = WindowsInput.ResolvePoint(current.Target, step.Coordinate, x, y);
         point = resolved.GetValueOrDefault();
         if (resolved.HasValue)
             return ValidPoint(current, step, point);
-        Stop("无法读取目标窗口位置，宏已停止。");
+        Stop(current, "无法读取目标窗口位置，宏已停止。");
         return false;
     }
 
-    private bool ValidPoint(Run current, MacroStep step, Point point)
+    private bool ValidPoint(MacroRun current, MacroStep step, Point point)
     {
         if (step.Coordinate == ClickCoordinate.Screen ? WindowsInput.IsOnScreen(point) :
             WindowsInput.CanClick(current.Target, point))
             return true;
-        Stop("鼠标位置超出所选坐标范围，宏已停止。");
+        Stop(current, "鼠标位置超出所选坐标范围，宏已停止。");
         return false;
     }
 
-    private void StartApplication(Run current, string executable, long now)
+    private void StartApplication(MacroRun current, string executable, long now)
     {
         try
         {
@@ -481,25 +544,25 @@ internal sealed class Playback : IDisposable
         catch (Exception error) when (error is Win32Exception or InvalidOperationException or IOException
             or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
         {
-            Stop("无法打开应用。请检查文件和权限。");
+            Stop(current, "无法打开应用。请检查文件和权限。");
         }
     }
 
-    private void CompletePending(Run current, long now)
+    private void CompletePending(MacroRun current, long now)
     {
         if (current.Ai is Task<string> ai)
         {
             if (!ai.IsCompleted)
             {
                 if (now - current.PendingSince >= 90_000)
-                    Stop("本机 AI 响应超时。");
+                    Stop(current, "本机 AI 响应超时。");
                 return;
             }
             if (ai.Status != TaskStatus.RanToCompletion)
             {
                 // Observe the fault without exposing prompt or transport details in the log.
                 _ = ai.Exception;
-                Stop("本机 AI 请求失败。请检查 Ollama 和模型。");
+                Stop(current, "本机 AI 请求失败。请检查 Ollama 和模型。");
                 return;
             }
             current.Variables[current.Cursor.Current.Variable!] = ai.Result;
@@ -510,7 +573,7 @@ internal sealed class Playback : IDisposable
             var process = current.Launch!;
             if (now - current.PendingSince >= 10000)
             {
-                Stop("应用未在 10 秒内取得前台窗口。");
+                Stop(current, "应用未在 10 秒内取得前台窗口。");
                 return;
             }
             try
@@ -518,11 +581,11 @@ internal sealed class Playback : IDisposable
                 process.Refresh();
                 if (process.HasExited)
                 {
-                    Stop("启动的进程在窗口就绪前已退出。");
+                    Stop(current, "启动的进程在窗口就绪前已退出。");
                     return;
                 }
 
-                var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+                var foreground = desktop.TargetFromWindow(desktop.ForegroundWindow());
                 if (foreground.Process != (uint)process.Id || foreground.Window == IntPtr.Zero)
                 {
                     var candidate = process.MainWindowHandle;
@@ -541,7 +604,7 @@ internal sealed class Playback : IDisposable
             }
             catch (Exception error) when (error is Win32Exception or InvalidOperationException)
             {
-                Stop("无法确认启动的应用窗口。");
+                Stop(current, "无法确认启动的应用窗口。");
                 return;
             }
         }
@@ -549,35 +612,59 @@ internal sealed class Playback : IDisposable
         current.Cursor.Advance();
         current.SendAt = now + current.StepInterval;
         if (current.Cursor.Done)
-            Stop("已完成。", "succeeded");
+            Stop(current, "已完成。", "succeeded");
+    }
+
+    internal bool StopRun(Guid macroId)
+    {
+        var current = runs.Find(run => run.Id == macroId);
+        if (current == null)
+            return false;
+        Stop(current, "已取消。", "cancelled");
+        return true;
+    }
+
+    internal void StopAll()
+    {
+        foreach (var run in runs.ToArray())
+            Stop(run, "已取消。", "cancelled");
     }
 
     internal string EmergencyStop()
     {
-        Cancel();
-        return broker.ReleaseAll() ? "已急停。" : inputFault ?? "无法释放全部输入。";
+        StopAll();
+        bool released = broker.ReleaseAll();
+        string? fault = broker.TakeFault();
+        return released ? "已急停。" : fault ?? "无法释放全部输入。";
     }
 
-    internal void Cancel()
-    {
-        if (IsRunning)
-            Stop("已取消。", "cancelled");
-    }
+    internal void Cancel() => StopAll();
 
-    private void Stop(string message, string state = "failed")
+    private void Stop(MacroRun current, string message, string state = "failed")
     {
-        var current = run!;
+        if (!runs.Remove(current))
+            return;
+        watchedOwners.TryRemove(current.Owner, out _);
+        watchedOwners.TryRemove(current.GestureOwner, out _);
+        if (!IsRunning)
+            timer.Stop();
         bool released = broker.ReleaseOwner(current.GestureOwner) & broker.ReleaseOwner(current.Owner);
-        if (!released || inputFault != null)
+        string? fault = broker.TakeFault();
+        try
         {
-            message = inputFault ?? "无法释放全部输入。";
+            current.Dispose();
+        }
+        catch (Exception)
+        {
+            fault ??= "停止宏时发生内部错误。";
+        }
+        if (!released || fault != null)
+        {
+            message = fault ?? "无法释放全部输入。";
             state = "failed";
         }
-        timer.Stop();
-        run = null;
-        current.Dispose();
         StatusChanged?.Invoke(message);
-        Completed?.Invoke(state, message);
+        Completed?.Invoke(current.Id, state, message);
         Finished?.Invoke($"{current.Name} · 第 {Math.Min(current.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
             $" · 已处理 {current.Cursor.Completed} 次 · {current.Host.Elapsed.TotalSeconds:0.0} 秒" +
             (current.ForegroundChanges == 0 ? "" : $" · 切换前台 {current.ForegroundChanges} 次") +
@@ -586,76 +673,19 @@ internal sealed class Playback : IDisposable
 
     public void Dispose()
     {
-        broker.Dispose();
-        timer.Dispose();
-        run?.Dispose();
-        run = null;
-    }
-
-    private sealed class Run(MacroRecipe macro, InputTarget target, IntPtr toolbox, Keys triggerKey, bool pinFocus,
-        IntPtr focus, bool locked, bool strict) : IDisposable
-    {
-        private bool UsesCounter(MacroStep step) => Timing.Kind == ClockKind.CounterFile && step.Unit == TimeUnit.Clock;
-        internal bool UsesCounterTime(MacroStep step) => UsesCounter(step) &&
-            (step.Duration > 0 || step.Hold > 0 || (step.Repeat > 1 && step.Interval > 0));
-
-        internal double Position(MacroStep step) => UsesCounter(step) ? Clock.Position : Host.ElapsedMilliseconds;
-        internal double Delay(MacroStep step, int value) => UsesCounter(step) ? value : Timing.ToMilliseconds(value, step.Unit);
-
-        internal readonly Guid Owner = Guid.NewGuid();
-        internal readonly Guid GestureOwner = Guid.NewGuid();
-        internal readonly bool Strict = strict;
-        internal bool PendingRelease;
-        internal int Iteration, Segment;
-        internal double GestureDue, MotionOrigin;
-        internal long HostWaitUntil, NextMove;
-        internal Point MotionStart;
-        internal readonly string Name = macro.Name;
-        internal readonly Guid Id = macro.Id;
-        internal readonly int StepCount = macro.Steps.Count;
-        internal readonly StepCursor Cursor = new(macro.Steps);
-        internal readonly IntPtr Toolbox = toolbox;
-        internal readonly Keys TriggerKey = triggerKey;
-        internal readonly bool PinFocus = pinFocus;
-        internal readonly Stopwatch Host = Stopwatch.StartNew();
-        internal readonly ClockSettings Timing = macro.Timing ?? new();
-        internal readonly int StepInterval = macro.Timing?.Kind switch
+        if (disposed)
+            return;
+        disposed = true;
+        timer.Stop();
+        try
         {
-            ClockKind.CounterFile => 12,
-            ClockKind.Frames or ClockKind.Ticks => (int)Math.Max(5, Math.Min(65, Math.Round(1000 / macro.Timing.Rate))),
-            _ => 65,
-        };
-        internal readonly MacroClock Clock = new(macro.Timing ?? new(), 0);
-        internal readonly CounterFile? Counter = macro.Timing is { Kind: ClockKind.CounterFile } timing
-            ? new CounterFile(timing.CounterPath!) : null;
-        internal readonly CancellationTokenSource Cancel = new();
-        internal readonly Dictionary<string, string> Variables = new(StringComparer.Ordinal);
-        internal InputTarget Target = target;
-        internal bool Locked = locked;
-        internal IntPtr Focus = focus;
-        internal IntPtr StepFocus;
-        internal int ForegroundChanges;
-        internal int Offset;
-        internal bool CursorMoved;
-        internal long SendAt;
-        internal bool WaitScheduled, WaitingOnCounter;
-        internal double MaxLate;
-        internal long PendingSince;
-        internal long NextReport;
-        internal int LastReportedStep = -1;
-        internal Process? Launch;
-        internal IntPtr LaunchParent;
-        internal bool LaunchActivationAttempted;
-        internal Task<string>? Ai;
-        internal string? StepText;
-
-        public void Dispose()
+            StopAll();
+        }
+        finally
         {
-            Cancel.Cancel();
-            Cancel.Dispose();
-            Launch?.Dispose();
-            if (Ai is Task<string> ai)
-                _ = ai.ContinueWith(task => { _ = task.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+            broker.HoldExpired -= OnHoldExpired;
+            broker.Dispose();
+            timer.Dispose();
         }
     }
 }

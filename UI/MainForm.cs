@@ -15,7 +15,7 @@ internal sealed class MainForm : Form
     private readonly CommandPage commands;
     private readonly WorkspaceStorage workspaceStorage;
     private readonly RunHistoryStore historyStore;
-    private readonly Playback playback = new();
+    private readonly MacroRuntimeManager runtime = new();
     private readonly RunLedger runs = new();
     private readonly ControlService control;
     private readonly Label targetLabel = Theme.Label("上一个窗口 · 尚未找到");
@@ -27,7 +27,7 @@ internal sealed class MainForm : Form
     private readonly Form shortcutWindow;
     private MacroTriggers? triggers;
     private LocalControlServer? localServer;
-    private WorkbenchRun? programMacro;
+    private readonly Dictionary<Guid, WorkbenchRun> programMacros = [];
     private InputTarget lastTarget;
     private InputTarget programTarget;
     private const int EmergencyId = 5;
@@ -112,16 +112,17 @@ internal sealed class MainForm : Form
         macroShortcut = new ShortcutBinding(this, macroPicker, "MacroHotkey", Hotkey.MacroDefault, 3,
             key => Start(macros.Current, key, previous: false));
         macros.PlayRequested += () => Start(macros.Current, Keys.None, previous: true);
-        macros.StopRequested += playback.Cancel;
+        macros.StopRequested += runtime.StopAll;
+        macros.StopCurrentRequested += id => runtime.StopRun(id);
         macros.StatusChanged += SetStatus;
         macros.ShortcutSettingsRequested += () => shortcutWindow.ShowDialog(this);
         macros.WorkspaceChanged += ConfigureTriggers;
         macros.LogRequested += ShowHistory;
         macros.PreflightRequested += PreflightMacro;
-        playback.StatusChanged += SetStatus;
-        playback.ProgressChanged += macros.SetProgress;
-        playback.Finished += Record;
-        playback.Completed += CompleteProgramMacro;
+        runtime.StatusChanged += SetStatus;
+        runtime.ProgressChanged += macros.SetProgress;
+        runtime.Finished += Record;
+        runtime.Completed += CompleteProgramMacro;
         commands.Report += SetStatus;
         commands.FillRequested += (label, text) => Start(new MacroRecipe
         {
@@ -139,7 +140,7 @@ internal sealed class MainForm : Form
             Shown += (_, _) =>
             {
                 foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
-                triggers = new MacroTriggers(Handle, () => Enabled && !playback.IsRunning,
+                triggers = new MacroTriggers(Handle, () => Enabled,
                     (macro, key) => Start(macro, key, previous: false), Record);
                 emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
                 quickShortcut.RegisterInitial();
@@ -265,7 +266,7 @@ internal sealed class MainForm : Form
 
     private void PreflightMacro()
     {
-        var issues = Playback.Diagnose(macros.Current, lastTarget);
+        var issues = MacroRuntimeManager.Diagnose(macros.Current, lastTarget);
         MessageBox.Show(this, issues.Count == 0
             ? "预检通过。运行时仍会检查目标窗口和输入焦点。"
             : string.Join(Environment.NewLine, issues.Select(issue => "· " + issue)),
@@ -332,28 +333,30 @@ internal sealed class MainForm : Form
 
     private WorkbenchRun StartProgramMacro(MacroRecipe macro)
     {
-        if (!Enabled || playback.IsRunning)
-            throw new ControlError("busy", "桌面工作台正在交互或已有宏在运行。");
-        if (Playback.NeedsInitialTarget(macro, requireBoundTarget: true))
+        if (!Enabled)
+            throw new ControlError("busy", "桌面工作台正在交互。");
+        if (MacroRuntimeManager.NeedsInitialTarget(macro, requireBoundTarget: true))
         {
             var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
             if (programTarget.Window == IntPtr.Zero || programTarget.Window != foreground.Window ||
                 programTarget.Process != foreground.Process)
                 throw new ControlError("target_inactive", "请在命令工作台绑定目标窗口，再将该窗口置于前台。");
         }
-        if (playback.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false, requireLock: true) is string error)
+        if (runtime.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false, requireLock: true) is string error)
             throw new ControlError("macro_start_failed", error);
         var run = runs.Add(macro.Name, "macro", true);
-        run.Cancel = playback.Cancel;
-        programMacro = run;
+        run.Cancel = () => runtime.StopRun(macro.Id);
+        programMacros.Add(macro.Id, run);
         return run;
     }
 
-    private void CompleteProgramMacro(string state, string message)
+    private void CompleteProgramMacro(Guid macroId, string state, string message)
     {
-        if (programMacro is WorkbenchRun run)
+        if (programMacros.TryGetValue(macroId, out var run))
+        {
+            programMacros.Remove(macroId);
             run.Complete(state, message);
-        programMacro = null;
+        }
     }
 
     private void Record(string report)
@@ -396,7 +399,7 @@ internal sealed class MainForm : Form
             int id = message.WParam.ToInt32();
             if (id == EmergencyId && emergencyRegistered)
             {
-                SetStatus(playback.EmergencyStop());
+                SetStatus(runtime.EmergencyStop());
                 return;
             }
             if (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)
@@ -414,7 +417,7 @@ internal sealed class MainForm : Form
         }
         base.OnFormClosing(e);
         if (!e.Cancel)
-            playback.Cancel();
+            runtime.StopAll();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
@@ -423,7 +426,7 @@ internal sealed class MainForm : Form
         localServer = null;
         runs.Changed -= ObserveRun;
         runs.Dispose();
-        playback.Dispose();
+        runtime.Dispose();
         triggers?.Dispose();
         shortcutWindow.Dispose();
         if (emergencyRegistered)
@@ -445,7 +448,7 @@ internal sealed class MainForm : Form
 
     private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false)
     {
-        var diagnosis = Playback.Diagnose(macro, lastTarget);
+        var diagnosis = MacroRuntimeManager.Diagnose(macro, lastTarget);
         if (diagnosis.Count != 0)
         {
             SetStatus(diagnosis[0]);
@@ -455,7 +458,7 @@ internal sealed class MainForm : Form
             return;
 
         InputTarget target = previous ? lastTarget : WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
-        playback.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus);
+        runtime.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus);
     }
 
     private void RememberWindow(IntPtr window)
@@ -471,8 +474,10 @@ internal sealed class MainForm : Form
 
     private void SetStatus(string message)
     {
-        status.Text = message;
-        macros.SetRunning(playback.IsRunning);
+        status.Text = runtime.RunningCount <= 1 ? message :
+            $"正在运行 {runtime.RunningCount} 个宏 · " + (message.StartsWith("正在运行 ", StringComparison.Ordinal)
+                ? "Ctrl+Alt+Q 急停或按住 Esc" : message);
+        macros.SetRunning(runtime.RunningMacroIds);
     }
 
     private sealed class ShortcutBinding

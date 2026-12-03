@@ -31,7 +31,7 @@ internal sealed class MacroPage : UserControl
     private readonly Panel timelinePane = new() { Dock = DockStyle.Fill, BackColor = Theme.Background, Visible = false };
     private readonly Button play = Theme.Button("运行宏", primary: true);
     private readonly Button preflight = Theme.Button("预检");
-    private readonly Button stop = Theme.Button("停止");
+    private readonly Button stop = Theme.Button("全部停止");
     private readonly Button save = Theme.Button("保存");
     private readonly Button edit = Theme.Button("编辑");
     private readonly Button copy = Theme.Button("复制");
@@ -74,7 +74,8 @@ internal sealed class MacroPage : UserControl
     private bool loading;
     private bool dirty;
     private bool temporary;
-    private bool running;
+    private IReadOnlyCollection<Guid> runningIds = Array.Empty<Guid>();
+    private bool running => runningIds.Contains(draftId);
     private int selected = -1;
     private int paletteIndex;
     private Guid draftId = Guid.NewGuid();
@@ -83,6 +84,7 @@ internal sealed class MacroPage : UserControl
     internal event Action<string>? StatusChanged;
     internal event Action? PlayRequested;
     internal event Action? StopRequested;
+    internal event Action<Guid>? StopCurrentRequested;
     internal event Action? WorkspaceChanged;
     internal event Action? ShortcutSettingsRequested;
     internal event Action? LogRequested;
@@ -238,6 +240,8 @@ internal sealed class MacroPage : UserControl
         menus.Items.Add("宏代码", null, (_, _) => EditMacroCode());
         menus.Items.Add("快捷键", null, (_, _) => ShortcutSettingsRequested?.Invoke());
         menus.Items.Add("运行记录", null, (_, _) => LogRequested?.Invoke());
+        var stopCurrent = menus.Items.Add("停止当前宏", null, (_, _) => StopCurrentRequested?.Invoke(draftId));
+        menus.Opening += (_, _) => stopCurrent.Enabled = running;
         menus.Items.Add("复制当前宏", null, (_, _) => DuplicateMacro());
         menus.Items.Add(new ToolStripSeparator());
         menus.Items.Add("清除临时文字", null, (_, _) => ClearScratch());
@@ -404,10 +408,10 @@ internal sealed class MacroPage : UserControl
     }
     private string Unit => clock?.Unit ?? "ms";
 
-    internal void SetRunning(bool value)
+    internal void SetRunning(IReadOnlyCollection<Guid> ids)
     {
-        running = value;
-        if (!value)
+        runningIds = ids;
+        if (!running)
         {
             progress = null;
             timeline.SetPlaying(-1);
@@ -418,10 +422,11 @@ internal sealed class MacroPage : UserControl
 
     internal void SetProgress(Guid id, int step, string message)
     {
+        if (id != draftId)
+            return;
         progress = message;
-        int current = id == draftId ? step : -1;
-        timeline.SetPlaying(current);
-        sequence.SetPlaying(current);
+        timeline.SetPlaying(step);
+        sequence.SetPlaying(step);
         RefreshButtons();
     }
 
@@ -556,7 +561,7 @@ internal sealed class MacroPage : UserControl
     private void RefreshButtons()
     {
         play.Enabled = !running && steps.Count > 0;
-        stop.Enabled = running;
+        stop.Enabled = runningIds.Count > 0;
         save.Enabled = steps.Count > 0 && (dirty || activeId is null);
         edit.Enabled = copy.Enabled = remove.Enabled = selected >= 0;
         up.Enabled = selected > 0;
@@ -826,6 +831,7 @@ internal sealed class MacroPage : UserControl
         loading = true;
         activeId = scratch ? null : recipe?.Id;
         draftId = recipe?.Id ?? Guid.NewGuid();
+        progress = null;
         timeline.SetPlaying(-1);
         sequence.SetPlaying(-1);
         temporary = scratch;

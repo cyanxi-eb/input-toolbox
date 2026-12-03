@@ -47,10 +47,11 @@ internal static class Program
             CheckTimelineDrop();
             CheckSequenceEditing();
             MacroInputChecks.Run();
+            SchedulerChecks.Run();
             if (args.Length == 1 && args[0] == "--desktop")
                 DesktopChecks.Run();
-            else if (args.Length == 1 && args[0] == "--desktop-input")
-                GestureDesktopChecks.Run();
+            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent")
+                GestureDesktopChecks.Run(concurrent: args[0] == "--desktop-concurrent");
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")
@@ -115,14 +116,14 @@ internal static class Program
                 new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" },
             ],
         };
-        var issues = Playback.Diagnose(macro, new InputTarget(IntPtr.Zero, 0));
+        var issues = MacroRuntimeManager.Diagnose(macro, new InputTarget(IntPtr.Zero, 0));
         Expect(issues.Any(issue => issue.Contains("目标窗口")), "Preflight missed a missing target window.");
         var broken = new MacroRecipe
         {
             Name = "缺少应用",
             Steps = [new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\does-not-exist\InputTool.exe" }],
         };
-        Expect(Playback.Diagnose(broken, new InputTarget(IntPtr.Zero, 0))
+        Expect(MacroRuntimeManager.Diagnose(broken, new InputTarget(IntPtr.Zero, 0))
             .Any(issue => issue.Contains("找不到要启动")), "Preflight missed a missing application.");
         var portable = MacroCode.ReadMacro(MacroCode.Write(macro));
         Expect(portable.Steps[0].Coordinate == ClickCoordinate.TargetWindow,
@@ -132,8 +133,8 @@ internal static class Program
             Name = "桌面点击",
             Steps = [new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.Screen, X = 10, Y = 10 }],
         };
-        Expect(!Playback.NeedsInitialTarget(desktopMacro) &&
-            Playback.Diagnose(desktopMacro, new InputTarget(IntPtr.Zero, 0)).Count == 0,
+        Expect(!MacroRuntimeManager.NeedsInitialTarget(desktopMacro) &&
+            MacroRuntimeManager.Diagnose(desktopMacro, new InputTarget(IntPtr.Zero, 0)).Count == 0,
             "Screen-coordinate desktop macro still required a selected window.");
     }
 

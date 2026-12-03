@@ -13,15 +13,19 @@ internal sealed class InputBroker : IDisposable
     private readonly Dictionary<Keys, Dictionary<Guid, long>> heldKeys = [];
     private readonly Dictionary<ClickButton, Dictionary<Guid, long>> heldButtons = [];
     private readonly Func<Keys, bool, bool> keyEvent;
+    private readonly bool useKeyEventsForTap;
     private readonly Func<ClickButton, bool, bool> buttonEvent;
     private readonly Func<long> now;
     private readonly System.Threading.Timer watchdog;
     private bool disposed;
+    private string? fault;
 
     internal event Action<string>? Fault;
+    internal event Action<Guid, string>? HoldExpired;
     internal InputBroker(Func<Keys, bool, bool>? keys = null, Func<ClickButton, bool, bool>? buttons = null,
         Func<long>? milliseconds = null)
     {
+        useKeyEventsForTap = keys != null;
         keyEvent = keys ?? ((key, down) => down ? WindowsInput.KeyDown(key) : WindowsInput.KeyUp(key));
         buttonEvent = buttons ?? ((button, down) => down ? WindowsInput.MouseDown(button) : WindowsInput.MouseUp(button));
         now = milliseconds ?? (() => clock.ElapsedMilliseconds);
@@ -35,8 +39,21 @@ internal sealed class InputBroker : IDisposable
     private bool Checked(bool success)
     {
         if (!success)
-            Fault?.Invoke($"Windows 输入失败（Win32 {WindowsInput.LastError}）。若目标窗口以管理员权限运行，请以管理员身份重启工具箱。");
+        {
+            fault = $"Windows 输入失败（Win32 {WindowsInput.LastError}）。若目标窗口以管理员权限运行，请以管理员身份重启工具箱。";
+            Fault?.Invoke(fault);
+        }
         return success;
+    }
+
+    internal string? TakeFault()
+    {
+        lock (gate)
+        {
+            var message = fault;
+            fault = null;
+            return message;
+        }
     }
 
     private bool Change<T>(Dictionary<T, Dictionary<Guid, long>> held, Guid owner, T item, bool down,
@@ -61,7 +78,7 @@ internal sealed class InputBroker : IDisposable
             }
             else if (owners != null && owners.ContainsKey(owner))
             {
-                if (owners.Count == 1 && !Checked(inject(item, false)))
+                if (owners.Count == 1 && !ReleasePhysical(item, inject))
                     return false; // Keep the entry so cleanup can retry a rejected release.
                 owners.Remove(owner);
                 if (owners.Count == 0)
@@ -69,6 +86,22 @@ internal sealed class InputBroker : IDisposable
             }
             return true;
         }
+    }
+
+    private bool ReleasePhysical<T>(T item, Func<T, bool, bool> inject)
+    {
+        bool sent;
+        try
+        {
+            sent = inject(item, false);
+        }
+        catch (Exception)
+        {
+            fault = "释放按住的输入时发生错误。";
+            Fault?.Invoke(fault);
+            return false;
+        }
+        return Checked(sent);
     }
 
     internal bool PressKey(Guid owner, Keys key) => Change(heldKeys, owner, key, true, keyEvent);
@@ -92,13 +125,12 @@ internal sealed class InputBroker : IDisposable
         return true;
     }
 
-    internal bool TapKeys(Modifiers modifiers, Keys key)
+    internal bool TapKeys(Guid owner, Modifiers modifiers, Keys key)
     {
         lock (gate)
         {
-            if (!WindowsInput.Chord(modifiers, key).Any(heldKeys.ContainsKey))
+            if (!useKeyEventsForTap && !WindowsInput.Chord(modifiers, key).Any(heldKeys.ContainsKey))
                 return Checked(WindowsInput.SendKeys(modifiers, key));
-            var owner = Guid.NewGuid();
             bool sent = SetChord(owner, modifiers, key, true);
             return ReleaseOwner(owner) && sent;
         }
@@ -128,10 +160,10 @@ internal sealed class InputBroker : IDisposable
     private static readonly Keys[] GuardedModifiers = [Keys.LControlKey, Keys.RControlKey, Keys.LMenu,
         Keys.RMenu, Keys.LShiftKey, Keys.RShiftKey, Keys.LWin, Keys.RWin];
 
-    internal bool ForeignModifiersDown()
+    internal bool ForeignModifiersDown(Func<Keys, bool> isDown)
     {
         lock (gate)
-            return GuardedModifiers.Any(k => !heldKeys.ContainsKey(k) && WindowsInput.IsDown(k));
+            return GuardedModifiers.Any(k => !heldKeys.ContainsKey(k) && isDown(k));
     }
 
     internal bool ReleaseOwner(Guid owner)
@@ -190,11 +222,29 @@ internal sealed class InputBroker : IDisposable
             long cutoff = now() - 15000;
             var expired = heldKeys.Values.Concat(heldButtons.Values).SelectMany(x => x)
                 .Where(x => x.Value <= cutoff).Select(x => x.Key).Distinct().ToArray();
-            bool released = true;
-            foreach (var owner in expired)
-                released &= ReleaseOwner(owner);
-            if (released && expired.Length > 0)
-                Fault?.Invoke("输入引擎 15 秒无响应，已释放按住的键。");
+            if (expired.Length == 0)
+                return;
+            // Expiration runs on the watchdog thread. Keep its errors with the affected owner.
+            string? pendingFault = fault;
+            try
+            {
+                foreach (var owner in expired)
+                {
+                    fault = null;
+                    if (ReleaseOwner(owner))
+                    {
+                        const string message = "输入引擎 15 秒无响应，已释放按住的键。";
+                        Fault?.Invoke(message);
+                        HoldExpired?.Invoke(owner, message);
+                    }
+                    else
+                        HoldExpired?.Invoke(owner, fault ?? "输入引擎无响应，无法释放按住的键。");
+                }
+            }
+            finally
+            {
+                fault = pendingFault;
+            }
         }
     }
 

@@ -43,7 +43,7 @@ internal sealed class ControlService(Func<IReadOnlyList<CommandEntry>> commands,
         macros = schemes().SelectMany(scheme => scheme.Macros.Select(macro => new
         {
             id = macro.Id, name = macro.Name, scheme = scheme.Name, allowProgram = macro.AllowProgram,
-            steps = macro.Steps.Count, needsForeground = Playback.NeedsInitialTarget(macro),
+            steps = macro.Steps.Count, needsForeground = MacroRuntimeManager.NeedsInitialTarget(macro),
         })).ToArray(),
     };
 

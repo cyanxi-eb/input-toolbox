@@ -240,8 +240,12 @@ internal static void CheckPrettyOutput()
             {
                 Name = "接口宏", Steps = [new MacroStep { Kind = ActionKind.Wait, Units = 12000 }], AllowProgram = true,
             };
+            var secondMacro = new MacroRecipe
+            {
+                Name = "第二个接口宏", Steps = [new MacroStep { Kind = ActionKind.Wait, Units = 12000 }], AllowProgram = true,
+            };
             var servers = new ServerLibrary(folder);
-            Require(commands.Save([allowed, denied, template]) && macros.TrySave(MacroWorkspace.Create([macro])) &&
+            Require(commands.Save([allowed, denied, template]) && macros.TrySave(MacroWorkspace.Create([macro, secondMacro])) &&
                 servers.Save([CheckServers()]), "Could not seed control test.");
             string jsonFile = Path.Combine(folder, "macro.json");
             File.WriteAllText(jsonFile, MacroCode.Write(macro));
@@ -264,7 +268,7 @@ internal static void CheckPrettyOutput()
                 {
                     var toggle = Descendants(window).OfType<CheckBox>().Single(item => item.Text == "启用本机 CLI / MCP");
                     toggle.Checked = true;
-                    await Task.Run(() => CheckClient(toolPath, jsonFile, allowed.Id, denied.Id, template.Id, macro.Id));
+                    await Task.Run(() => CheckClient(toolPath, jsonFile, allowed.Id, denied.Id, template.Id, macro.Id, secondMacro.Id));
                     toggle.Checked = false;
                     var unavailable = await Task.Run(() => Call(toolPath, "list"));
                     Require(LocalWire.GetText(LocalWire.GetObject(unavailable, "error"), "code") == "host_unavailable",
@@ -309,7 +313,7 @@ internal static void CheckPrettyOutput()
         }
     }
 
-    private static void CheckClient(string exe, string json, Guid command, Guid denied, Guid template, Guid macro)
+    private static void CheckClient(string exe, string json, Guid command, Guid denied, Guid template, Guid macro, Guid secondMacro)
     {
         var list = Call(exe, "list");
         Require(list["ok"] is true && !LocalWire.Encode(list).Contains("hidden-source-string"), "Catalog leaked command source or is unavailable.");
@@ -324,8 +328,13 @@ internal static void CheckPrettyOutput()
         string macroRun = LocalWire.GetText(LocalWire.GetObject(Call(exe, "run", "macro", macro.ToString()), "data"), "runId");
         Require(LocalWire.GetText(LocalWire.GetObject(Call(exe, "status", macroRun), "data"), "state") == "running",
             "The program macro was not running.");
+        string secondMacroRun = LocalWire.GetText(LocalWire.GetObject(Call(exe, "run", "macro", secondMacro.ToString()), "data"), "runId");
         Require(LocalWire.GetText(LocalWire.GetObject(Call(exe, "cancel", macroRun), "data"), "state") == "cancelled",
             "Could not cancel the desktop macro.");
+        Require(LocalWire.GetText(LocalWire.GetObject(Call(exe, "status", secondMacroRun), "data"), "state") == "running",
+            "Cancelling one program macro stopped the other.");
+        Require(LocalWire.GetText(LocalWire.GetObject(Call(exe, "cancel", secondMacroRun), "data"), "state") == "cancelled",
+            "The second run was not tracked independently.");
 
         using var mcp = Start(exe, "mcp");
         try

@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Reflection;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -29,36 +31,66 @@ internal static class GestureDesktopChecks
         field.KeyUp += (_, e) => Record("up " + e.KeyCode);
         field.MouseUp += (_, e) => Record("up " + e.Button);
         field.MouseWheel += (_, e) => Record("wheel " + e.Delta);
-        form.Shown += (_, _) => { form.Activate(); field.Focus(); Record("ready"); };
+        using var activation = new Timer { Interval = 120 };
+        activation.Tick += (_, _) =>
+        {
+            if (WindowsInput.GetForegroundWindow() == form.Handle || WindowsInput.SetForegroundWindow(form.Handle))
+                activation.Stop();
+        };
+        form.Shown += (_, _) => { form.Activate(); field.Focus(); Record("ready"); activation.Start(); };
         using var limit = new Timer { Interval = 30000 };
         limit.Tick += (_, _) => form.Close();
         limit.Start();
         Application.Run(form);
     }
 
-    internal static void Run()
+    internal static void Run(bool concurrent = false)
     {
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
         string log = Path.Combine(directory, "events.txt");
-        using var form = new MainForm(watchDesktop: false, library: new MacroLibrary(directory));
-        var playback = (Playback)typeof(MainForm).GetField("playback", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(form)!;
+        var library = new MacroLibrary(directory);
+        var a = new MacroRecipe
+        {
+            Name = "连点测试", LockTarget = true,
+            Trigger = new MacroTrigger { Kind = TriggerKind.Shortcut, Key = Keys.F11, Modifiers = Modifiers.Ctrl | Modifiers.Shift },
+            Steps = [new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow,
+                X = 100, Y = 100, Repeat = 5, Interval = 200 }],
+        };
+        var b = new MacroRecipe
+        {
+            Name = "长按测试", LockTarget = true,
+            Trigger = new MacroTrigger { Kind = TriggerKind.Shortcut, Key = Keys.F12, Modifiers = Modifiers.Ctrl | Modifiers.Shift },
+            Steps = [new MacroStep { Kind = ActionKind.Keys, Key = Keys.W, Hold = 1200 }],
+        };
+        if (concurrent && !library.TrySave(MacroWorkspace.Create([a, b])))
+            throw new InvalidOperationException("Could not save desktop fixtures.");
+        using var form = new MainForm(watchDesktop: concurrent, library: library);
+        var playback = (MacroRuntimeManager)typeof(MainForm).GetField("runtime", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(form)!;
         string state = "", message = "";
-        playback.Completed += (result, report) => { state = result; message = report; };
+        playback.Completed += (_, result, report) => { state = result; message = report; };
         Exception? failure = null;
         form.Shown += async (_, _) =>
         {
             try
             {
                 await Task.Yield(); // Finish showing the launcher before its receiver can take focus.
-                using var receiver = Process.Start(Assembly.GetExecutingAssembly().Location, $"--input-receiver \"{log}\"");
+                form.Activate();
+                using var receiver = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
+                    $"--input-receiver \"{log}\"") { UseShellExecute = false, CreateNoWindow = true });
                 try
                 {
+                    AllowSetForegroundWindow((uint)receiver.Id);
                     await Until(() => { receiver.Refresh(); return File.Exists(log) && receiver.MainWindowHandle != IntPtr.Zero; }, "receiver startup");
                     var target = WindowsInput.TargetFromWindow(receiver.MainWindowHandle);
                     await Until(() => WindowsInput.GetForegroundWindow() == target.Window ||
                         (WindowsInput.SetForegroundWindow(target.Window) && WindowsInput.GetForegroundWindow() == target.Window),
                         "foreground activation");
+                    if (concurrent)
+                    {
+                        await CheckConcurrency(form, playback, target, a, b, log);
+                        return;
+                    }
                     void Start(params MacroStep[] steps)
                     {
                         if (WindowsInput.GetForegroundWindow() != target.Window)
@@ -130,6 +162,138 @@ internal static class GestureDesktopChecks
         try { Application.Run(form); }
         finally { Directory.Delete(directory, recursive: true); }
         if (failure != null) throw new InvalidOperationException("Desktop gesture checks failed.", failure);
+    }
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern bool PostMessage(IntPtr target, uint msg, IntPtr id, IntPtr data);
+
+    private static T Field<T>(object target, string name) =>
+        (T)target.GetType().GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(target)!;
+
+    private static async Task CheckConcurrency(MainForm form, MacroRuntimeManager runtime, InputTarget target,
+        MacroRecipe a, MacroRecipe b, string log)
+    {
+        var page = Field<MacroPage>(form, "macros");
+        var arm = Field<CheckBox>(page, "arm");
+        arm.Checked = true;
+        var triggers = Field<MacroTriggers>(form, "triggers");
+        var hotkeys = Field<Dictionary<int, MacroRecipe>>(triggers, "shortcuts");
+        var status = Field<Label>(form, "status");
+        var completed = new Dictionary<Guid, string>();
+        runtime.Completed += (id, state, _) => completed[id] = state;
+
+        void Trigger(MacroRecipe macro)
+        {
+            int id = hotkeys.Single(entry => entry.Value.Id == macro.Id).Key;
+            if (!PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(id), IntPtr.Zero))
+                throw new InvalidOperationException("Could not deliver the registered shortcut.");
+        }
+        void Start(MacroRecipe macro)
+        {
+            string? error = runtime.Start(target, IntPtr.Zero, Keys.None, macro, pinFocus: false);
+            if (error != null) throw new InvalidOperationException(error);
+        }
+        int Count(string prefix) => File.ReadAllLines(log).Count(line => line.StartsWith(prefix + " ", StringComparison.Ordinal));
+
+        using var testInput = new InputBroker();
+        Guid owner = Guid.NewGuid();
+        Trigger(a);
+        await Until(() => Count("up Left") == 1, "first click");
+        if (!testInput.PressKey(owner, Keys.LShiftKey))
+            throw new InvalidOperationException("Could not simulate holding a shortcut modifier.");
+        var modifierHeld = Stopwatch.StartNew();
+        await Until(() => modifierHeld.ElapsedMilliseconds >= 260, "shortcut modifier held across a click deadline");
+        if (!runtime.RunningMacroIds.Contains(a.Id) || Count("up Left") != 1)
+            throw new InvalidOperationException("The first macro stopped or sent a click while a shortcut modifier was down.");
+        Trigger(b);
+        testInput.ReleaseOwner(owner);
+        await Until(() => runtime.RunningCount == 2 && WindowsInput.IsDown(Keys.W), "concurrent shortcuts");
+        if (!status.Text.Contains("正在运行 2 个宏"))
+            throw new InvalidOperationException("The workbench did not report two running macros.");
+        await Until(() => !runtime.IsRunning && !WindowsInput.IsDown(Keys.W) && Count("up Left") == 5,
+            "five clicks and W release");
+        if (completed[a.Id] != "succeeded" || completed[b.Id] != "succeeded" || Count("up W") != 1)
+            throw new InvalidOperationException("Concurrent shortcuts did not complete independently.");
+        Console.WriteLine("Registered shortcut dispatch ran both macros; workbench showed two, receiver saw five clicks and W release.");
+
+        Trigger(a);
+        Trigger(b);
+        await Until(() => runtime.RunningCount == 2 && WindowsInput.IsDown(Keys.W), "second overlapping run");
+        var presets = Field<ListBox>(page, "presets");
+        presets.SelectedItem = presets.Items.OfType<MacroRecipe>().Single(macro => macro.Id == a.Id);
+        var menu = Field<ContextMenuStrip>(page, "menus");
+        menu.Items.Cast<ToolStripItem>().Single(item => item.Text == "停止当前宏").PerformClick();
+        if (runtime.RunningCount != 1 || !runtime.RunningMacroIds.Contains(b.Id) || !WindowsInput.IsDown(Keys.W))
+            throw new InvalidOperationException("Stopping the click macro released the other macro's W.");
+        await Until(() => !runtime.IsRunning && !WindowsInput.IsDown(Keys.W), "independent release");
+        Console.WriteLine("Stopping the selected macro left W held until the other macro ended.");
+
+        var holdW = new MacroRecipe { Name = "W", LockTarget = true,
+            Steps = [new MacroStep { Kind = ActionKind.KeyDown, Key = Keys.W },
+                new MacroStep { Kind = ActionKind.Wait, Milliseconds = 5000 }] };
+        var holdE = new MacroRecipe { Name = "E", LockTarget = true,
+            Steps = [new MacroStep { Kind = ActionKind.KeyDown, Key = Keys.E },
+                new MacroStep { Kind = ActionKind.Wait, Milliseconds = 5000 }] };
+        foreach (string stopBy in new[] { "全部停止", "Ctrl+Alt+Q", "Esc" })
+        {
+            Start(holdW);
+            Start(holdE);
+            await Until(() => WindowsInput.IsDown(Keys.W) && WindowsInput.IsDown(Keys.E), "two held keys");
+            switch (stopBy)
+            {
+                case "全部停止":
+                    Field<Button>(page, "stop").PerformClick();
+                    break;
+                case "Ctrl+Alt+Q":
+                    if (!Field<bool>(form, "emergencyRegistered") ||
+                        !PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(5), IntPtr.Zero))
+                        throw new InvalidOperationException("Could not deliver the emergency shortcut.");
+                    break;
+                case "Esc":
+                    if (!testInput.PressKey(owner, Keys.Escape))
+                        throw new InvalidOperationException("Could not press Esc in the isolated receiver.");
+                    break;
+            }
+            await Until(() => !runtime.IsRunning && !WindowsInput.IsDown(Keys.W) && !WindowsInput.IsDown(Keys.E), stopBy);
+            testInput.ReleaseOwner(owner);
+            Console.WriteLine($"{stopBy}: both runs stopped and both keys released.");
+        }
+
+        int previousClicks = Count("up Left");
+        Field<Button>(page, "play").PerformClick();
+        await Until(() => runtime.RunningMacroIds.Contains(a.Id), "workbench run button");
+        await Until(() => !runtime.IsRunning && Count("up Left") == previousClicks + 5, "workbench macro completed");
+        Console.WriteLine("The workbench run button still ran the selected single macro.");
+
+        Start(holdW);
+        await Until(() => WindowsInput.IsDown(Keys.W), "W in the first locked window");
+        string secondLog = log + ".second";
+        using var second = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
+            $"--input-receiver \"{secondLog}\"") { UseShellExecute = false, CreateNoWindow = true });
+        try
+        {
+            AllowSetForegroundWindow((uint)second.Id);
+            await Until(() => { second.Refresh(); return File.Exists(secondLog) && second.MainWindowHandle != IntPtr.Zero; },
+                "second receiver");
+            var nextTarget = WindowsInput.TargetFromWindow(second.MainWindowHandle);
+            await Until(() => WindowsInput.GetForegroundWindow() == nextTarget.Window ||
+                (WindowsInput.SetForegroundWindow(nextTarget.Window) && WindowsInput.GetForegroundWindow() == nextTarget.Window),
+                "second receiver foreground");
+            string? error = runtime.Start(nextTarget, IntPtr.Zero, Keys.None, holdE, pinFocus: false);
+            if (error != null) throw new InvalidOperationException(error);
+            await Until(() => !runtime.RunningMacroIds.Contains(holdW.Id) && !WindowsInput.IsDown(Keys.W) &&
+                WindowsInput.IsDown(Keys.E), "independent foreground gates");
+            if (completed[holdW.Id] != "failed" || !runtime.RunningMacroIds.Contains(holdE.Id))
+                throw new InvalidOperationException("Switching foreground affected the wrong macro.");
+            form.Close();
+            if (WindowsInput.IsDown(Keys.E))
+                throw new InvalidOperationException("Closing the workbench left E held.");
+            Console.WriteLine("Two windows: the run locked to the old foreground stopped, the other ran, and closing released E.");
+        }
+        finally { second.CloseMainWindow(); second.WaitForExit(2000); }
     }
 
     private static async Task Until(Func<bool> ready, string condition)
