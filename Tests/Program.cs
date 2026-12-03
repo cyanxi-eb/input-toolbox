@@ -757,8 +757,10 @@ internal static class Program
             using var editor = new MacroPage(store);
             move.Invoke(editor, [1, 0]);
             var timeline = (MacroTimeline)timelineField.GetValue(editor)!;
+            // Both cards are zero-length and share Left; the row (Top) is what
+            // shows which one is painted first. Sorting by Left would be vacuous.
             var visual = Enumerable.Range(0, 2)
-                .OrderBy(index => ((Rectangle)bounds.Invoke(timeline, [index])!).Left).ToArray();
+                .OrderBy(index => ((Rectangle)bounds.Invoke(timeline, [index])!).Top).ToArray();
             Expect(visual.SequenceEqual([0, 1]), "Two same-moment cards are drawn out of execution order.");
             var texts = ExecuteSteps(editor.Current).Select(step => step.Text).ToArray();
             Expect(texts.SequenceEqual(["B", "A"]), "Swapping same-moment cards did not change the execution order.");
