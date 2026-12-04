@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 
@@ -27,8 +28,9 @@ internal sealed class RunHistoryStore
             if (!File.Exists(path))
                 return [];
             var entries = MacroLibrary.Read<List<RunHistoryEntry>>(path, format);
-            return entries.Count <= AppSettings.Current.HistoryLimit && entries.TrueForAll(entry =>
-                entry is not null && entry.Report.Length <= 2000) ? entries : [];
+            int limit = AppSettings.Current.HistoryLimit;
+            return entries.Where(entry => entry is { Report.Length: <= 2000 })
+                .Reverse().Take(limit).Reverse().ToList();
         }
         catch (Exception error) when (MacroLibrary.IsStorageError(error))
         {

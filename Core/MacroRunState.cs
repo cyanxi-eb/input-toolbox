@@ -67,32 +67,31 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt, int sta
     }
     internal void Rebase() => Due = Position;
 
-    internal void Tick(long now, long? sample = null, bool requireCounter = true, DateTime? utcNow = null)
+    internal void Tick(long now, long? sample = null, bool requireCounter = true, DateTime? utcNow = null,
+        bool resumed = false)
     {
-        DateTime wall = utcNow ?? DateTime.UtcNow;
         long qpcGap = now - previousHeartbeat;
         LastHeartbeatGap = qpcGap;
-        double wallGap = (wall - previousWall).TotalMilliseconds;
-        Resumed = false;
+        if (utcNow is DateTime wall)
+        {
+            double wallGap = (wall - previousWall).TotalMilliseconds;
+            resumed |= qpcGap > maxHeartbeatGap && wallGap - qpcGap > 5000;
+            LastSleepMs = resumed ? (long)Math.Max(0, wallGap - qpcGap) : 0;
+            previousWall = wall;
+        }
+        Resumed = resumed;
         if (qpcGap > maxHeartbeatGap)
         {
-            if (wallGap - qpcGap > 5000)
-            {
-                LastSleepMs = (long)Math.Max(0, wallGap - qpcGap);
-                previousHeartbeat = now;
-                previousWall = wall;
-                Due = Position;
-                Resumed = true;
-            }
-            else
+            if (!resumed)
             {
                 StallStopped = true;
                 Error = $"调度 {maxHeartbeatGap / 1000} 秒无响应，宏已停止。";
                 return;
             }
+            previousHeartbeat = now;
+            Due = Position;
         }
         previousHeartbeat = now;
-        previousWall = wall;
 
         if (settings.Kind != ClockKind.CounterFile)
         {
@@ -114,11 +113,13 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt, int sta
             // Subtract as integers to retain resolution for large external counters.
             if (counterOrigin is null)
                 counterOrigin = counter;
+            if (resumed && lastCounter is long)
+                counterOrigin = counter - (long)Position;
             Position = counter - counterOrigin.Value;
             Ready = true;
         }
 
-        if (!requireCounter)
+        if (!requireCounter || resumed)
             counterChangedAt = now;
         else if (now - counterChangedAt >= CounterTimeout)
             Error = "外部时钟不可读或计数停滞，宏已停止。";

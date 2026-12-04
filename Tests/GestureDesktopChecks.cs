@@ -13,10 +13,11 @@ namespace KeyboardTyper.Checks;
 
 internal static class GestureDesktopChecks
 {
+    private const string ReceiverTitle = "Input Toolbox gesture check";
     // This opt-in integration check only sends input to its own separate receiver process.
-    internal static void Receive(string log)
+    internal static void Receive(string log, bool endurance = false)
     {
-        using var form = new Form { Text = "Input Toolbox gesture check", ClientSize = new Size(520, 400),
+        using var form = new Form { Text = ReceiverTitle, ClientSize = new Size(520, 400),
             StartPosition = FormStartPosition.CenterScreen, KeyPreview = true };
         if (Screen.PrimaryScreen.WorkingArea.Contains(new Rectangle(350, 245, 530, 450)))
         {
@@ -31,6 +32,7 @@ internal static class GestureDesktopChecks
         void Record(string value) => writer.WriteLine($"{value} {clock.ElapsedMilliseconds}");
         field.KeyDown += (_, e) => Record("down " + e.KeyCode);
         field.KeyUp += (_, e) => Record("up " + e.KeyCode);
+        field.MouseDown += (_, e) => Record("down " + e.Button);
         field.MouseUp += (_, e) => Record("up " + e.Button);
         field.MouseWheel += (_, e) => Record("wheel " + e.Delta);
         Point lastMove = new(int.MinValue, int.MinValue);
@@ -44,20 +46,15 @@ internal static class GestureDesktopChecks
         field.MouseMove += (_, _) => RecordMove();
         using var movement = new Timer { Interval = 15 };
         movement.Tick += (_, _) => RecordMove();
-        using var activation = new Timer { Interval = 120 };
-        activation.Tick += (_, _) =>
-        {
-            if (WindowsInput.GetForegroundWindow() == form.Handle || WindowsInput.SetForegroundWindow(form.Handle))
-                activation.Stop();
-        };
-        form.Shown += (_, _) => { form.Activate(); field.Focus(); Record("ready"); RecordMove(); movement.Start(); activation.Start(); };
-        using var limit = new Timer { Interval = 120000 };
+        form.Shown += (_, _) => { field.Focus(); Record("ready"); RecordMove(); movement.Start(); };
+        using var limit = new Timer { Interval = endurance ? 780000 : 120000 };
         limit.Tick += (_, _) => form.Close();
         limit.Start();
         Application.Run(form);
     }
 
-    internal static bool Run(string mode, bool concurrent = false, bool lanes = false, bool triggers = false, bool precision = false)
+    internal static bool Run(string mode, bool concurrent = false, bool lanes = false, bool triggers = false,
+        bool precision = false, bool endurance = false)
     {
         if (DesktopGate.TrySkip(mode, out _)) return true;
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
@@ -91,24 +88,17 @@ internal static class GestureDesktopChecks
             try
             {
                 await Task.Yield(); // Finish showing the launcher before its receiver can take focus.
-                form.Activate();
                 using var receiver = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
-                    $"--input-receiver \"{log}\"") { UseShellExecute = false, CreateNoWindow = true });
+                    $"--input-receiver \"{log}\"" + (endurance ? " endurance" : "")) { UseShellExecute = false, CreateNoWindow = true });
                 try
                 {
                     AllowSetForegroundWindow((uint)receiver.Id);
-                    await Until(() => { receiver.Refresh(); return File.Exists(log) && ReadTrace(log).Length != 0 && receiver.MainWindowHandle != IntPtr.Zero; }, "receiver startup");
-                    IntPtr receiverWindow = receiver.MainWindowHandle;
-                    IntPtr byTitle = FindWindow(null, "Input Toolbox gesture check");
-                    if (byTitle != IntPtr.Zero)
+                    var target = await ActivateReceiver(receiver, log);
+                    if (endurance)
                     {
-                        GetWindowThreadProcessId(byTitle, out uint titleProcess);
-                        if (titleProcess == receiver.Id) receiverWindow = byTitle;
+                        await CheckEndurance(playback, target, log);
+                        return;
                     }
-                    var target = WindowsInput.TargetFromWindow(receiverWindow);
-                    string targetTitle = WindowsInput.WindowTitle(target.Window);
-                    await Until(() => ActivateWindow(target.Window, target.Process, targetTitle),
-                        "foreground activation");
                     if (precision)
                     {
                         await CheckPrecision(form, playback, target, log);
@@ -171,27 +161,9 @@ internal static class GestureDesktopChecks
                         drag.Y = 600 - bounds.Top;
                     }
                     int traceMark = ReadTrace(log).Length;
-                    var dragClock = Stopwatch.StartNew();
                     Start(drag);
                     await Complete();
-                    dragClock.Stop();
-                    if (dragClock.ElapsedMilliseconds < 570 || dragClock.ElapsedMilliseconds > 900)
-                        throw new InvalidOperationException($"Drag duration was {dragClock.ElapsedMilliseconds} ms.");
-                    var moves = ReadTrace(log).Skip(traceMark)
-                        .Where(line => line.StartsWith("move ", StringComparison.Ordinal))
-                        .Select(line => line.Split(' '))
-                        .Select(parts => (X: int.Parse(parts[1]), Y: int.Parse(parts[2]), Ms: long.Parse(parts[3])))
-                        .ToArray();
-                    if (moves.Length == 0)
-                        throw new InvalidOperationException("The drag produced no pointer trace.");
-                    var lastMove = moves[moves.Length - 1];
-                    long travel = lastMove.Ms - moves[0].Ms;
-                    if (travel < 570 || travel > 730)
-                        throw new InvalidOperationException($"Drag travel took {travel} ms.");
-                    if (Math.Abs(lastMove.X - (bounds.Left + drag.X)) > 1 ||
-                        Math.Abs(lastMove.Y - (bounds.Top + drag.Y)) > 1)
-                        throw new InvalidOperationException("Drag did not reach its endpoint.");
-                    Console.WriteLine($"Drag trace: {moves.Length} moves over {travel} ms, endpoint ({lastMove.X}, {lastMove.Y}).");
+                    CheckDragTrace(log, traceMark, bounds, drag);
                     Start(drag);
                     await Until(() => WindowsInput.IsDown(Keys.LButton) && Cursor.Position.X > bounds.Left + drag.FromX + 5, "drag progress");
                     playback.Cancel();
@@ -214,8 +186,13 @@ internal static class GestureDesktopChecks
         };
         try { Application.Run(form); }
         finally { Directory.Delete(directory, recursive: true); }
+        if (failure is DesktopUnavailableException unavailable)
+        {
+            DesktopGate.Skip(mode, unavailable.Message);
+            return true;
+        }
         if (failure != null) throw new InvalidOperationException("Desktop gesture checks failed.", failure);
-        if (precision) Console.WriteLine("RESULT: PASSED --desktop-precision");
+        if (precision || endurance) Console.WriteLine($"RESULT: PASSED {mode}");
         return false;
     }
 
@@ -232,6 +209,8 @@ internal static class GestureDesktopChecks
         double slowestStart = 0;
         void Start(MacroRecipe macro)
         {
+            if (WindowsInput.GetForegroundWindow() != target.Window)
+                throw new InvalidOperationException("The precision receiver lost foreground.");
             var requestTime = Stopwatch.StartNew();
             if (runtime.Start(target, IntPtr.Zero, Keys.None, macro, false) is string error)
                 throw new InvalidOperationException(error);
@@ -292,6 +271,18 @@ internal static class GestureDesktopChecks
         Require(calls <= 12 && combined.Length == 5 && combined.First() >= down && combined.Last() < up,
             "Parallel ownership or native batch count outside target.");
 
+        if (!WindowsInput.TryGetWindowBounds(target.Window, out var bounds))
+            throw new InvalidOperationException("Precision receiver bounds unavailable.");
+        var drag = new MacroStep { Kind = ActionKind.Drag, Coordinate = ClickCoordinate.TargetWindow,
+            FromX = 60, FromY = 80, X = 400, Y = 280, Milliseconds = 650 };
+        int traceMark = ReadTrace(log).Length;
+        state = null;
+        Start(Recipe("650 ms drag", drag));
+        await Until(() => state != null && ReadTrace(log).Skip(traceMark)
+            .Any(line => line.StartsWith("up Left ", StringComparison.Ordinal)), "precision drag completion");
+        Require(state == "succeeded", "Precision drag failed.");
+        CheckDragTrace(log, traceMark, bounds, drag);
+
         using var testInput = new InputBroker();
         Guid escOwner = Guid.NewGuid();
         foreach (bool emergencyShortcut in new[] { true, false })
@@ -319,6 +310,63 @@ internal static class GestureDesktopChecks
         Require(runtime.SchedulerJoined && !WindowsInput.IsDown(Keys.W) && close <= 2000,
             "Close did not join the scheduler or release W.");
         Console.WriteLine($"Close released W and joined MacroScheduler in {close} ms. Slowest foreground start request: {slowestStart:0.00} ms.");
+    }
+
+    private static void CheckDragTrace(string log, int traceMark, Rectangle bounds, MacroStep drag)
+    {
+        var trace = ReadTrace(log).Skip(traceMark).ToArray();
+        long Time(string row) => long.Parse(row.Split(' ').Last());
+        long down = Time(trace.Single(row => row.StartsWith("down Left ", StringComparison.Ordinal)));
+        long up = Time(trace.Single(row => row.StartsWith("up Left ", StringComparison.Ordinal)));
+        var moves = trace.Where(row => row.StartsWith("move ", StringComparison.Ordinal))
+            .Select(row => row.Split(' '))
+            .Select(parts => (X: int.Parse(parts[1]), Y: int.Parse(parts[2]), Ms: long.Parse(parts[3])))
+            .Where(move => move.Ms >= down && move.Ms <= up + 20).ToArray();
+        var timings = new List<long>();
+        for (int segment = 1; segment <= 10; segment++)
+        {
+            double fraction = segment / 10.0;
+            int x = (int)Math.Round(bounds.Left + drag.FromX + (drag.X - drag.FromX) * fraction);
+            int y = (int)Math.Round(bounds.Top + drag.FromY + (drag.Y - drag.FromY) * fraction);
+            var hits = moves.Where(move => Math.Abs(move.X - x) <= 1 && Math.Abs(move.Y - y) <= 1 &&
+                (timings.Count == 0 || move.Ms - down > timings[timings.Count - 1])).ToArray();
+            if (hits.Length == 0)
+                throw new InvalidOperationException($"Drag segment {segment} missing near ({x}, {y}).");
+            long elapsed = hits[0].Ms - down;
+            if (Math.Abs(elapsed - drag.Duration * fraction) > 80)
+                throw new InvalidOperationException($"Drag segment {segment} measured {elapsed} ms.");
+            timings.Add(elapsed);
+        }
+        Console.WriteLine($"Drag trace: [{string.Join(", ", timings)}] ms, endpoint within 1 px.");
+    }
+
+    private static async Task CheckEndurance(MacroRuntimeManager runtime, InputTarget target, string log)
+    {
+        const int expected = 3600, interval = 200, totalMs = expected * interval;
+        var recipe = new MacroRecipe { Name = "12-minute click cadence", LockTarget = true,
+            Steps =
+            [
+                new MacroStep { Kind = ActionKind.LoopStart, Repetitions = 4 },
+                new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow,
+                    X = 100, Y = 100, Repeat = 900, Interval = interval },
+                new MacroStep { Kind = ActionKind.Wait, Milliseconds = interval },
+                new MacroStep { Kind = ActionKind.LoopEnd },
+            ],
+        };
+        string? state = null;
+        runtime.Completed += (id, result, _) => { if (id == recipe.Id) state = result; };
+        var elapsed = Stopwatch.StartNew();
+        if (runtime.Start(target, IntPtr.Zero, Keys.None, recipe, false) is string error)
+            throw new InvalidOperationException(error);
+        await Until(() => state is not null, "12-minute click cadence", timeout: 740000);
+        long[] clicks = ReadTrace(log).Where(row => row.StartsWith("up Left ", StringComparison.Ordinal))
+            .Select(row => long.Parse(row.Split(' ').Last())).ToArray();
+        long cadence = clicks.Length == 0 ? 0 : clicks.Last() - clicks.First() + interval;
+        long duration = elapsed.ElapsedMilliseconds;
+        Console.WriteLine($"Endurance: {clicks.Length}/{expected} clicks, {cadence} ms by receiver, {duration} ms elapsed, expected {totalMs} ms.");
+        if (state != "succeeded" || clicks.Length != expected || Math.Abs(cadence - totalMs) > 1000 ||
+            Math.Abs(duration - totalMs) > 1000 || clicks.Zip(clicks.Skip(1), (before, after) => after - before).Any(gap => gap < 100))
+            throw new InvalidOperationException("12-minute cadence outside tolerance.");
     }
 
     private static MacroRecipe[] CreateTriggerFixtures()
@@ -593,27 +641,32 @@ internal static class GestureDesktopChecks
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr window, int command);
 
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern IntPtr FindWindow(string? className, string windowName);
-
-    [DllImport("user32.dll")]
-    private static extern bool SetFocus(IntPtr window);
-
-    [DllImport("user32.dll")]
-    private static extern bool GetWindowThreadProcessId(IntPtr window, out uint processId);
-
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
 
     private const int SwRestore = 9;
-    private static bool ActivateWindow(IntPtr window, uint process, string title)
+    private static async Task<InputTarget> ActivateReceiver(Process receiver, string log)
     {
-        if (window == IntPtr.Zero) return false;
-        if (WindowsInput.GetForegroundWindow() == window) return true;
-        uint current = GetCurrentThreadId();
+        IntPtr window = IntPtr.Zero;
+        await Until(() =>
+        {
+            receiver.Refresh();
+            if (receiver.HasExited)
+                throw new InvalidOperationException($"Receiver {receiver.Id} exited before showing its window ({receiver.ExitCode}).");
+            window = receiver.MainWindowHandle;
+            return IsReceiver(window, (uint)receiver.Id) && File.Exists(log) &&
+                ReadTrace(log).Any(row => row.StartsWith("ready ", StringComparison.Ordinal));
+        }, $"receiver startup (PID {receiver.Id}, expected '{ReceiverTitle}')");
         for (int attempt = 0; attempt < 3; attempt++)
         {
+            if (DesktopGate.TryDescribe(out string reason))
+                throw new DesktopUnavailableException(reason);
+            if (!IsReceiver(window, (uint)receiver.Id))
+                throw new InvalidOperationException($"Receiver window changed for PID {receiver.Id}.");
             IntPtr currentForeground = WindowsInput.GetForegroundWindow();
+            if (currentForeground == window)
+                return WindowsInput.TargetFromWindow(window);
+            uint current = GetCurrentThreadId();
             uint foreground = currentForeground == IntPtr.Zero
                 ? 0
                 : WindowsInput.GetWindowThreadProcessId(currentForeground, out _);
@@ -625,7 +678,6 @@ internal static class GestureDesktopChecks
             {
                 ShowWindow(window, SwRestore);
                 BringWindowToTop(window);
-                SetFocus(window);
                 WindowsInput.SetForegroundWindow(window);
             }
             finally
@@ -633,22 +685,18 @@ internal static class GestureDesktopChecks
                 if (attachedTarget) AttachThreadInput(current, targetThread, false);
                 if (attachedForeground) AttachThreadInput(current, foreground, false);
             }
-            IntPtr active = WindowsInput.GetForegroundWindow();
-            if (active == window) return true;
-            if (IsExpectedWindow(active, process, title)) return true;
-            if (attempt < 2) System.Threading.Thread.Sleep(150);
+            await Task.Delay(150);
+            if (WindowsInput.GetForegroundWindow() == window && IsReceiver(window, (uint)receiver.Id))
+                return WindowsInput.TargetFromWindow(window);
         }
-        return false;
+        throw new InvalidOperationException($"Foreground activation failed after 3 attempts for receiver PID {receiver.Id}, HWND 0x{window.ToInt64():X}.");
     }
 
-    private static bool IsExpectedWindow(IntPtr window, uint process, string title)
-    {
-        if (window == IntPtr.Zero) return false;
-        GetWindowThreadProcessId(window, out uint actual);
-        if (process != 0 && actual != process) return false;
-        return string.IsNullOrEmpty(title) ||
-            string.Equals(WindowsInput.WindowTitle(window), title, StringComparison.Ordinal);
-    }
+    private static bool IsReceiver(IntPtr window, uint process) =>
+        window != IntPtr.Zero && WindowsInput.GetWindowThreadProcessId(window, out uint actual) != 0 &&
+        actual == process && string.Equals(WindowsInput.WindowTitle(window), ReceiverTitle, StringComparison.Ordinal);
+
+    private sealed class DesktopUnavailableException(string message) : Exception(message);
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr target, uint msg, IntPtr id, IntPtr data);
@@ -759,12 +807,7 @@ internal static class GestureDesktopChecks
         try
         {
             AllowSetForegroundWindow((uint)second.Id);
-            await Until(() => { second.Refresh(); return File.Exists(secondLog) && ReadTrace(secondLog).Length != 0 && second.MainWindowHandle != IntPtr.Zero; },
-                "second receiver");
-            var nextTarget = WindowsInput.TargetFromWindow(second.MainWindowHandle);
-            string nextTitle = WindowsInput.WindowTitle(nextTarget.Window);
-            await Until(() => ActivateWindow(nextTarget.Window, nextTarget.Process, nextTitle),
-                "second receiver foreground");
+            var nextTarget = await ActivateReceiver(second, secondLog);
             string? error = runtime.Start(nextTarget, IntPtr.Zero, Keys.None, holdE, pinFocus: false);
             if (error != null) throw new InvalidOperationException(error);
             await Until(() => !runtime.RunningMacroIds.Contains(holdW.Id) && !WindowsInput.IsDown(Keys.W) &&

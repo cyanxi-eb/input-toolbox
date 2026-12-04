@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Threading;
 
 namespace KeyboardTyper;
 
@@ -20,19 +21,22 @@ internal sealed class MacroRuntimeManager : IDisposable
     private InputBroker.InputBatch? activeBatch;
     private readonly List<(Guid RunId, Action<bool> Report)> pendingReports = [];
     private readonly List<MacroRun> runs = [];
+    private IReadOnlyList<Guid> runningIds = Array.Empty<Guid>();
     private readonly ConcurrentDictionary<Guid, string> watchedOwners = new();
     private readonly InputBroker broker;
     private readonly Desktop desktop;
     private readonly Func<long>? milliseconds;
+    private readonly Func<DateTime> utcNow;
     private int maxConcurrentRuns;
     private bool ticking, disposed;
 
     internal MacroRuntimeManager(InputBroker? broker = null, bool autoStart = true, Desktop? desktop = null,
-        Func<long>? milliseconds = null)
+        Func<long>? milliseconds = null, Func<DateTime>? utcNow = null)
     {
         this.broker = broker ?? new InputBroker();
         this.desktop = desktop ?? new Desktop();
         this.milliseconds = milliseconds;
+        this.utcNow = utcNow ?? (() => DateTime.UtcNow);
         maxConcurrentRuns = AppSettings.Current.MaxConcurrentRuns;
         this.broker.ConfigureWatchdog(AppSettings.Current.StallSeconds * 1000 + 5000);
         this.broker.HoldExpired += OnHoldExpired;
@@ -78,9 +82,10 @@ internal sealed class MacroRuntimeManager : IDisposable
             }
         }
     }
-    internal int RunningCount { get { lock (gate) return runs.Count; } }
+    internal int RunningCount => RunningMacroIds.Count;
     internal bool IsRunning => RunningCount != 0;
-    internal IReadOnlyList<Guid> RunningMacroIds { get { lock (gate) return runs.Select(run => run.Id).ToArray(); } }
+    internal IReadOnlyList<Guid> RunningMacroIds => Volatile.Read(ref runningIds);
+    private void PublishRunningIds() => Volatile.Write(ref runningIds, runs.Select(run => run.Id).ToArray());
 
     private void OnSchedulerFault(Exception error)
     {
@@ -103,27 +108,38 @@ internal sealed class MacroRuntimeManager : IDisposable
         internal virtual bool IsDown(Keys key) => WindowsInput.IsDown(key);
     }
 
-    internal string? Start(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus, bool requireLock = false)
+    internal string? Start(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus,
+        bool requireLock = false, string? source = null, TimeSpan? admissionTimeout = null)
     {
+        const int pending = 0, admitted = 1, abandoned = 2;
+        int admission = pending;
+        bool Commit() => Interlocked.CompareExchange(ref admission, admitted, pending) == pending;
         string? Admit()
         {
             lock (gate)
-                return StartLocked(target, toolbox, triggerKey, macro, pinFocus, requireLock);
+                return Volatile.Read(ref admission) == abandoned
+                    ? "宏启动请求已超时。"
+                    : StartLocked(target, toolbox, triggerKey, macro, pinFocus, requireLock, source, Commit);
         }
 
-        try { return scheduler is null ? Admit() : scheduler.Invoke(Admit); }
+        try { return scheduler is null ? Admit() : scheduler.Invoke(Admit, admissionTimeout); }
         catch (ObjectDisposedException) { return Reject("宏引擎已关闭。"); }
-        catch (TimeoutException) { return Reject("宏引擎无响应，请重启工具。"); }
+        catch (TimeoutException)
+        {
+            return Interlocked.CompareExchange(ref admission, abandoned, pending) == admitted
+                ? null : Reject("宏引擎无响应，请重启工具。");
+        }
     }
 
-    private string? StartLocked(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus, bool requireLock)
+    private string? StartLocked(InputTarget target, IntPtr toolbox, Keys triggerKey, MacroRecipe macro, bool pinFocus,
+        bool requireLock, string? source, Func<bool> commit)
     {
         if (disposed)
             return Reject("宏引擎已关闭。");
         if (macro.Validate() is string validation)
             return Reject(validation);
         if (RunningCount >= maxConcurrentRuns)
-            return Reject($"同时运行的宏已达上限（{maxConcurrentRuns} 个），请先停止一个。");
+            return Reject($"当前 {RunningCount} 个宏在运行，已达上限（{maxConcurrentRuns} 个），请先停止宏或调高上限。");
         if (runs.Any(run => run.Id == macro.Id))
             return Reject("这个宏已在运行。");
 
@@ -150,12 +166,21 @@ internal sealed class MacroRuntimeManager : IDisposable
             }
         }
 
-        PowerGuard.Acquire(AppSettings.Current.PreventSleep, AppSettings.Current.KeepScreenOn);
-        RunLog.Write("RunStart", $"{macro.Name}");
         var run = new MacroRun(macro, target, toolbox, triggerKey, pinFocus, focus,
-            startsWithInput, requireLock || macro.LockTarget || pinFocus, milliseconds);
+            startsWithInput, requireLock || macro.LockTarget || pinFocus, utcNow(), milliseconds);
+        var settings = AppSettings.Current;
+        PowerGuard.Acquire(settings.PreventSleep, settings.KeepScreenOn);
+        if (!commit())
+        {
+            PowerGuard.Release();
+            run.Dispose();
+            return "宏启动请求已超时。";
+        }
         AddLane(run, run.Root);
         runs.Add(run);
+        PublishRunningIds();
+        source ??= triggerKey == Keys.None ? "手动" : "快捷键";
+        RunLog.Write("RunStart", $"{macro.Name} · {source} · 目标进程 PID {(target.Process == 0 ? "未绑定" : target.Process.ToString())}");
         Raise(() => StatusChanged?.Invoke($"正在运行 {macro.Name} · Ctrl+Alt+Q 急停或按住 Esc"));
         scheduler?.Wake();
         return null;
@@ -280,7 +305,13 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     private void Advance(MacroRun current)
     {
-        long now = current.Elapsed();
+        var (now, sleepMs) = current.SampleTime(utcNow());
+        if (sleepMs > 0)
+        {
+            double seconds = sleepMs / 1000.0;
+            RunLog.Write("StallResume", $"{current.Name} · 睡眠特征间隔 {seconds:0.0} 秒 · 从原进度继续");
+            Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 从原进度继续运行。"));
+        }
         long? sample = current.Counter?.Latest;
         if (sample.HasValue)
             current.CounterSample = sample;
@@ -288,11 +319,11 @@ internal sealed class MacroRuntimeManager : IDisposable
         {
             if (!runs.Contains(current))
                 return;
-            AdvanceLane(current, lane, now, sample);
+            AdvanceLane(current, lane, now, sample, sleepMs > 0);
         }
     }
 
-    private void AdvanceLane(MacroRun current, MacroLane lane, long now, long? sample)
+    private void AdvanceLane(MacroRun current, MacroLane lane, long now, long? sample, bool resumed)
     {
         broker.Touch(lane.Owner);
         broker.Touch(lane.GestureOwner);
@@ -307,13 +338,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
 
         bool needsCounter = lane.WaitingOnCounter || (!lane.Cursor.Done && lane.UsesCounterTime(lane.Cursor.Current));
-        lane.Clock.Tick(now, sample, needsCounter, DateTime.UtcNow);
-        if (lane.Clock.Resumed)
-        {
-            double sleepSeconds = lane.Clock.LastSleepMs / 1000.0;
-            RunLog.Write("StallResume", $"{current.Name} · 睡眠 {sleepSeconds:0.0} 秒 · 恢复后继续运行");
-            Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 睡眠 {sleepSeconds:0.0} 秒后继续运行。"));
-        }
+        lane.Clock.Tick(now, sample, needsCounter, resumed: resumed);
         if (lane.Clock.StallStopped)
             RunLog.Write("StallStop", $"{current.Name} · 实测 {lane.Clock.LastHeartbeatGap} ms 无心跳（固定阈值 {lane.Clock.HeartbeatLimitMs} ms）");
         if (lane.Clock.Error is string clockError)
@@ -601,12 +626,10 @@ internal sealed class MacroRuntimeManager : IDisposable
                 (!TryPoint(current, step, step.FromX, step.FromY, out lane.MotionStart) ||
                 !broker.MoveTo(lane.MotionStart) || !broker.PressButton(lane.GestureOwner, ClickButton.Left)))
                 return false;
-            lane.MotionOrigin = lane.Position(step, current.Elapsed());
+            lane.MotionOrigin = lane.Position(step, now);
         }
         else
         {
-            if (now < lane.NextMove)
-                return false;
             var from = lane.MotionStart;
             double fraction = lane.Segment / 10.0;
             var next = new Point((int)Math.Round(from.X + (point.X - (double)from.X) * fraction),
@@ -617,8 +640,7 @@ internal sealed class MacroRuntimeManager : IDisposable
                 return step.Kind == ActionKind.Move || broker.ReleaseButton(lane.GestureOwner, ClickButton.Left);
         }
         lane.Segment++;
-        lane.NextMove = (long)Math.Round(lane.MotionOrigin + lane.Delay(step, step.Duration) * lane.Segment / 10);
-        lane.GestureDue = lane.NextMove;
+        lane.GestureDue = lane.MotionOrigin + lane.Delay(step, step.Duration) * lane.Segment / 10;
         return false;
     }
 
@@ -637,17 +659,19 @@ internal sealed class MacroRuntimeManager : IDisposable
         {
             if (lane.ScheduleIndex == 0)
                 lane.ScheduleOrigin = position;
-            else if (period > 0 && position - lane.GestureDue >= 2 * period)
+            else if (period > 0 && position - lane.GestureDue >= period)
             {
                 long target = Math.Min(step.Repeat - 1, (long)((position - lane.ScheduleOrigin) / period));
                 long skipped = Math.Max(0, target - lane.ScheduleIndex);
                 lane.ScheduleIndex = target;
+                current.SkippedRepeats += skipped;
                 long now = current.Elapsed();
                 if (skipped > 0 && (current.LastDriftReport == null || now - current.LastDriftReport.Value >= 1000))
                 {
                     current.LastDriftReport = now;
                     double late = Math.Max(0, position - lane.GestureDue);
-                    RunLog.Write("DriftCorrect", $"{current.Name} · 第 {lane.Cursor.Index + 1} 步 · 跳过 {skipped} 次重复 · 累计错过 {skipped * period:0.##} {current.Timing.Unit} · 当前偏差 {late:0.##} {current.Timing.Unit}");
+                    string unit = lane.UsesCounterTime(step) ? current.Timing.Unit : "ms";
+                    RunLog.Write("DriftCorrect", $"{current.Name} · 第 {lane.Cursor.Index + 1} 步 · 跳过 {skipped} 次重复 · 累计跳过 {current.SkippedRepeats} 次 · 当前偏差 {late:0.##} {unit}");
                     Raise(() => DriftCorrected?.Invoke($"{current.Name} · DriftCorrect · 跳过 {skipped} 次重复。"));
                 }
             }
@@ -858,6 +882,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     {
         if (!runs.Remove(current))
             return;
+        PublishRunningIds();
         PowerGuard.Release();
         Guid priorRun = activeBatch?.RunId ?? Guid.Empty;
         if (activeBatch != null)
@@ -882,17 +907,18 @@ internal sealed class MacroRuntimeManager : IDisposable
             state = "failed";
         }
         double maxLate = Math.Max(current.MaxLate, current.Lanes.Max(lane => lane.MaxLate));
-        RunLog.Write("RunStop", $"{current.Name} · {state} · 步数 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)}/{current.StepCount}" +
-            $" · 已处理 {current.Root.Cursor.Completed} 次 · 用时 {current.Elapsed() / 1000.0:0.0} 秒" +
-            $" · 最大延迟 {maxLate:0.##} {current.Timing.Unit} · {message}");
+        double durationSeconds = current.Elapsed() / 1000.0;
         string summary = $"{current.Name} · 第 {Math.Min(current.Root.Cursor.Index + 1, current.StepCount)} / {current.StepCount} 步" +
-            $" · 已处理 {current.Root.Cursor.Completed} 次 · {current.Elapsed() / 1000.0:0.0} 秒" +
+            $" · 已处理 {current.Root.Cursor.Completed} 次 · {durationSeconds:0.0} 秒" +
             (current.ForegroundChanges == 0 ? "" : $" · 切换前台 {current.ForegroundChanges} 次") +
             $" · 最大延迟 {maxLate:0.##} {current.Timing.Unit}";
         void Report(bool batchFailed)
         {
             string finalMessage = batchFailed ? "注入被系统拒绝。" : message;
             string finalState = batchFailed ? "failed" : state;
+            RunLog.Write("RunStop", $"{current.Name} · {finalState} · " +
+                $"实际执行 {current.Root.Cursor.Completed} 次 · 总步数 {current.StepCount} · " +
+                $"用时 {durationSeconds:0.0} 秒 · 最大延迟 {maxLate:0.##} {current.Timing.Unit} · {finalMessage}");
             Raise(() =>
             {
                 StatusChanged?.Invoke(finalMessage);

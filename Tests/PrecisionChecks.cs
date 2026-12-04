@@ -9,7 +9,7 @@ namespace KeyboardTyper.Checks;
 
 internal static class PrecisionChecks
 {
-    private sealed class Desktop : MacroRuntimeManager.Desktop
+    internal class Desktop : MacroRuntimeManager.Desktop
     {
         internal static readonly InputTarget Target = new(new IntPtr(700), uint.MaxValue);
         internal override InputTarget TargetFromWindow(IntPtr window) => new(window, Target.Process);
@@ -20,10 +20,25 @@ internal static class PrecisionChecks
         internal override bool IsDown(Keys key) => false;
     }
 
+    private sealed class PausedDesktop(ManualResetEventSlim entered, ManualResetEventSlim resume)
+        : Desktop
+    {
+        internal override bool IsDown(Keys key)
+        {
+            if (key == Keys.Escape)
+            {
+                entered.Set();
+                resume.Wait(3000);
+            }
+            return false;
+        }
+    }
+
     internal static void Run()
     {
         CheckLifecycle();
         CheckTickFault();
+        CheckAdmissionTimeout();
         CheckGrid();
         CheckBatch();
         CheckWatchdogDuringBatch();
@@ -105,14 +120,39 @@ internal static class PrecisionChecks
         runtime.DriftCorrected += _ => corrections++;
         Start(runtime, recipe);
         runtime.TickAll();
-        now += 600;
+        now += 401;
         runtime.TickAll();
+        now++;
         runtime.TickAll();
-        Check(clicks.SequenceEqual(new[] { 20000L, 20600L }) && corrections == 1, "Late slots were replayed.");
-        now += 200;
+        Check(clicks.SequenceEqual(new[] { 20000L, 20401L }) && corrections == 1, "Late slots were replayed.");
+        now = 20600;
         runtime.TickAll();
-        Check(clicks.Last() == 20800, "Catch-up changed the grid origin.");
+        Check(clicks.Last() == 20600, "Catch-up changed the grid origin.");
         runtime.StopAll();
+    }
+
+    private static void CheckAdmissionTimeout()
+    {
+        using var entered = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        using var runtime = new MacroRuntimeManager(desktop: new PausedDesktop(entered, resume));
+        var current = Recipe("blocked tick", Wait());
+        var abandoned = Recipe("timed-out request", Wait());
+        runtime.StatusChanged += _message => { int ignored = runtime.RunningCount; };
+        Start(runtime, current);
+        try
+        {
+            Check(entered.Wait(1000), "The scheduler did not enter the blocked tick.");
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            string? result = runtime.Start(Desktop.Target, IntPtr.Zero, Keys.None, abandoned, false,
+                admissionTimeout: TimeSpan.FromMilliseconds(150));
+            Check(result?.Contains("宏引擎无响应") == true && watch.ElapsedMilliseconds < 1500,
+                "Start did not return while the worker held the runtime lock.");
+            Console.WriteLine($"M2-5 admission timeout: returned after {watch.ElapsedMilliseconds} ms while tick was blocked.");
+        }
+        finally { resume.Set(); }
+        Start(runtime, Recipe("queue drained", Wait()));
+        Check(!runtime.RunningMacroIds.Contains(abandoned.Id), "An abandoned request started after the scheduler recovered.");
     }
 
     private static void CheckBatch()

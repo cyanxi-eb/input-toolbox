@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace KeyboardTyper;
@@ -21,6 +22,7 @@ internal static class Program
         }
 
         using var form = new MainForm();
+        _ = Task.Run(RunLog.Cleanup);
         Application.Run(form);
     }
 }

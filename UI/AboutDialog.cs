@@ -38,7 +38,7 @@ internal sealed class AboutDialog : Form
             ? $"{version.Major}.{version.Minor}.{version.Build}"
             : "0.5.1";
 
-    private static string Describe(string dataDirectory)
+    internal static string Describe(string dataDirectory)
     {
         var text = new StringBuilder();
         text.AppendLine($"数据目录：{dataDirectory}");

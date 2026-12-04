@@ -7,7 +7,7 @@ using System.Windows.Forms;
 namespace KeyboardTyper;
 
 internal sealed class MacroRun(MacroRecipe macro, InputTarget target, IntPtr toolbox, Keys triggerKey, bool pinFocus,
-    IntPtr focus, bool locked, bool strict, Func<long>? milliseconds = null) : IDisposable
+    IntPtr focus, bool locked, bool strict, DateTime wallStartedAt, Func<long>? milliseconds = null) : IDisposable
 {
     internal readonly bool Strict = strict;
     internal readonly string Name = macro.Name;
@@ -19,12 +19,28 @@ internal sealed class MacroRun(MacroRecipe macro, InputTarget target, IntPtr too
     internal readonly bool PinFocus = pinFocus;
     internal readonly Stopwatch Host = Stopwatch.StartNew();
     private readonly long startedAt = milliseconds?.Invoke() ?? 0;
-    internal long Elapsed() => milliseconds is null ? Host.ElapsedMilliseconds : milliseconds() - startedAt;
+    private DateTime previousWall = wallStartedAt;
+    private long previousRaw, paused;
+    private long RawElapsed() => milliseconds is null ? Host.ElapsedMilliseconds : milliseconds() - startedAt;
+    internal long Elapsed() => RawElapsed() - paused;
+    internal (long Now, long SleepMs) SampleTime(DateTime wall)
+    {
+        long raw = RawElapsed();
+        long gap = raw - previousRaw;
+        double extraWallMs = (wall - previousWall).TotalMilliseconds - gap;
+        previousRaw = raw;
+        previousWall = wall;
+        if (extraWallMs <= 5000)
+            return (raw - paused, 0);
+        paused += Math.Max(0, gap);
+        return (raw - paused, (long)extraWallMs);
+    }
     internal readonly MacroLane Root = new(macro.Steps, macro.Timing ?? new(), 0);
     internal readonly List<MacroLane> Lanes = [];
     internal long? CounterSample;
     internal double MaxLate;
     internal long? LastDriftReport;
+    internal long SkippedRepeats;
     internal readonly ClockSettings Timing = macro.Timing ?? new();
     internal readonly int StepInterval = macro.Timing?.Kind switch
     {

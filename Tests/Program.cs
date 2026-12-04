@@ -20,6 +20,7 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        string? checksDirectory = null;
         try
         {
             if (args.Length == 0 && Environment.GetEnvironmentVariable(DesktopChecks.ReportVariable) is string report)
@@ -27,9 +28,9 @@ internal static class Program
                 DesktopChecks.Receive(report);
                 return 0;
             }
-            if (args.Length == 2 && args[0] == "--input-receiver")
+            if (args.Length is 2 or 3 && args[0] == "--input-receiver")
             {
-                GestureDesktopChecks.Receive(args[1]);
+                GestureDesktopChecks.Receive(args[1], args.Length == 3 && args[2] == "endurance");
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--precision-idle")
@@ -37,6 +38,8 @@ internal static class Program
                 PrecisionChecks.CheckIdle();
                 return 0;
             }
+            checksDirectory = Path.Combine(Path.GetTempPath(), $"InputToolbox-checks-{Guid.NewGuid():N}");
+            AppSettings.UseChecksDirectory(checksDirectory);
             CheckLoops();
             CheckClocks();
             CheckLibraryAndCode();
@@ -69,10 +72,11 @@ internal static class Program
             bool skipped = false;
             if (args.Length == 1 && args[0] == "--desktop")
                 skipped = DesktopChecks.Run();
-            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or "--desktop-triggers" or "--desktop-precision")
+            else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or
+                     "--desktop-triggers" or "--desktop-precision" or "--desktop-endurance")
                 skipped = GestureDesktopChecks.Run(args[0], concurrent: args[0] == "--desktop-concurrent",
                     lanes: args[0] == "--desktop-lanes", triggers: args[0] == "--desktop-triggers",
-                    precision: args[0] == "--desktop-precision");
+                    precision: args[0] == "--desktop-precision", endurance: args[0] == "--desktop-endurance");
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")
@@ -83,9 +87,18 @@ internal static class Program
                 RenderParallelDialog(args[1]);
             else if (args.Length == 2 && args[0] is "--palette" or "--compact-palette")
                 RenderForm(args[1], compact: args[0] == "--compact-palette", openPalette: true);
-            else if (args.Length is 2 or 3 && args[0] == "--control")
-                CommandChecks.CheckHost(Path.GetFullPath(args[1]), args.Length == 3 ? args[2] : null);
-            if (skipped) return 3;
+            else if (args.Length is >= 2 and <= 4 && args[0] == "--control")
+            {
+                bool desktop = args.Skip(2).Contains("--desktop-precision");
+                CommandChecks.CheckHost(Path.GetFullPath(args[1]), args.Skip(2).FirstOrDefault(arg => arg != "--desktop-precision"));
+                if (desktop && GestureDesktopChecks.Run("--desktop-precision", precision: true))
+                    Console.WriteLine("Control desktop precision: skipped (desktop exit 3).");
+            }
+            if (skipped)
+            {
+                Console.WriteLine($"Macro checks passed (desktop checks SKIPPED: {args[0]}).");
+                return 3;
+            }
             Console.WriteLine("Macro checks passed.");
             return 0;
         }
@@ -93,6 +106,17 @@ internal static class Program
         {
             Console.Error.WriteLine(error);
             return 1;
+        }
+        finally
+        {
+            if (checksDirectory is not null && RunLog.WaitForWrites(2000) && Directory.Exists(checksDirectory))
+            {
+                try { Directory.Delete(checksDirectory, recursive: true); }
+                catch (Exception error) when (MacroLibrary.IsStorageError(error))
+                {
+                    Console.Error.WriteLine("Could not remove the temporary settings and log directory.");
+                }
+            }
         }
     }
 
@@ -176,6 +200,19 @@ internal static class Program
             Expect(store.Save([new RunHistoryEntry { StartedLocal = DateTime.Now, Report = "示例运行" }]),
                 "Run history did not save.");
             Expect(store.Load().Single().Report == "示例运行", "Run history did not reload.");
+            int originalLimit = AppSettings.Current.HistoryLimit;
+            try
+            {
+                var entries = Enumerable.Range(0, 25).Select(index => new RunHistoryEntry
+                {
+                    StartedLocal = DateTime.Now.AddMinutes(index), Report = $"历史 {index}",
+                }).ToArray();
+                Expect(store.Save(entries), "History limit fixture did not save.");
+                AppSettings.Current.HistoryLimit = 20;
+                Expect(store.Load().Count == 20 && store.Load().First().Report == "历史 5",
+                    "History store did not preserve the newest entries under a reduced limit.");
+            }
+            finally { AppSettings.Current.HistoryLimit = originalLimit; }
         }
         finally
         {

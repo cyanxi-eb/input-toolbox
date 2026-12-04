@@ -28,7 +28,7 @@ internal sealed class MacroScheduler : IDisposable
     internal void Wake() => wake.Set();
     internal bool Joined { get; private set; }
 
-    internal T Invoke<T>(Func<T> work)
+    internal T Invoke<T>(Func<T> work, TimeSpan? timeout = null)
     {
         if (Thread.CurrentThread == thread)
             return work();
@@ -39,12 +39,15 @@ internal sealed class MacroScheduler : IDisposable
                 throw new ObjectDisposedException(nameof(MacroScheduler));
             requests.Enqueue(() =>
             {
-                try { completion.SetResult(work()); }
-                catch (Exception error) { completion.SetException(error); }
+                if (completion.Task.IsCanceled)
+                    return;
+                try { completion.TrySetResult(work()); }
+                catch (Exception error) { completion.TrySetException(error); }
             });
             Wake();
         }
-        if (!completion.Task.Wait(TimeSpan.FromSeconds(5)))
+        if (!((IAsyncResult)completion.Task).AsyncWaitHandle.WaitOne(timeout ?? TimeSpan.FromSeconds(5)) &&
+            completion.TrySetCanceled())
             throw new TimeoutException("调度线程在 5 秒内没有响应。");
         return completion.Task.GetAwaiter().GetResult();
     }

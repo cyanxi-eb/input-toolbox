@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace KeyboardTyper;
 
@@ -77,12 +78,16 @@ internal static class PowerGuard
 
     private static void Apply(bool allowSleepPrevention, bool screenAlwaysOn)
     {
-        // The two switches are independent: screen-on can be requested without
-        // preventing system sleep, and vice versa.
-        uint flags = Continuous | (allowSleepPrevention ? SystemRequired : 0) |
-            (screenAlwaysOn ? DisplayRequired : 0);
-        Volatile.Write(ref lastFlags, unchecked((int)flags));
-        SetThreadExecutionState(flags);
+        uint flags = allowSleepPrevention
+            ? Continuous | SystemRequired | (screenAlwaysOn ? DisplayRequired : 0)
+            : Continuous;
+        uint previous = unchecked((uint)LastFlags);
+        if (flags == previous || (flags == Continuous && previous == 0))
+            return;
+        if (SetThreadExecutionState(flags) != 0)
+            Volatile.Write(ref lastFlags, unchecked((int)flags));
+        else
+            RunLog.Write("PowerRequestFailed", $"Windows 未接受电源请求 0x{flags:X8}。");
     }
 
     internal static void Release() =>
@@ -107,11 +112,7 @@ internal static class PowerGuard
             }
         });
 
-    private static void Clear()
-    {
-        Volatile.Write(ref lastFlags, unchecked((int)Continuous));
-        SetThreadExecutionState(Continuous);
-    }
+    private static void Clear() => Apply(false, false);
 
     private static void Loop()
     {
@@ -138,7 +139,7 @@ internal static class PowerGuard
             return;
         }
 
-        using var done = new ManualResetEventSlim(false);
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             Work.Add(() =>
@@ -149,7 +150,7 @@ internal static class PowerGuard
                 }
                 finally
                 {
-                    done.Set();
+                    done.TrySetResult(true);
                 }
             });
         }
@@ -158,7 +159,8 @@ internal static class PowerGuard
             // The process is exiting and the queue is already closed; nothing left to guard.
             return;
         }
-        done.Wait(CallTimeoutMs);
+        if (!done.Task.Wait(CallTimeoutMs))
+            RunLog.Write("PowerRequestFailed", "电源线程未在 2 秒内确认请求。");
     }
 
     [DllImport("kernel32.dll")]

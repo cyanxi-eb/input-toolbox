@@ -21,7 +21,7 @@ internal sealed class MainForm : Form
     private readonly ControlService control;
     private readonly Label targetLabel = Theme.Label("上一个窗口 · 尚未找到");
     private readonly Label status = Theme.Label("就绪");
-    private readonly Queue<string> history = new();
+    private readonly Queue<RunHistoryEntry> history = new();
     private readonly WindowsInput.ForegroundHandler foregroundHandler;
     private readonly ShortcutBinding quickShortcut;
     private readonly ShortcutBinding macroShortcut;
@@ -69,26 +69,39 @@ internal sealed class MainForm : Form
         dataMenu.Items.Add("导入数据…", null, (_, _) => ImportData());
         dataMenu.Items.Add("导出数据…", null, (_, _) => ExportData());
         dataButton.Click += (_, _) => dataMenu.Show(dataButton, new Point(0, dataButton.Height));
-        settingsButton.Click += (_, _) => ShowSettings();
         aboutButton.Click += (_, _) => ShowAbout();
         dataButton.Disposed += (_, _) => dataMenu.Dispose();
         var header = Theme.Row(title, macroTab, commandTab, dataButton, settingsButton, aboutButton);
         var storedHistory = historyStore.Load();
-        foreach (var item in storedHistory.Skip(Math.Max(0, storedHistory.Count - AppSettings.Current.HistoryLimit)))
-            history.Enqueue(item.Report);
+        foreach (var item in storedHistory)
+            history.Enqueue(item);
         var workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        workspace.Controls.AddRange([macros, commands]);
+        var settingsPage = new SettingsPage(ApplySettings, SetStatus) { Visible = false };
+        workspace.Controls.AddRange([macros, commands, settingsPage]);
         void ShowCommands(bool show)
         {
+            settingsPage.Visible = false;
             macros.Visible = !show;
             commands.Visible = show;
             title.Text = show ? "命令工作台" : "宏工作台";
             macroTab.BackColor = show ? Color.White : Theme.AccentLight;
             commandTab.BackColor = show ? Theme.AccentLight : Color.White;
+            settingsButton.BackColor = Color.White;
         }
         ShowCommands(false);
         macroTab.Click += (_, _) => ShowCommands(false);
         commandTab.Click += (_, _) => ShowCommands(true);
+        settingsButton.Click += (_, _) =>
+        {
+            macros.Visible = commands.Visible = false;
+            settingsPage.SetAbout(dataDirectory, quickShortcut?.Configured.ToString() ?? Hotkey.Default.ToString());
+            settingsPage.RefreshRecent();
+            settingsPage.Visible = true;
+            settingsPage.BringToFront();
+            title.Text = "设置";
+            macroTab.BackColor = commandTab.BackColor = Color.White;
+            settingsButton.BackColor = Theme.AccentLight;
+        };
 
         targetLabel.AutoSize = status.AutoSize = false;
         targetLabel.Dock = status.Dock = DockStyle.Fill;
@@ -159,7 +172,15 @@ internal sealed class MainForm : Form
             {
                 foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
                 triggers = new MacroTriggers(Handle, () => Enabled,
-                    (macro, key) => Start(macro, key, previous: false), Record,
+                    (macro, key) => Start(macro, key, previous: false, source: macro.Trigger?.Kind switch
+                    {
+                        TriggerKind.Key => "单键触发",
+                        TriggerKind.MouseButton => "鼠标触发",
+                        TriggerKind.Interval => "定间隔触发",
+                        TriggerKind.Daily => "每日触发",
+                        TriggerKind.Foreground => "前台应用触发",
+                        _ => "方案快捷键",
+                    }), Record,
                     runtime.FindRunId, (macroId, runId) => runtime.StopRun(macroId, runId));
                 emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
                 quickShortcut.SetArmed(true);
@@ -183,16 +204,15 @@ internal sealed class MainForm : Form
         dialog.ShowDialog(this);
     }
 
-    private void ShowSettings()
+    private void ApplySettings()
     {
-        using var dialog = new SettingsDialog(() =>
-        {
-            runtime.ConfigureSettings();
-            if (macros.TriggersArmed)
-                ConfigureTriggers();
-            SetStatus("设置已保存，并已应用到正在运行的宏。");
-        });
-        dialog.ShowDialog(this);
+        runtime.ConfigureSettings();
+        bool needsTrim = history.Count > AppSettings.Current.HistoryLimit;
+        while (history.Count > AppSettings.Current.HistoryLimit)
+            history.Dequeue();
+        SetStatus(needsTrim && !historyStore.Save(history)
+            ? "设置已保存，运行历史暂未能写入磁盘。"
+            : "设置已保存。");
     }
 
     private WorkspaceData SavedData() => new()
@@ -395,7 +415,8 @@ internal sealed class MainForm : Form
                 programTarget.Process != foreground.Process)
                 throw new ControlError("target_inactive", "请在命令工作台绑定目标窗口，再将该窗口置于前台。");
         }
-        if (runtime.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false, requireLock: true) is string error)
+        if (runtime.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false, requireLock: true,
+            source: "本机接口") is string error)
             throw new ControlError("macro_start_failed", error);
         var run = runs.Add(macro.Name, "macro", true);
         run.Cancel = () => runtime.StopRun(macro.Id);
@@ -417,11 +438,12 @@ internal sealed class MainForm : Form
         int limit = Math.Max(1, AppSettings.Current.HistoryLimit);
         while (history.Count >= limit)
             history.Dequeue();
-        history.Enqueue($"{DateTime.Now:HH:mm:ss} · {report}");
-        historyStore.Save(history.Select(item => new RunHistoryEntry
+        DateTime now = DateTime.Now;
+        history.Enqueue(new RunHistoryEntry
         {
-            StartedLocal = DateTime.Now, Report = item,
-        }));
+            StartedLocal = now, Report = $"{now:HH:mm:ss} · {report}",
+        });
+        historyStore.Save(history);
     }
 
     private void ShowHistory()
@@ -430,7 +452,7 @@ internal sealed class MainForm : Form
             StartPosition = FormStartPosition.CenterParent, Font = Font, ShowInTaskbar = false };
         dialog.Controls.Add(new TextBox { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true,
             ScrollBars = ScrollBars.Vertical, Text = history.Count == 0 ? "还没有运行记录。" :
-                string.Join(Environment.NewLine, history.Reverse()) });
+                string.Join(Environment.NewLine, history.Reverse().Select(item => item.Report)) });
         dialog.ShowDialog(this);
     }
 
@@ -505,12 +527,12 @@ internal sealed class MainForm : Form
     private void SendQuickText(Keys trigger)
     {
         if (macros.Scratch is MacroRecipe scratch)
-            Start(scratch, trigger, previous: false, pinFocus: true);
+            Start(scratch, trigger, previous: false, pinFocus: true, source: "快速粘贴");
         else
             SetStatus("请先在宏工作台粘贴临时文字。");
     }
 
-    private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false)
+    private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false, string? source = null)
     {
         var diagnosis = MacroRuntimeManager.Diagnose(macro, lastTarget);
         if (diagnosis.Count != 0)
@@ -522,7 +544,7 @@ internal sealed class MainForm : Form
             return;
 
         InputTarget target = previous ? lastTarget : WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
-        runtime.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus);
+        runtime.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus, source: source);
     }
 
     private void RememberWindow(IntPtr window)

@@ -416,7 +416,8 @@ internal sealed class InputBroker : IDisposable
         {
             if (disposed)
                 return;
-            long cutoff = now() - Volatile.Read(ref watchdogMs);
+            int threshold = Volatile.Read(ref watchdogMs);
+            long cutoff = now() - threshold;
             var expired = heldKeys.Values.Concat(heldButtons.Values).SelectMany(x => x)
                 .Where(x => x.Value <= cutoff).Select(x => x.Key).Distinct().ToArray();
             if (expired.Length == 0)
@@ -430,16 +431,21 @@ internal sealed class InputBroker : IDisposable
             {
                 foreach (var owner in expired)
                 {
+                    var inputs = heldKeys.Where(pair => pair.Value.ContainsKey(owner))
+                        .Select(pair => Hotkey.KeyName(pair.Key))
+                        .Concat(heldButtons.Where(pair => pair.Value.ContainsKey(owner))
+                            .Select(pair => MacroStep.ButtonName(pair.Key)));
+                    string held = string.Join("、", inputs);
                     fault = null;
                     if (ReleaseOwner(owner))
                     {
-                        int threshold = Volatile.Read(ref watchdogMs);
-                        string message = $"输入引擎 {threshold / 1000.0:0.###} 秒无响应，已释放按住的键。";
+                        string message = $"输入引擎 {threshold / 1000.0:0.###} 秒无响应，已释放按住的键：{held}。";
                         Fault?.Invoke(message);
                         HoldExpired?.Invoke(owner, message);
                     }
                     else
-                        HoldExpired?.Invoke(owner, fault ?? "输入引擎无响应，无法释放按住的键。");
+                        HoldExpired?.Invoke(owner, $"输入引擎 {threshold / 1000.0:0.###} 秒无响应，无法释放 {held}。" +
+                            (fault is null ? "" : " " + fault));
                 }
             }
             finally

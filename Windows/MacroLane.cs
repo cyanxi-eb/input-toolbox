@@ -24,7 +24,7 @@ internal sealed class MacroLane(IReadOnlyList<MacroStep> steps, ClockSettings ti
     internal long ScheduleIndex;
     internal double ScheduleOrigin;
     internal double GestureDue, MotionOrigin;
-    internal long HostWaitUntil, NextMove;
+    internal long HostWaitUntil;
     internal Point MotionStart;
     internal IntPtr StepFocus;
     internal int Offset;
