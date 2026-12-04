@@ -78,11 +78,11 @@ internal sealed class MacroPage : UserControl
     private bool dirty;
     private bool temporary;
     private IReadOnlyCollection<Guid> runningIds = Array.Empty<Guid>();
+    private readonly Dictionary<Guid, string> progresses = [];
     private bool running => runningIds.Contains(draftId);
     private int selected = -1;
     private int paletteIndex;
     private Guid draftId = Guid.NewGuid();
-    private string? progress;
 
     internal event Action<string>? StatusChanged;
     internal event Action? PlayRequested;
@@ -400,14 +400,29 @@ internal sealed class MacroPage : UserControl
         var bounds = e.Bounds;
         bounds.Inflate(-8, 0);
         var macro = presets.Items[e.Index] as MacroRecipe;
-        string label = (macro?.Favorite == true ? "★ " : "") + presets.Items[e.Index];
+        bool marked = macro?.Enabled == true && runningIds.Contains(macro.Id);
+        string label = MacroLabel(macro, marked);
+        if (marked)
+        {
+            using var dot = new SolidBrush(Theme.Accent);
+            e.Graphics.FillEllipse(dot, e.Bounds.Left + 2, e.Bounds.Top + (e.Bounds.Height - 6) / 2, 6, 6);
+            bounds.X += 10;
+            bounds.Width -= 10;
+            label = label.Substring(2);
+        }
         TextRenderer.DrawText(e.Graphics, label, presets.Font, bounds,
             macro?.Enabled == false ? Theme.Muted : selectedItem ? Theme.Accent : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix |
             TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         if ((e.State & DrawItemState.Focus) != 0 && presets.Focused)
             e.DrawFocusRectangle();
     }
+    internal static string MacroLabel(MacroRecipe? macro, bool running) =>
+        (running && macro?.Enabled == true ? "● " : "") +
+        (macro?.Favorite == true ? "★ " : "") + (macro?.Name ?? "当前草稿");
+
     internal MacroRecipe? Scratch { get; private set; }
+    internal IReadOnlyDictionary<Guid, string> RunProgress => progresses;
+    internal string DetailText => detail.Text;
     internal IReadOnlyList<MacroRecipe> ArmedRecipes => ActiveScheme.Macros.Where(macro => macro.Enabled).ToArray();
     internal string? TriggerConflict => MacroTrigger.ValidateTriggers(ActiveScheme.Macros);
     internal IReadOnlyList<MacroScheme> SavedSchemes => workspace.Schemes;
@@ -441,23 +456,28 @@ internal sealed class MacroPage : UserControl
 
     internal void SetRunning(IReadOnlyCollection<Guid> ids)
     {
+        bool membershipChanged = runningIds.Count != ids.Count || runningIds.Any(id => !ids.Contains(id));
         runningIds = ids;
+        foreach (Guid id in progresses.Keys.Where(id => !ids.Contains(id)).ToArray())
+            progresses.Remove(id);
         if (!running)
         {
-            progress = null;
             timeline.SetPlaying(-1);
             sequence.SetPlaying(-1);
         }
+        if (membershipChanged)
+            presets.Invalidate();
         RefreshButtons();
     }
 
     internal void SetProgress(Guid id, int step, string message)
     {
-        if (id != draftId)
-            return;
-        progress = message;
-        timeline.SetPlaying(step);
-        sequence.SetPlaying(step);
+        progresses[id] = message;
+        if (id == draftId)
+        {
+            timeline.SetPlaying(step);
+            sequence.SetPlaying(step);
+        }
         RefreshButtons();
     }
 
@@ -615,6 +635,7 @@ internal sealed class MacroPage : UserControl
     {
         play.Enabled = !running && steps.Count > 0;
         stop.Enabled = runningIds.Count > 0;
+        stop.Text = runningIds.Count > 1 ? $"全部停止（{runningIds.Count}）" : "全部停止";
         save.Enabled = steps.Count > 0 && (dirty || activeId is null);
         edit.Enabled = copy.Enabled = remove.Enabled = selected >= 0;
         up.Enabled = selected > 0;
@@ -622,9 +643,11 @@ internal sealed class MacroPage : UserControl
         delete.Enabled = activeId.HasValue;
         undo.Enabled = undoSteps.Count > 0;
         redo.Enabled = redoSteps.Count > 0;
-        detail.Text = running && progress is not null ? progress :
+        string message = running && progresses.TryGetValue(draftId, out string progress) ? progress :
             selected < 0 ? (steps.Count == 0 ? "添加第一个动作，或粘贴临时文字。" : $"{steps.Count} 步 · 可拖动或使用方向键选择") :
                 $"第 {selected + 1} 步 · {steps[selected].TypeName} · {Describe(steps[selected])}";
+        detail.Text = runningIds.Count > 1 ? $"{runningIds.Count} 个宏运行中 · {message}" :
+            runningIds.Count == 1 && !running ? $"另一个宏正在运行 · {message}" : message;
     }
 
     private string Describe(MacroStep step) => step.Kind == ActionKind.Wait ? $"{step.Duration} {step.UnitLabel(Unit)}" : step.Description;
@@ -972,7 +995,6 @@ internal sealed class MacroPage : UserControl
         loading = true;
         activeId = scratch ? null : recipe?.Id;
         draftId = recipe?.Id ?? Guid.NewGuid();
-        progress = null;
         timeline.SetPlaying(-1);
         sequence.SetPlaying(-1);
         temporary = scratch;

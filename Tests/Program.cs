@@ -56,6 +56,7 @@ internal static class Program
             CheckSequenceEditing();
             CheckParallelEditing();
             CheckScratchText();
+            CheckRunningIndicators();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
             LaneChecks.Run();
@@ -837,6 +838,31 @@ internal static class Program
             File.Delete(Path.Combine(folder, "macros.v2"));
             Directory.Delete(folder);
         }
+    }
+
+    private static void CheckRunningIndicators()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-indicators-" + Guid.NewGuid().ToString("N"));
+        using var page = new MacroPage(new MacroLibrary(folder));
+        var current = page.Current;
+        var other = new MacroRecipe { Name = "后台宏" };
+        var stop = (Button)typeof(MacroPage).GetField("stop", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(page)!;
+        page.SetRunning([current.Id, other.Id]);
+        page.SetProgress(current.Id, 1, "第 2 步 · 键盘");
+        page.SetProgress(other.Id, 2, "第 3 步 · 鼠标");
+        Expect(page.RunProgress.Count == 2 && page.RunProgress[current.Id] == "第 2 步 · 键盘" &&
+            page.RunProgress[other.Id] == "第 3 步 · 鼠标", "A background run lost its progress.");
+        Expect(page.DetailText == "2 个宏运行中 · 第 2 步 · 键盘" && stop.Text == "全部停止（2）",
+            "The status and stop button did not report both running macros.");
+        Expect(MacroPage.MacroLabel(other, true).StartsWith("● ", StringComparison.Ordinal) &&
+            !MacroPage.MacroLabel(other, false).Contains("●") && !MacroPage.MacroLabel(null, true).Contains("●"),
+            "The running mark was missing or appeared on an inactive row.");
+        page.SetRunning([other.Id]);
+        Expect(page.RunProgress.Count == 1 && page.DetailText.StartsWith("另一个宏正在运行 · ", StringComparison.Ordinal),
+            "Stopping the current run did not leave the other run visible.");
+        page.SetRunning([]);
+        Expect(page.RunProgress.Count == 0 && stop.Text == "全部停止", "Stopped runs left stale progress or button text.");
+        Console.WriteLine("Running indicators: 2 runs tracked, detail and label prefer the running macro");
     }
 
     private static MacroRecipe OrderFixture(string name) => new()
