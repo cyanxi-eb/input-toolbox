@@ -562,6 +562,13 @@ internal static class Program
         drop.Invoke(timeline, [new DragEventArgs(new DataObject(ActionKind.Launch), 0, first.X, first.Y,
             DragDropEffects.Copy, DragDropEffects.Copy)]);
         Expect(added == (ActionKind.Launch, 0), "Dropping a palette action did not preserve its type and insertion slot.");
+
+        timeline.ShowSteps([TextStep("A"), TextStep("B"), TextStep("C")], -1, "ms");
+        Rectangle middle = timeline.StepBounds(1);
+        var beforeMiddle = timeline.PointToScreen(new Point(middle.Left + 6, middle.Top + 4));
+        drop.Invoke(timeline, [new DragEventArgs(new DataObject(2), 0, beforeMiddle.X, beforeMiddle.Y,
+            DragDropEffects.Move, DragDropEffects.Move)]);
+        Expect(moved == (2, 1), "Dragging between same-moment actions ignored the target row.");
     }
 
     private static void CheckSequenceEditing()
@@ -670,6 +677,15 @@ internal static class Program
         Expect(dialog.DialogResult == DialogResult.OK && dialog.Result is { Kind: ActionKind.Parallel },
             "A valid two-lane group should close the dialog with a Parallel step.");
         Console.WriteLine("Parallel editing: saving a valid 2-lane group returns a Parallel step");
+
+        using var selectionDialog = new ParallelGroupDialog(null, "ms");
+        selectionDialog.AppendStep(0, Delay(100));
+        selectionDialog.AppendStep(0, Delay(200));
+        var stepList = (ListBox)typeof(ParallelGroupDialog).GetField("stepList", instance)!.GetValue(selectionDialog)!;
+        var up = (Button)typeof(ParallelGroupDialog).GetField("up", instance)!.GetValue(selectionDialog)!;
+        var down = (Button)typeof(ParallelGroupDialog).GetField("down", instance)!.GetValue(selectionDialog)!;
+        stepList.SelectedIndex = 1;
+        Expect(up.Enabled && !down.Enabled, "Selecting the last lane action did not update its move buttons.");
 
         string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-parallel-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);

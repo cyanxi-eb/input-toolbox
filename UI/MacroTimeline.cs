@@ -473,7 +473,17 @@ internal sealed class MacroTimeline : UserControl
         base.OnDragLeave(e);
     }
 
-    private int Insertion(DragEventArgs e) => InsertionAtX(PointToClient(new Point(e.X, e.Y)).X);
+    private int Insertion(DragEventArgs e)
+    {
+        Point point = PointToClient(new Point(e.X, e.Y));
+        int hit = point.X >= Gutter ? At(point) : -1;
+        if (hit >= 0 && (lengths[hit] == 0 || (hit > 0 && starts[hit - 1] == starts[hit])))
+        {
+            Rectangle block = StepBounds(hit);
+            return point.X < block.Left + block.Width / 2 ? hit : hit + 1;
+        }
+        return InsertionAtX(point.X);
+    }
 
     protected override void OnDragDrop(DragEventArgs e)
     {

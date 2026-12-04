@@ -105,6 +105,11 @@ internal sealed class ParallelGroupDialog : Form
         up.Click += (_, _) => MoveStep(-1);
         down.Click += (_, _) => MoveStep(1);
         stepList.DoubleClick += (_, _) => EditStep();
+        stepList.SelectedIndexChanged += (_, _) =>
+        {
+            if (!syncing)
+                RefreshButtons();
+        };
         save.Click += (_, _) => Save();
 
         Controls.Add(Theme.Stack(new Padding(18),
@@ -190,7 +195,7 @@ internal sealed class ParallelGroupDialog : Form
             return;
         int index = stepList.SelectedIndex >= 0 ? stepList.SelectedIndex + 1 : lanes[current].Count;
         lanes[current].Insert(index, step);
-        RefreshSteps();
+        RefreshLanes();
         stepList.SelectedIndex = index;
     }
 
@@ -216,7 +221,7 @@ internal sealed class ParallelGroupDialog : Form
         if (current < 0 || current >= lanes.Count || index < 0 || index >= lanes[current].Count)
             return;
         lanes[current].RemoveAt(index);
-        RefreshSteps();
+        RefreshLanes();
         if (lanes[current].Count > 0)
             stepList.SelectedIndex = Math.Min(index, lanes[current].Count - 1);
     }
