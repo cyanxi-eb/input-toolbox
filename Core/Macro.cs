@@ -358,6 +358,22 @@ internal sealed class MacroTrigger
 
     internal static string? ValidateTriggers(IEnumerable<MacroRecipe> macros)
     {
+        foreach (var (first, duplicate) in TriggerConflicts(macros))
+        {
+            var trigger = duplicate.Trigger!;
+            string name = trigger.Kind switch
+            {
+                TriggerKind.Shortcut => $"快捷键 {new Hotkey(trigger.Modifiers, trigger.Key)}",
+                TriggerKind.Key => $"键 {Hotkey.KeyName(trigger.Key)}",
+                _ => $"鼠标键 {MacroStep.ButtonName(trigger.Button)}",
+            };
+            return $"「{first.Name}」和「{duplicate.Name}」绑定了同一个{name}。";
+        }
+        return null;
+    }
+
+    internal static IEnumerable<(MacroRecipe First, MacroRecipe Duplicate)> TriggerConflicts(IEnumerable<MacroRecipe> macros)
+    {
         var seen = new Dictionary<(TriggerKind Kind, Modifiers Modifiers, int Code), MacroRecipe>();
         foreach (var macro in macros)
         {
@@ -373,15 +389,8 @@ internal sealed class MacroTrigger
                 seen.Add(binding, macro);
                 continue;
             }
-            string name = kind switch
-            {
-                TriggerKind.Shortcut => $"快捷键 {new Hotkey(trigger.Modifiers, trigger.Key)}",
-                TriggerKind.Key => $"键 {Hotkey.KeyName(trigger.Key)}",
-                _ => $"鼠标键 {MacroStep.ButtonName(trigger.Button)}",
-            };
-            return $"「{first.Name}」和「{macro.Name}」绑定了同一个{name}。";
+            yield return (first, macro);
         }
-        return null;
     }
 
     private static bool IsExeName(string? value) => value is { Length: >= 5 and <= 100 } &&

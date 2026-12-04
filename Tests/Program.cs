@@ -61,6 +61,7 @@ internal static class Program
             CheckScratchText();
             CheckRunningIndicators();
             CheckSchemeManage();
+            CheckTriggerOverview();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
             LaneChecks.Run();
@@ -970,6 +971,52 @@ internal static class Program
         finally
         {
             File.Delete(workspaceFile);
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void CheckTriggerOverview()
+    {
+        var first = OrderFixture("方案宏 A");
+        var second = OrderFixture("方案宏 B");
+        first.Trigger = second.Trigger = new MacroTrigger
+            { Kind = TriggerKind.Shortcut, Key = Keys.F8, Modifiers = Modifiers.Ctrl | Modifiers.Alt };
+        string folder = Path.Combine(Path.GetTempPath(), $"InputToolbox-overview-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var library = new MacroLibrary(folder);
+            Expect(library.TrySave(MacroWorkspace.Create([first, second])), "Trigger overview fixture could not save.");
+            var macros = library.Load().Schemes.Single().Macros;
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+            DataGridView Grid(TriggerOverviewDialog dialog) =>
+                (DataGridView)typeof(TriggerOverviewDialog).GetField("grid", instance)!.GetValue(dialog)!;
+            string Warning(TriggerOverviewDialog dialog) =>
+                ((Label)typeof(TriggerOverviewDialog).GetField("warning", instance)!.GetValue(dialog)!).Text;
+            Color red = Color.FromArgb(198, 40, 40);
+            using (var overview = new TriggerOverviewDialog(macros, _ => { }))
+            {
+                var grid = Grid(overview);
+                Expect(grid.Rows.Count == 2 && grid.Rows.Cast<DataGridViewRow>().All(row => row.DefaultCellStyle.ForeColor == red),
+                    "Both enabled conflict rows must be red.");
+                Expect(Warning(overview) == MacroTrigger.ValidateTriggers(macros) &&
+                    Warning(overview).Contains(first.Name) && Warning(overview).Contains(second.Name),
+                    "Overview did not show the shared conflict warning.");
+            }
+            macros[1].Enabled = false;
+            Guid selected = Guid.Empty;
+            using var disabled = new TriggerOverviewDialog(macros, id => selected = id);
+            var disabledGrid = Grid(disabled);
+            Expect(disabledGrid.Rows.Count == 2 && (string)disabledGrid.Rows[1].Cells[3].Value == "已停用" &&
+                disabledGrid.Rows.Cast<DataGridViewRow>().All(row => row.DefaultCellStyle.ForeColor != red) &&
+                !Warning(disabled).Contains(second.Name), "A disabled binding remained a conflict.");
+            typeof(DataGridView).GetMethod("OnCellDoubleClick", instance)!.Invoke(disabledGrid, [new DataGridViewCellEventArgs(0, 1)]);
+            Expect(selected == second.Id, "Double-click did not select the row's macro.");
+            Console.WriteLine("Trigger overview: conflicts colored, double-click selects the macro");
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
             Directory.Delete(folder);
         }
     }

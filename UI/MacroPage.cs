@@ -262,6 +262,7 @@ internal sealed class MacroPage : UserControl
         menus.Items.Add("时钟与触发", null, (_, _) => EditSettings());
         menus.Items.Add("宏代码", null, (_, _) => EditMacroCode());
         menus.Items.Add("快捷键", null, (_, _) => ShortcutSettingsRequested?.Invoke());
+        menus.Items.Add("触发器总览…", null, (_, _) => ShowTriggerOverview());
         menus.Items.Add("运行记录", null, (_, _) => LogRequested?.Invoke());
         var stopCurrent = menus.Items.Add("停止当前宏", null, (_, _) => StopCurrentRequested?.Invoke(draftId));
         menus.Opening += (_, _) => stopCurrent.Enabled = running;
@@ -1078,6 +1079,20 @@ internal sealed class MacroPage : UserControl
         allowProgram = dialog.AllowProgram;
         MarkDirty();
         RefreshSteps(selected);
+    }
+
+    private void ShowTriggerOverview()
+    {
+        using var dialog = new TriggerOverviewDialog(ActiveScheme.Macros, id =>
+        {
+            if (ActiveScheme.Macros.Find(macro => macro.Id == id) is not MacroRecipe recipe ||
+                (activeId == id && !temporary) || !ConfirmDiscard())
+                return;
+            if (!MatchesFilter(recipe, filter.Text.Trim()))
+                filter.Clear();
+            LoadDraft(recipe);
+        });
+        dialog.ShowDialog(this);
     }
 
     private void EditMacroCode()
