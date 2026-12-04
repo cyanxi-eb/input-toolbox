@@ -10,6 +10,7 @@ namespace KeyboardTyper;
 internal sealed class MacroPage : UserControl
 {
     private readonly MacroLibrary storage;
+    private readonly Func<string> readClipboard;
     private MacroWorkspace workspace;
     private readonly ComboBox schemes = Picker("宏方案");
     private readonly ListBox presets = new()
@@ -92,16 +93,17 @@ internal sealed class MacroPage : UserControl
     internal event Action? LogRequested;
     internal event Action? PreflightRequested;
 
-    internal MacroPage(MacroLibrary? library)
+    internal MacroPage(MacroLibrary? library, Func<string>? readClipboard = null)
     {
         storage = library ?? new MacroLibrary();
+        this.readClipboard = readClipboard ?? (() => Clipboard.GetText(TextDataFormat.UnicodeText));
         workspace = storage.Load();
         var schemeOptions = Theme.Button("方案 ▾");
         schemeOptions.MinimumSize = new Size(56, 32);
         schemeOptions.Padding = new Padding(3, 0, 3, 0);
         schemeOptions.Margin = new Padding(0, 0, 2, 0);
         var create = Theme.Button("＋ 新建宏");
-        var paste = Theme.Button("粘贴临时文字");
+        var paste = Theme.Button("粘贴临时文字（替代草稿）");
         var options = Theme.Button("更多 ▾");
         var shortcuts = Theme.Button("快捷键");
         var add = Theme.Button("＋ 添加动作");
@@ -252,6 +254,7 @@ internal sealed class MacroPage : UserControl
         menus.Items.Add("运行记录", null, (_, _) => LogRequested?.Invoke());
         var stopCurrent = menus.Items.Add("停止当前宏", null, (_, _) => StopCurrentRequested?.Invoke(draftId));
         menus.Opening += (_, _) => stopCurrent.Enabled = running;
+        menus.Items.Add("插入临时文字动作", null, (_, _) => InsertClipboardText(NextInsertion()));
         menus.Items.Add("复制当前宏", null, (_, _) => DuplicateMacro());
         menus.Items.Add(new ToolStripSeparator());
         menus.Items.Add("清除临时文字", null, (_, _) => ClearScratch());
@@ -260,9 +263,10 @@ internal sealed class MacroPage : UserControl
         shortcuts.Click += (_, _) => ShortcutSettingsRequested?.Invoke();
         var before = stepMenu.Items.Add("在选中动作前插入", null, (_, _) => ShowPalette(selected));
         stepMenu.Items.Add("在选中动作后插入", null, (_, _) => ShowPalette(NextInsertion()));
+        var pasteAction = stepMenu.Items.Add("在选中动作后插入剪贴板文字", null, (_, _) => InsertClipboardText(NextInsertion()));
         var copyAction = stepMenu.Items.Add("复制步骤", null, (_, _) => CopyStep());
         var deleteAction = stepMenu.Items.Add("移除步骤", null, (_, _) => Remove());
-        stepMenu.Opening += (_, _) => before.Enabled = copyAction.Enabled = deleteAction.Enabled = selected >= 0;
+        stepMenu.Opening += (_, _) => before.Enabled = copyAction.Enabled = deleteAction.Enabled = pasteAction.Enabled = selected >= 0;
         sequence.ContextMenuStrip = stepMenu;
 
         name.TextChanged += (_, _) => MarkDirty();
@@ -460,29 +464,51 @@ internal sealed class MacroPage : UserControl
     internal void PasteClipboard()
     {
         if (running)
-            return;
-        string text;
-        try
         {
-            text = Clipboard.GetText(TextDataFormat.UnicodeText);
-        }
-        catch (ExternalException)
-        {
-            StatusChanged?.Invoke("暂时无法读取剪贴板，请重试。");
+            StatusChanged?.Invoke("宏正在运行，暂不能替换草稿。");
             return;
         }
-        if (text.Length == 0)
-        {
-            StatusChanged?.Invoke("剪贴板没有文字。");
-            return;
-        }
-        if (!ConfirmDiscard())
+        if (ReadClipboardText() is not string text || !ConfirmDiscard())
             return;
 
         var draft = new MacroRecipe { Name = "临时输入", Steps = [new MacroStep { Kind = ActionKind.Text, Text = text }] };
         LoadDraft(draft, scratch: true);
         Scratch = draft;
         StatusChanged?.Invoke("已添加临时文字动作。");
+    }
+
+    internal bool InsertClipboardText(int index)
+    {
+        if (running)
+        {
+            StatusChanged?.Invoke("宏正在运行，暂不能修改动作。");
+            return false;
+        }
+        if (ReadClipboardText() is not string text)
+            return false;
+
+        index = Math.Max(0, Math.Min(index, steps.Count));
+        RememberSteps();
+        steps.Insert(index, new MacroStep { Kind = ActionKind.Text, Text = text });
+        FinishEdit(index, updateScratch: false);
+        StatusChanged?.Invoke($"已插入 {text.Length} 个字符。");
+        return true;
+    }
+
+    private string? ReadClipboardText()
+    {
+        try
+        {
+            string text = readClipboard();
+            if (text.Length != 0)
+                return text;
+            StatusChanged?.Invoke("剪贴板没有文字。");
+        }
+        catch (ExternalException)
+        {
+            StatusChanged?.Invoke("暂时无法读取剪贴板，请重试。");
+        }
+        return null;
     }
 
     internal bool ConfirmDiscard() => !dirty || MessageBox.Show(this, "放弃未保存的修改？", "宏工作台",
@@ -564,14 +590,14 @@ internal sealed class MacroPage : UserControl
         palette.SelectNextControl(null, true, true, true, false);
     }
 
-    private void MarkDirty()
+    private void MarkDirty(bool updateScratch = true)
     {
         if (!loading)
         {
             dirty = name.Text != savedName || !ReferenceEquals(clock, savedClock) ||
                 !ReferenceEquals(trigger, savedTrigger) || triggerEnabled != savedTriggerEnabled || allowProgram != savedAllowProgram ||
                 favorite.Checked != savedFavorite || lockTarget != savedLockTarget || !steps.SequenceEqual(savedSteps);
-            if (temporary)
+            if (temporary && updateScratch)
                 Scratch = steps.Count == 1 && steps[0].Kind == ActionKind.Text &&
                     !string.IsNullOrEmpty(steps[0].Text) ? new MacroRecipe { Id = draftId, Name = "临时输入", Steps = [steps[0]] } : null;
             UpdateState();
@@ -837,11 +863,11 @@ internal sealed class MacroPage : UserControl
         FinishEdit(Math.Min(selected, steps.Count - 1));
     }
 
-    private void FinishEdit(int index)
+    private void FinishEdit(int index, bool updateScratch = true)
     {
         paletteArea.Hide();
         RefreshSteps(index);
-        MarkDirty();
+        MarkDirty(updateScratch);
     }
 
     private void RememberSteps()
@@ -919,6 +945,7 @@ internal sealed class MacroPage : UserControl
             return;
         }
         PopulatePresets();
+        Scratch = null;
         LoadDraft(scheme.Macros.FirstOrDefault());
     }
 
@@ -1096,8 +1123,11 @@ internal sealed class MacroPage : UserControl
             macros[index] = recipe;
         if (SaveMacros(macros))
         {
+            bool clearedScratch = Scratch is not null;
+            Scratch = null;
             LoadDraft(recipe, keepHistory: true);
-            StatusChanged?.Invoke(TriggerConflict ?? "宏已加密保存。");
+            string status = TriggerConflict ?? "宏已加密保存。";
+            StatusChanged?.Invoke(clearedScratch ? status + " 快速粘贴已清空。" : status);
         }
     }
 
@@ -1125,6 +1155,7 @@ internal sealed class MacroPage : UserControl
             return;
         if (SaveMacros(ActiveScheme.Macros.Where(recipe => recipe.Id != id).ToList()))
         {
+            Scratch = null;
             LoadDraft(null);
             StatusChanged?.Invoke("宏已删除。");
         }

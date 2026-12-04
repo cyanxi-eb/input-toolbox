@@ -123,11 +123,17 @@ internal sealed class MacroStepDialog : Form
             (Theme.Row(capture), SizeType.AutoSize, 0)));
 
         var variableOptions = Theme.Row(useVariable, textVariable);
-        var textOptions = Theme.Stack(Padding.Empty, (variableOptions, SizeType.AutoSize, 0), (text, SizeType.Percent, 100));
+        var paste = Theme.Button("从剪贴板粘贴");
+        var textLength = Theme.Label("已隐藏 · 0 个字符");
+        text.TextChanged += (_, _) => textLength.Text = $"已隐藏 · {text.TextLength} 个字符";
+        paste.Click += (_, _) => PasteText();
+        var textOptions = Theme.Stack(Padding.Empty, (variableOptions, SizeType.AutoSize, 0),
+            (text, SizeType.Percent, 100), (Theme.Row(paste, textLength), SizeType.AutoSize, 0));
         useVariable.CheckedChanged += (_, _) =>
         {
             text.Enabled = !useVariable.Checked;
             textVariable.Enabled = useVariable.Checked;
+            paste.Enabled = textLength.Enabled = !useVariable.Checked;
         };
         textVariable.Enabled = false;
         var browse = Theme.Button("选择 EXE");
@@ -212,6 +218,33 @@ internal sealed class MacroStepDialog : Form
     };
 
     private ActionKind KindAt(int index) => index >= 0 && index < kinds.Length ? kinds[index] : kinds[0];
+
+    private void PasteText()
+    {
+        string content;
+        try
+        {
+            content = Clipboard.GetText(TextDataFormat.UnicodeText);
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            hint.Text = "暂时无法读取剪贴板，请重试。";
+            return;
+        }
+        if (content.Length == 0)
+        {
+            hint.Text = "剪贴板没有文字。";
+            return;
+        }
+        if (text.TextLength != 0 && MessageBox.Show(this,
+            $"用剪贴板文字替换当前的 {text.TextLength} 个字符？", "从剪贴板粘贴", MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+
+        text.Text = content;
+        text.Focus();
+        text.SelectionStart = text.TextLength;
+    }
 
     private void ShowEditor()
     {

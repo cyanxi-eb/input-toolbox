@@ -55,6 +55,7 @@ internal static class Program
             CheckTimelineInsertion();
             CheckSequenceEditing();
             CheckParallelEditing();
+            CheckScratchText();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
             LaneChecks.Run();
@@ -781,6 +782,55 @@ internal static class Program
             var texts = ExecuteSteps(editor.Current).Select(step => step.Text).ToArray();
             Expect(texts.SequenceEqual(["B", "A"]), "Swapping same-moment cards did not change the execution order.");
             Console.WriteLine("Same-moment order: " + string.Join(", ", texts));
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void CheckScratchText()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-scratch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var store = new MacroLibrary(folder);
+            string original = "第一行" + Environment.NewLine + "第二行";
+            string clipboard = original;
+            bool unavailable = false;
+            using var page = new MacroPage(store, () => unavailable
+                ? throw new System.Runtime.InteropServices.ExternalException()
+                : clipboard);
+            string status = "";
+            page.StatusChanged += message => status = message;
+            page.PasteClipboard();
+            var scratch = page.Scratch;
+            Expect(scratch?.Steps.Single().Text == original &&
+                store.Load().Schemes.Single().Macros.Count == 0, "Pasting must keep the exact text in memory only.");
+
+            clipboard = "插入文本";
+            Expect(page.InsertClipboardText(0) && ReferenceEquals(page.Scratch, scratch) &&
+                page.Current.Steps.Count == 2 && page.Current.Steps[0].Text == clipboard,
+                "Insertion into a temporary draft changed the quick-paste entry.");
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+            typeof(MacroPage).GetMethod("RestoreHistory", instance)!.Invoke(page, [false]);
+            typeof(MacroPage).GetMethod("Save", instance)!.Invoke(page, null);
+            Expect(page.Scratch is null && SavedRecipe(store, "临时输入").Steps.Single().Text == original,
+                "Saving did not persist the exact text or clear quick paste.");
+            Expect(page.InsertClipboardText(0) && page.Current.Name == "临时输入" && page.Scratch is null &&
+                page.Current.Steps.Count == 2 && page.Current.Steps[0].Text == clipboard,
+                "Inserting clipboard text replaced or renamed the saved draft.");
+            unavailable = true;
+            Expect(!page.InsertClipboardText(0) && status == "暂时无法读取剪贴板，请重试。" &&
+                page.Current.Steps.Count == 2, "An unavailable clipboard changed the draft.");
+            page.SetRunning([page.Current.Id]);
+            Expect(!page.InsertClipboardText(0) && status == "宏正在运行，暂不能修改动作。" &&
+                page.Current.Steps.Count == 2, "Inserting clipboard text changed a running macro draft.");
+            page.PasteClipboard();
+            Expect(status == "宏正在运行，暂不能替换草稿。", "Replacing a running draft should explain why it is blocked.");
+            Console.WriteLine("Scratch text: paste, save clears, insert keeps draft");
         }
         finally
         {
