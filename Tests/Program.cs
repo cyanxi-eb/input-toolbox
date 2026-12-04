@@ -92,7 +92,10 @@ internal static class Program
                 bool desktop = args.Skip(2).Contains("--desktop-precision");
                 CommandChecks.CheckHost(Path.GetFullPath(args[1]), args.Skip(2).FirstOrDefault(arg => arg != "--desktop-precision"));
                 if (desktop && GestureDesktopChecks.Run("--desktop-precision", precision: true))
+                {
+                    skipped = true;
                     Console.WriteLine("Control desktop precision: skipped (desktop exit 3).");
+                }
             }
             if (skipped)
             {
