@@ -62,6 +62,7 @@ internal static class Program
             CheckRunningIndicators();
             CheckSchemeManage();
             CheckTriggerOverview();
+            CheckListReorder();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
             LaneChecks.Run();
@@ -1013,6 +1014,43 @@ internal static class Program
             typeof(DataGridView).GetMethod("OnCellDoubleClick", instance)!.Invoke(disabledGrid, [new DataGridViewCellEventArgs(0, 1)]);
             Expect(selected == second.Id, "Double-click did not select the row's macro.");
             Console.WriteLine("Trigger overview: conflicts colored, double-click selects the macro");
+        }
+        finally
+        {
+            File.Delete(Path.Combine(folder, "macros.v2"));
+            Directory.Delete(folder);
+        }
+    }
+
+    private static void CheckListReorder()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), $"InputToolbox-list-order-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var library = new MacroLibrary(folder);
+            Expect(library.TrySave(MacroWorkspace.Create([OrderFixture("List order")])), "List order fixture could not save.");
+            using var page = new MacroPage(library);
+            const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+            var pageType = typeof(MacroPage);
+            ((RadioButton)pageType.GetField("listView", instance)!.GetValue(page)!).Checked = true;
+            var select = pageType.GetMethod("Select", instance, null, [typeof(int)], null)!;
+            ActionKind[] Order() => ExecuteSteps(page.Current).Select(step => step.Kind).ToArray();
+            var original = Order();
+            select.Invoke(page, [0]);
+            Expect(page.HandleEditorKey(Keys.Alt | Keys.Up) && Order().SequenceEqual(original),
+                "Alt+Up at the first row must be consumed without moving the step.");
+            Expect(page.HandleEditorKey(Keys.Alt | Keys.Down) && Order().SequenceEqual([ActionKind.Text, ActionKind.Wait, ActionKind.Keys]),
+                "Alt+Down did not move the selected step in execution order.");
+            var reordered = Order();
+            Expect(page.HandleEditorKey(Keys.Alt | Keys.Up) && Order().SequenceEqual(original),
+                "Alt+Up did not move the selected step back.");
+            Expect(page.HandleEditorKey(Keys.Control | Keys.Z) && Order().SequenceEqual(reordered),
+                "List keyboard reorder could not be undone.");
+            select.Invoke(page, [2]);
+            Expect(page.HandleEditorKey(Keys.Alt | Keys.Down) && Order().SequenceEqual(reordered),
+                "Alt+Down at the last row must be consumed without moving the step.");
+            Console.WriteLine("List reorder: Alt+Up/Down moves the selected step");
         }
         finally
         {

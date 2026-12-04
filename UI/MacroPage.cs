@@ -558,6 +558,14 @@ internal sealed class MacroPage : UserControl
 
         switch (keys)
         {
+            case Keys.Alt | Keys.Up when listView.Checked:
+                if (selected > 0)
+                    MoveStep(selected, selected - 1);
+                return true;
+            case Keys.Alt | Keys.Down when listView.Checked:
+                if (selected >= 0 && selected < steps.Count - 1)
+                    MoveStep(selected, selected + 1);
+                return true;
             case Keys.Control | Keys.Z:
                 RestoreHistory(redo: false);
                 return true;
