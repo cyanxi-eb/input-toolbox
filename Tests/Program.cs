@@ -66,6 +66,7 @@ internal static class Program
             LaneChecks.Run();
             TriggerChecks.Run();
             PrecisionChecks.Run();
+            PrecisionChecks.CheckSleepNotification();
             SettingsChecks.Run();
             DriftChecks.Run();
             LogChecks.Run();

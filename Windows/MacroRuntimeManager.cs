@@ -28,6 +28,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     private readonly Func<long>? milliseconds;
     private readonly Func<DateTime> utcNow;
     private int maxConcurrentRuns;
+    private int resumeGeneration;
     private bool ticking, disposed;
 
     internal MacroRuntimeManager(InputBroker? broker = null, bool autoStart = true, Desktop? desktop = null,
@@ -67,6 +68,7 @@ internal sealed class MacroRuntimeManager : IDisposable
     }
 
     internal bool SchedulerJoined => scheduler?.Joined ?? true;
+    internal void NotifyResumed() => Interlocked.Increment(ref resumeGeneration);
 
     private void Raise(Action callback)
     {
@@ -167,7 +169,8 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
 
         var run = new MacroRun(macro, target, toolbox, triggerKey, pinFocus, focus,
-            startsWithInput, requireLock || macro.LockTarget || pinFocus, utcNow(), milliseconds);
+            startsWithInput, requireLock || macro.LockTarget || pinFocus, utcNow(), milliseconds)
+            { ResumeGeneration = Volatile.Read(ref resumeGeneration) };
         var settings = AppSettings.Current;
         PowerGuard.Acquire(settings.PreventSleep, settings.KeepScreenOn);
         if (!commit())
@@ -257,12 +260,13 @@ internal sealed class MacroRuntimeManager : IDisposable
                 using (var batch = broker.Batch())
                 {
                     activeBatch = batch;
+                    int generation = Volatile.Read(ref resumeGeneration);
                     foreach (var run in runs.ToArray())
                     {
                         if (!runs.Contains(run))
                             continue;
                         batch.RunId = run.RunId;
-                        try { Advance(run); }
+                        try { Advance(run, generation); }
                         catch (Exception) { Stop(run, broker.TakeFault() ?? "宏内部错误。"); }
                     }
                 }
@@ -303,13 +307,16 @@ internal sealed class MacroRuntimeManager : IDisposable
         return broker.ReleaseOwner(lane.GestureOwner) & broker.ReleaseOwner(lane.Owner);
     }
 
-    private void Advance(MacroRun current)
+    private void Advance(MacroRun current, int generation)
     {
-        var (now, sleepMs) = current.SampleTime(utcNow());
-        if (sleepMs > 0)
+        bool powerResumed = generation != current.ResumeGeneration;
+        current.ResumeGeneration = generation;
+        var (now, sleepMs) = current.SampleTime(utcNow(), powerResumed);
+        bool resumed = powerResumed || sleepMs > 0;
+        if (resumed)
         {
-            double seconds = sleepMs / 1000.0;
-            RunLog.Write("StallResume", $"{current.Name} · 睡眠特征间隔 {seconds:0.0} 秒 · 从原进度继续");
+            string reason = powerResumed ? "电源恢复事件" : $"睡眠特征间隔 {sleepMs / 1000.0:0.0} 秒";
+            RunLog.Write("StallResume", $"{current.Name} · {reason} · 从原进度继续");
             Raise(() => DriftCorrected?.Invoke($"{current.Name} · StallResume · 从原进度继续运行。"));
         }
         long? sample = current.Counter?.Latest;
@@ -319,7 +326,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         {
             if (!runs.Contains(current))
                 return;
-            AdvanceLane(current, lane, now, sample, sleepMs > 0);
+            AdvanceLane(current, lane, now, sample, resumed);
         }
     }
 

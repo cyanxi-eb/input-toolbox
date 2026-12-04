@@ -61,6 +61,51 @@ internal static class PrecisionChecks
         Check(cpu / elapsed < 0.01 && runtime.SchedulerJoined, "Idle scheduler consumed CPU or failed to join.");
     }
 
+    internal static void CheckSleepNotification()
+    {
+        long now = 0;
+        DateTime wall = new(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        using var runtime = new MacroRuntimeManager(autoStart: false, desktop: new Desktop(),
+            milliseconds: () => now, utcNow: () => wall);
+        int notifications = 0;
+        runtime.DriftCorrected += message =>
+        {
+            if (message.Contains("StallResume"))
+                notifications++;
+        };
+        var first = Recipe("sleep notification A", new MacroStep { Kind = ActionKind.Wait, Milliseconds = 3000 });
+        var second = Recipe("sleep notification B", new MacroStep { Kind = ActionKind.Wait, Milliseconds = 3000 });
+        void Advance(long qpcMilliseconds, long wallMilliseconds)
+        {
+            now += qpcMilliseconds;
+            wall = wall.AddMilliseconds(wallMilliseconds);
+            runtime.TickAll();
+        }
+
+        Start(runtime, first);
+        Start(runtime, second);
+        Advance(0, 0);
+        Advance(1000, 1000);
+        runtime.NotifyResumed();
+        Advance(90_000, 90_000);
+        Check(runtime.RunningCount == 2 && notifications == 2, "A power resume was lost or shortened a concurrent wait.");
+        Advance(1000, 1000);
+        Check(runtime.RunningCount == 2 && notifications == 2, "A resume notification was processed twice.");
+        Advance(1000, 1000);
+        Check(!runtime.IsRunning && notifications == 2, "The two waits did not finish after their remaining duration.");
+        foreach (var macro in new[] { first, second })
+            Check(RunLog.RecentLines.Count(line => line.Contains($"\tStallResume\t{macro.Name} · 电源恢复事件")) == 1,
+                "A resume did not produce exactly one log entry per run.");
+
+        Start(runtime, first);
+        Advance(0, 0);
+        Advance(1000, 1000);
+        Advance(1000, 1400);
+        Advance(1000, 1000);
+        Check(!runtime.IsRunning && notifications == 2, "Ordinary timing or a wall-clock correction reported a resume.");
+        Console.WriteLine("Sleep notification: resume event rebases without shortening waits");
+    }
+
     private static void CheckLifecycle()
     {
         using var ticked = new ManualResetEventSlim();

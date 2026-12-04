@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace KeyboardTyper;
 
@@ -17,6 +18,7 @@ internal sealed class MainForm : Form
     private readonly RunHistoryStore historyStore;
     private readonly string dataDirectory;
     private readonly MacroRuntimeManager runtime = new();
+    private bool watchingPower;
     private readonly RunLedger runs = new();
     private readonly ControlService control;
     private readonly Label targetLabel = Theme.Label("上一个窗口 · 尚未找到");
@@ -195,7 +197,23 @@ internal sealed class MainForm : Form
                 else if (foregroundHook == IntPtr.Zero)
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
             };
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            watchingPower = true;
         }
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+            runtime.NotifyResumed();
+    }
+
+    private void UnwatchPower()
+    {
+        if (!watchingPower)
+            return;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        watchingPower = false;
     }
 
     private void ShowAbout()
@@ -501,6 +519,7 @@ internal sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        UnwatchPower();
         localServer?.Dispose();
         localServer = null;
         runs.Changed -= ObserveRun;
@@ -520,7 +539,10 @@ internal sealed class MainForm : Form
     protected override void Dispose(bool disposing)
     {
         if (disposing)
+        {
+            UnwatchPower();
             runtime.Dispose();
+        }
         base.Dispose(disposing);
     }
 

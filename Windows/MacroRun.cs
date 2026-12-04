@@ -21,19 +21,21 @@ internal sealed class MacroRun(MacroRecipe macro, InputTarget target, IntPtr too
     private readonly long startedAt = milliseconds?.Invoke() ?? 0;
     private DateTime previousWall = wallStartedAt;
     private long previousRaw, paused;
+    internal int ResumeGeneration;
     private long RawElapsed() => milliseconds is null ? Host.ElapsedMilliseconds : milliseconds() - startedAt;
     internal long Elapsed() => RawElapsed() - paused;
-    internal (long Now, long SleepMs) SampleTime(DateTime wall)
+    internal (long Now, long SleepMs) SampleTime(DateTime wall, bool powerResumed)
     {
         long raw = RawElapsed();
         long gap = raw - previousRaw;
         double extraWallMs = (wall - previousWall).TotalMilliseconds - gap;
         previousRaw = raw;
         previousWall = wall;
-        if (extraWallMs <= 5000)
+        long inferredSleepMs = extraWallMs > 5000 ? (long)extraWallMs : 0;
+        if (!powerResumed && inferredSleepMs == 0)
             return (raw - paused, 0);
         paused += Math.Max(0, gap);
-        return (raw - paused, (long)extraWallMs);
+        return (raw - paused, inferredSleepMs);
     }
     internal readonly MacroLane Root = new(macro.Steps, macro.Timing ?? new(), 0);
     internal readonly List<MacroLane> Lanes = [];
