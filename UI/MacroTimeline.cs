@@ -308,7 +308,7 @@ internal sealed class MacroTimeline : UserControl
             Rectangle bounds = StepBounds(resizeIndex);
             if (!bounds.IsEmpty)
             {
-                int width = Math.Max(MinBlock, (int)Math.Round(resizeMs * PixelsPerMs));
+                int width = (int)Math.Min(MaxAxisPixels, Math.Max(MinBlock, Math.Round(resizeMs * PixelsPerMs)));
                 using var dash = new Pen(Theme.Accent, 2) { DashStyle = DashStyle.Dash };
                 g.DrawRectangle(dash, bounds.Left, bounds.Top, width, bounds.Height);
                 TextRenderer.DrawText(g, $"{resizeMs} ms", bold,
@@ -402,7 +402,7 @@ internal sealed class MacroTimeline : UserControl
         if (resizing)
         {
             long delta = (long)Math.Round((e.X - resizeOriginX) / PixelsPerMs);
-            resizeMs = Math.Min(86_400_000, Math.Max(0, resizeOriginal + delta));
+            resizeMs = Math.Max(0, resizeOriginal + delta);
             Invalidate();
             return;
         }

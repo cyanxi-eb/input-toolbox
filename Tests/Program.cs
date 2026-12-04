@@ -510,16 +510,20 @@ internal static class Program
         try
         {
             var store = new MacroLibrary(folder);
-            Expect(store.TrySave(MacroWorkspace.Create([new MacroRecipe { Name = "Resize", Steps = [Delay(1000)] }])),
+            var repeated = new MacroStep { Kind = ActionKind.Keys, Key = Keys.A, Repeat = 3, Interval = 100, Hold = 50 };
+            Expect(store.TrySave(MacroWorkspace.Create([new MacroRecipe { Name = "Resize", Steps = [Delay(1000), repeated] }])),
                 "Could not seed the resize fixture.");
             using var editor = new MacroPage(store);
             var resizeStep = typeof(MacroPage).GetMethod("ResizeStep", instance)!;
             var list = (List<MacroStep>)typeof(MacroPage).GetField("steps", instance)!.GetValue(editor)!;
             var before = list[0];
             resizeStep.Invoke(editor, [0, 400L]);
-            Expect(list.Count == 1 && !ReferenceEquals(list[0], before) && list[0].Duration == 400 && before.Duration == 1000,
+            Expect(list.Count == 2 && !ReferenceEquals(list[0], before) && list[0].Duration == 400 && before.Duration == 1000,
                 "Resizing must replace the step object (undo snapshots are shallow) and leave the old value intact.");
             Console.WriteLine("Timeline layout: resizing replaces the step for undo");
+            resizeStep.Invoke(editor, [1, 950L]);
+            Expect(list[1].Hold == 250 && list[1].Repeat == 3 && list[1].Interval == 100 && list[1].EstimateMs(null) == 950,
+                "Resizing a repeated action must divide the remaining duration among its repetitions.");
         }
         finally
         {

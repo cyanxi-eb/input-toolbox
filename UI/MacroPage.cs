@@ -856,13 +856,14 @@ internal sealed class MacroPage : UserControl
     private static MacroStep ResizedGesture(MacroStep step, long value, bool byClock)
     {
         long interval = (long)step.Interval * Math.Max(0, step.Repeat - 1);
-        long hold = Math.Min(86_400_000, Math.Max(0, value - interval));
+        double holdPerRepeat = Math.Round(Math.Max(0, value - interval) / (double)step.Repeat);
+        int hold = (int)Math.Min(Math.Max(86_400_000, step.Hold), holdPerRepeat);
         return new MacroStep
         {
             Kind = step.Kind,
             Key = step.Key, Modifiers = step.Modifiers, Button = step.Button,
             X = step.X, Y = step.Y, Coordinate = step.Coordinate,
-            Repeat = step.Repeat, Interval = step.Interval, Hold = (int)hold,
+            Repeat = step.Repeat, Interval = step.Interval, Hold = hold,
             Unit = byClock ? TimeUnit.Clock : TimeUnit.Milliseconds,
         };
     }
