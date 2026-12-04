@@ -36,7 +36,7 @@ internal sealed class AboutDialog : Form
     private static string VersionText =>
         typeof(AboutDialog).Assembly.GetName().Version is Version version
             ? $"{version.Major}.{version.Minor}.{version.Build}"
-            : "0.5.1";
+            : "0.6.0";
 
     internal static string Describe(string dataDirectory)
     {

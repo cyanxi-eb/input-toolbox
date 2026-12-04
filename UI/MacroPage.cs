@@ -53,7 +53,7 @@ internal sealed class MacroPage : UserControl
     private readonly Label paletteLocation = Theme.Label("");
     private readonly TableLayoutPanel paletteArea;
     private readonly RadioButton sequenceView = ViewOption("序列");
-    private readonly RadioButton timelineView = ViewOption("多轨");
+    private readonly RadioButton timelineView = ViewOption("时间轴");
     private readonly RadioButton listView = ViewOption("列表");
     private readonly CheckBox arm = new() { Text = "启用全部触发器", AutoSize = true, Margin = new Padding(0, 7, 0, 8) };
     private readonly ContextMenuStrip menus = new();
