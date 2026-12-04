@@ -14,6 +14,7 @@ internal sealed class MacroTimeline : UserControl
     private const int MinBlock = 72;
     private const int ResizeHandle = 6;
     private const int MaxRows = 3;
+    private const int MaxAxisPixels = int.MaxValue / 4;
     private const double BasePixelsPerMs = 0.25;
     private static readonly string[] LaneNames = ["键盘", "鼠标", "应用", "AI", "控制"];
     private static readonly Color[] TrackColors =
@@ -32,6 +33,7 @@ internal sealed class MacroTimeline : UserControl
     private readonly int[] rowCounts = new int[LaneNames.Length];
     private readonly int[] overflow = new int[LaneNames.Length];
     private long totalMs;
+    private double basePixelsPerMs = BasePixelsPerMs;
     private int contentPx;
     private int zoomPercent = 100;
     private readonly HScrollBar scroll = new() { Dock = DockStyle.Bottom, SmallChange = 24, AccessibleName = "滚动时间轴" };
@@ -65,7 +67,7 @@ internal sealed class MacroTimeline : UserControl
     internal event Action<int, int>? MoveRequested;
     internal event Action<int, long>? ResizeRequested;
 
-    internal double PixelsPerMs => BasePixelsPerMs * zoomPercent / 100.0;
+    internal double PixelsPerMs => basePixelsPerMs * zoomPercent / 100.0;
 
     internal int ZoomPercent
     {
@@ -112,14 +114,17 @@ internal sealed class MacroTimeline : UserControl
         var taken = new List<(double Left, double Right)>[LaneNames.Length * MaxRows];
         for (int i = 0; i < taken.Length; i++)
             taken[i] = [];
-        long cursor = 0;
+        totalMs = 0;
+        for (int i = 0; i < count; i++)
+        {
+            lengths[i] = Math.Max(0, steps[i].EstimateMs(settings));
+            starts[i] = totalMs;
+            totalMs += lengths[i];
+        }
+        basePixelsPerMs = Math.Min(BasePixelsPerMs, MaxAxisPixels / (2.0 * Math.Max(1, totalMs)));
         contentPx = 0;
         for (int i = 0; i < count; i++)
         {
-            long estimate = steps[i].EstimateMs(settings);
-            lengths[i] = Math.Max(0, estimate);
-            starts[i] = cursor;
-            cursor += lengths[i];
             int track = Track(steps[i].Kind);
             double left = starts[i] * PixelsPerMs;
             double width = Math.Max(MinBlock, lengths[i] * PixelsPerMs);
@@ -145,7 +150,6 @@ internal sealed class MacroTimeline : UserControl
             if (rows[i] < 0)
                 overflow[track]++;
         }
-        totalMs = cursor;
     }
 
     private int ContentWidth => Gutter + contentPx + 24;
@@ -344,7 +348,10 @@ internal sealed class MacroTimeline : UserControl
         foreach (long step in TickSteps)
             if (step * PixelsPerMs >= 64)
                 return step;
-        return TickSteps[TickSteps.Length - 1];
+        long interval = TickSteps[TickSteps.Length - 1];
+        while (interval * PixelsPerMs < 64)
+            interval *= 10;
+        return interval;
     }
 
     private string BlockLabel(int index)

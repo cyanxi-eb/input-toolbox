@@ -545,6 +545,16 @@ internal static class Program
         Console.WriteLine("Timeline insertion: boundaries map by time, not by fixed cell");
         timeline.ShowSteps([], -1, "ms");
         Expect(At(400) == 0, "An empty timeline should always insert at slot 0.");
+
+        var slowClock = new ClockSettings { Kind = ClockKind.Ticks, Rate = 0.01 };
+        var longWait = new MacroStep { Kind = ActionKind.Wait, Unit = TimeUnit.Clock, Milliseconds = 86_400_000 };
+        timeline.ShowSteps([longWait, longWait], -1, slowClock.Unit, slowClock);
+        timeline.ZoomPercent = 200;
+        Rectangle firstLong = timeline.StepBounds(0);
+        Rectangle secondLong = timeline.StepBounds(1);
+        Expect(firstLong.Width > 72 && secondLong.Left > firstLong.Left && secondLong.Right > secondLong.Left &&
+            timeline.StepRange(1) == (8_640_000_000_000L, 17_280_000_000_000L),
+            "Valid long clock durations overflowed the timeline pixel coordinates or changed the represented time.");
     }
 
     private static void CheckTimelineDrop()
