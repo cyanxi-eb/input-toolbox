@@ -141,6 +141,27 @@ internal static class PrecisionChecks
         scheduler.Wake();
         Check(gate.Wait(1000) && count >= 2, "Scheduler did not survive a tick exception.");
         Check(scheduler.Invoke(() => 7) == 7, "Scheduler invoke failed after a tick exception.");
+
+        using var blocked = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var busy = new MacroScheduler(() => 1);
+        busy.Tick += () => { blocked.Set(); release.Wait(3000); };
+        busy.Start();
+        try
+        {
+            Check(blocked.Wait(1000), "The timeout fixture did not block a tick.");
+            try
+            {
+                _ = busy.Invoke(() => 7, TimeSpan.FromMilliseconds(150));
+                throw new InvalidOperationException("A blocked scheduler accepted a request.");
+            }
+            catch (TimeoutException error)
+            {
+                Check(error.Message.Contains("150 毫秒"), "The timeout message did not use the actual deadline.");
+                Console.WriteLine("Scheduler timeout message: " + error.Message);
+            }
+        }
+        finally { release.Set(); }
     }
 
     private static void CheckGrid()

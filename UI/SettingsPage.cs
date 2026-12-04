@@ -17,11 +17,16 @@ internal sealed class SettingsPage : UserControl
     private readonly CheckBox autoArm = new() { AutoSize = true, Text = "启动时自动启用触发器" };
     private readonly CheckBox actionLog = new() { AutoSize = true, Text = "写入动作级事件日志" };
     private readonly Label watchdog = Theme.Label("");
+    private readonly Label dataLimits = Theme.Label("");
     private readonly TextBox about = ReadOnlyText("关于");
     private readonly TextBox recent = ReadOnlyText("最近事件");
+    private readonly Action changed;
+    private readonly Action<string> report;
 
     internal SettingsPage(Action changed, Action<string> report)
     {
+        this.changed = changed;
+        this.report = report;
         Dock = DockStyle.Fill;
         BackColor = Color.White;
         var categories = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "设置分类" };
@@ -43,7 +48,7 @@ internal sealed class SettingsPage : UserControl
                 (Theme.Label("下次启动时应用。"), SizeType.AutoSize, 0)),
             Theme.Stack(new Padding(12),
                 (Theme.Row(Theme.Label("运行历史上限"), history, actionLog), SizeType.AutoSize, 0),
-                (Theme.Label("最近 100 条事件"), SizeType.AutoSize, 0),
+                (dataLimits, SizeType.AutoSize, 0),
                 (recent, SizeType.Percent, 100)),
             Theme.Stack(new Padding(12), (about, SizeType.Percent, 100)),
         ];
@@ -70,7 +75,7 @@ internal sealed class SettingsPage : UserControl
         var folder = Theme.Button("打开设置目录");
         preventSleep.CheckedChanged += (_, _) => screenOn.Enabled = preventSleep.Checked;
         stall.ValueChanged += (_, _) => UpdateWatchdog();
-        defaults.Click += (_, _) => LoadValues(new AppSettings());
+        defaults.Click += (_, _) => RestoreDefaults();
         folder.Click += (_, _) =>
         {
             try
@@ -84,25 +89,36 @@ internal sealed class SettingsPage : UserControl
                 report("无法打开设置目录。");
             }
         };
-        save.Click += (_, _) =>
+        save.Click += (_, _) => Apply(new AppSettings
         {
-            if (!AppSettings.TryApply(new AppSettings
-            {
-                StallSeconds = (int)stall.Value, MaxConcurrentRuns = (int)maxRuns.Value, HistoryLimit = (int)history.Value,
-                PreventSleep = preventSleep.Checked, KeepScreenOn = screenOn.Checked,
-                AutoArmTriggers = autoArm.Checked, ActionLog = actionLog.Checked,
-            }))
-            {
-                report("无法写入设置，继续使用已保存的配置。");
-                return;
-            }
-            LoadValues(AppSettings.Current);
-            changed();
-            RefreshRecent();
-        };
+            StallSeconds = (int)stall.Value, MaxConcurrentRuns = (int)maxRuns.Value, HistoryLimit = (int)history.Value,
+            PreventSleep = preventSleep.Checked, KeepScreenOn = screenOn.Checked,
+            AutoArmTriggers = autoArm.Checked, ActionLog = actionLog.Checked,
+        });
         Controls.Add(Theme.Stack(new Padding(12), (columns, SizeType.Percent, 100),
             (Theme.Row(defaults, folder, save), SizeType.AutoSize, 0)));
         LoadValues(AppSettings.Current);
+    }
+
+    internal bool RestoreDefaults(bool confirm = true)
+    {
+        if (confirm && MessageBox.Show(this, "恢复所有设置为默认值并立即保存？", "恢复默认",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return false;
+        return Apply(new AppSettings());
+    }
+
+    private bool Apply(AppSettings value)
+    {
+        if (!AppSettings.TryApply(value))
+        {
+            report("设置未能写入磁盘。");
+            return false;
+        }
+        LoadValues(AppSettings.Current);
+        changed();
+        RefreshRecent();
+        return true;
     }
 
     private void LoadValues(AppSettings value)
@@ -115,6 +131,7 @@ internal sealed class SettingsPage : UserControl
         screenOn.Checked = value.KeepScreenOn;
         autoArm.Checked = value.AutoArmTriggers;
         actionLog.Checked = value.ActionLog;
+        dataLimits.Text = $"内存事件日志：最近 {RunLog.RecentLimit} 条 · 运行历史：最多 {value.HistoryLimit} 条";
         UpdateWatchdog();
     }
 

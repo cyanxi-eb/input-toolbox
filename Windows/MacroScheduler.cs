@@ -46,9 +46,10 @@ internal sealed class MacroScheduler : IDisposable
             });
             Wake();
         }
-        if (!((IAsyncResult)completion.Task).AsyncWaitHandle.WaitOne(timeout ?? TimeSpan.FromSeconds(5)) &&
+        var limit = timeout ?? TimeSpan.FromSeconds(5);
+        if (!((IAsyncResult)completion.Task).AsyncWaitHandle.WaitOne(limit) &&
             completion.TrySetCanceled())
-            throw new TimeoutException("调度线程在 5 秒内没有响应。");
+            throw new TimeoutException($"调度线程在 {limit.TotalMilliseconds:0} 毫秒内没有响应。");
         return completion.Task.GetAwaiter().GetResult();
     }
 

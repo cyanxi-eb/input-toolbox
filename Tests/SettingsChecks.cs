@@ -75,6 +75,7 @@ internal static class SettingsChecks
             var roundTrip = AppSettings.Load(dir);
             Check(roundTrip.StallSeconds == 42 && roundTrip.MaxConcurrentRuns == 3 && !roundTrip.ActionLog,
                 "Settings round trip changed values.");
+            CheckSettingsDefaults();
             Console.WriteLine("M2-5 settings defaults, clamp, damaged-file recovery and round trip passed.");
         }
         finally
@@ -82,6 +83,30 @@ internal static class SettingsChecks
             if (Directory.Exists(dir))
                 Directory.Delete(dir, true);
         }
+    }
+
+    private static void CheckSettingsDefaults()
+    {
+        var original = AppSettings.Current;
+        try
+        {
+            Check(AppSettings.TryApply(new AppSettings { HistoryLimit = 73, StallSeconds = 42, MaxConcurrentRuns = 3 }),
+                "The settings page fixture could not save its non-default values.");
+            int applications = 0;
+            using var page = new SettingsPage(() => applications++, _ => { });
+            var label = (System.Windows.Forms.Label)typeof(SettingsPage).GetField("dataLimits",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(page)!;
+            Check(RunLog.RecentLimit == 100 && label.Text.Contains("100") && label.Text.Contains("73"),
+                "Settings did not distinguish recent event lines from run history.");
+            Check(page.RestoreDefaults(confirm: false) && applications == 1 && File.Exists(AppSettings.SettingsPath),
+                "Restoring defaults did not save and apply settings in one operation.");
+            var saved = AppSettings.Load();
+            Check(AppSettings.Current.HistoryLimit == 200 && saved.HistoryLimit == 200 &&
+                saved.StallSeconds == 60 && saved.MaxConcurrentRuns == 8 && label.Text.Contains("200"),
+                "Restored settings or the data page did not reflect the defaults.");
+            Console.WriteLine("Settings defaults: saved and applied; event limit 100, history limit 200");
+        }
+        finally { Check(AppSettings.TryApply(original), "Could not restore isolated settings."); }
     }
 
     private static void Check(bool condition, string message)

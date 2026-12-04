@@ -10,6 +10,7 @@ namespace KeyboardTyper;
 
 internal static class RunLog
 {
+    internal const int RecentLimit = 100;
     private const int MaxFileBytes = 2_000_000;
     private static readonly ConcurrentQueue<(DateTime When, string Line)> Queue = new();
     private static readonly List<string> Recent = [];
@@ -28,7 +29,7 @@ internal static class RunLog
         detail = detail.Replace("\r", " ").Replace("\n", " ").Replace("\t", " ");
         lock (Gate)
         {
-            while (Recent.Count >= 100)
+            while (Recent.Count >= RecentLimit)
                 Recent.RemoveAt(0);
             Recent.Add($"{now:yyyy-MM-dd HH:mm:ss.fff}	{eventName}	{detail}");
         }

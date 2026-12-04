@@ -33,6 +33,7 @@ internal sealed class MacroTimeline : UserControl
     private readonly int[] rowCounts = new int[LaneNames.Length];
     private readonly int[] overflow = new int[LaneNames.Length];
     private long totalMs;
+    private bool hasUnknownDuration;
     private double basePixelsPerMs = BasePixelsPerMs;
     private int contentPx;
     private int zoomPercent = 100;
@@ -115,9 +116,12 @@ internal sealed class MacroTimeline : UserControl
         for (int i = 0; i < taken.Length; i++)
             taken[i] = [];
         totalMs = 0;
+        hasUnknownDuration = false;
         for (int i = 0; i < count; i++)
         {
-            lengths[i] = Math.Max(0, steps[i].EstimateMs(settings));
+            long estimate = steps[i].EstimateMs(settings);
+            hasUnknownDuration |= estimate < 0;
+            lengths[i] = Math.Max(0, estimate);
             starts[i] = totalMs;
             totalMs += lengths[i];
         }
@@ -262,6 +266,7 @@ internal sealed class MacroTimeline : UserControl
         using var marker = new Pen(Theme.Accent, 2);
         using var active = new Pen(Color.FromArgb(20, 113, 92), 2);
         using var bold = new Font(Font, FontStyle.Bold);
+        using var compactNumber = new Font(Font.FontFamily, 9, FontStyle.Bold, GraphicsUnit.Pixel);
         using var grip = new Pen(Color.FromArgb(80, 0, 0, 0));
         TextRenderer.DrawText(g, "时间 →", Font, new Point(10, 7), Theme.Muted);
         for (int i = 0; i < LaneNames.Length; i++)
@@ -273,9 +278,13 @@ internal sealed class MacroTimeline : UserControl
             g.DrawLine(lines, 0, top, Width, top);
         }
         DrawTicks(g, lines);
-        TextRenderer.DrawText(g, $"缩放 {zoomPercent}% · Ctrl+滚轮", Font,
-            new Rectangle(Math.Max(Gutter, Width - 200), 5, 190, Header - 5), Theme.Muted,
-            TextFormatFlags.Right | TextFormatFlags.NoPrefix);
+        string caption = (hasUnknownDuration ? "? = 时长未知（等待窗口或 AI）  ·  " : "") + $"缩放 {zoomPercent}% · Ctrl+滚轮";
+        int captionWidth = Math.Min(Math.Max(0, Width - Gutter), TextRenderer.MeasureText(g, caption, Font).Width + 10);
+        var captionBounds = new Rectangle(Width - captionWidth, 0, captionWidth, Header);
+        using var headerFill = new SolidBrush(BackColor);
+        g.FillRectangle(headerFill, captionBounds);
+        TextRenderer.DrawText(g, caption, Font, captionBounds, Theme.Muted,
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         for (int i = 0; i < steps.Count; i++)
         {
             Rectangle bounds = StepBounds(i);
@@ -297,6 +306,9 @@ internal sealed class MacroTimeline : UserControl
                 TextRenderer.DrawText(g, BlockLabel(i), bold, text, Theme.Text,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
+            else
+                TextRenderer.DrawText(g, (i + 1).ToString(), compactNumber, bounds, Theme.Text,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         }
         for (int track = 0; track < LaneNames.Length; track++)
             if (overflow[track] > 0)

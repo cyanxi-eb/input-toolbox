@@ -9,6 +9,7 @@ namespace KeyboardTyper;
 
 internal sealed class MacroPage : UserControl
 {
+    private const long MaxHold = 86_400_000;
     private readonly MacroLibrary storage;
     private readonly Func<string> readClipboard;
     private MacroWorkspace workspace;
@@ -857,7 +858,7 @@ internal sealed class MacroPage : UserControl
     {
         long interval = (long)step.Interval * Math.Max(0, step.Repeat - 1);
         double holdPerRepeat = Math.Round(Math.Max(0, value - interval) / (double)step.Repeat);
-        int hold = (int)Math.Min(Math.Max(86_400_000, step.Hold), holdPerRepeat);
+        int hold = (int)Math.Min(MaxHold, holdPerRepeat);
         return new MacroStep
         {
             Kind = step.Kind,
