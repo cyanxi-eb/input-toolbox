@@ -57,6 +57,7 @@ internal static class Program
             CheckParallelEditing();
             CheckScratchText();
             CheckRunningIndicators();
+            CheckSchemeManage();
             MacroInputChecks.Run();
             SchedulerChecks.Run();
             LaneChecks.Run();
@@ -863,6 +864,59 @@ internal static class Program
         page.SetRunning([]);
         Expect(page.RunProgress.Count == 0 && stop.Text == "全部停止", "Stopped runs left stale progress or button text.");
         Console.WriteLine("Running indicators: 2 runs tracked, detail and label prefer the running macro");
+    }
+
+    private static void CheckSchemeManage()
+    {
+        string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-schemes-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        string workspaceFile = Path.Combine(folder, "macros.v2");
+        try
+        {
+            var store = new MacroLibrary(folder);
+            var first = new MacroScheme { Name = "方案 A", Macros = [OrderFixture("A1"), OrderFixture("A2")] };
+            var second = new MacroScheme { Name = "方案 B", Macros = [OrderFixture("B1")] };
+            Expect(store.TrySave(new MacroWorkspace { ActiveScheme = first.Id, Schemes = [first, second] }),
+                "Could not seed the scheme fixture.");
+            using var page = new MacroPage(store, () => "备用文字");
+            Expect(page.RenameScheme("改过的方案", confirm: false), "The scheme rename failed.");
+            var saved = store.Load();
+            Expect(saved.ActiveScheme == first.Id && saved.Schemes[0].Id == first.Id &&
+                saved.Schemes[0].Name == "改过的方案" && saved.Schemes[0].Macros.Select(macro => macro.Id)
+                    .SequenceEqual(first.Macros.Select(macro => macro.Id)) &&
+                saved.Schemes[1].Id == second.Id && saved.Schemes[1].Name == second.Name &&
+                saved.Schemes[1].Macros.Single().Id == second.Macros[0].Id &&
+                MacroPage.SchemeLabel(saved.Schemes[0]) == "改过的方案 · 2 个宏",
+                "Rename changed a scheme ID or macro membership, or the count label is incorrect.");
+            Expect(!page.RenameScheme(" ", confirm: false), "A blank scheme name was accepted.");
+
+            string status = "";
+            page.StatusChanged += message => status = message;
+            page.PasteClipboard();
+            var picker = (ComboBox)typeof(MacroPage).GetField("schemes", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .GetValue(page)!;
+            picker.SelectedIndex = 1;
+            Expect(store.Load().ActiveScheme == second.Id && page.Scratch is null &&
+                page.ArmedRecipes.Single().Id == second.Macros[0].Id && status.Contains("已切换到「方案 B」· 1 个宏"),
+                "Switching schemes did not update the active scheme, trigger source or quick paste.");
+            picker.SelectedIndex = 0;
+            page.SetTriggersArmed(true);
+            page.PasteClipboard();
+            Expect(page.DeleteScheme(confirm: false), "Deleting the active scheme failed.");
+            saved = store.Load();
+            Expect(saved.Schemes.Count == 1 && saved.ActiveScheme == second.Id && !page.TriggersArmed &&
+                page.Current.Id == second.Macros[0].Id && page.Scratch is null,
+                "Deleting the active scheme did not disarm triggers and load the remaining draft.");
+            byte[] before = File.ReadAllBytes(workspaceFile);
+            Expect(!page.DeleteScheme(confirm: false) && store.Load().Schemes.Count == 1 &&
+                before.SequenceEqual(File.ReadAllBytes(workspaceFile)), "Deleting the last scheme modified storage.");
+            Console.WriteLine("Scheme manage: rename, count label, last-scheme guard");
+        }
+        finally
+        {
+            File.Delete(workspaceFile);
+            Directory.Delete(folder);
+        }
     }
 
     private static MacroRecipe OrderFixture(string name) => new()

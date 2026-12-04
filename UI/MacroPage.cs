@@ -160,6 +160,10 @@ internal sealed class MacroPage : UserControl
         macroList.Margin = new Padding(0, 13, 0, 4);
         var schemeLabel = Theme.Label("宏方案", 10, bold: true);
         schemes.Dock = DockStyle.Fill;
+        schemes.DrawMode = DrawMode.OwnerDrawFixed;
+        schemes.ItemHeight = 22;
+        schemes.DropDownWidth = 320;
+        schemes.DrawItem += DrawScheme;
         schemes.MinimumSize = new Size(80, 0);
         schemes.Margin = new Padding(0, 4, 5, 0);
         var schemeRow = new TableLayoutPanel
@@ -243,6 +247,12 @@ internal sealed class MacroPage : UserControl
 
         schemeMenu.Items.Add("新建方案", null, (_, _) => CreateScheme());
         schemeMenu.Items.Add("方案代码", null, (_, _) => EditSchemeCode());
+        schemeMenu.Items.Add("重命名当前方案", null, (_, _) =>
+        {
+            if (PromptName("重命名方案", ActiveScheme.Name) is string newName)
+                RenameScheme(newName);
+        });
+        schemeMenu.Items.Add("删除当前方案", null, (_, _) => DeleteScheme());
         var templates = new ToolStripMenuItem("从模板新建宏");
         templates.DropDownItems.Add("循环输入", null, (_, _) => CreateTemplate("循环输入"));
         templates.DropDownItems.Add("按键与等待", null, (_, _) => CreateTemplate("按键与等待"));
@@ -914,6 +924,34 @@ internal sealed class MacroPage : UserControl
         FinishEdit(snapshot.Selection);
     }
 
+    internal static string SchemeLabel(MacroScheme scheme) => $"{scheme.Name} · {scheme.Macros.Count} 个宏";
+
+    private void DrawScheme(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= schemes.Items.Count || schemes.Items[e.Index] is not MacroScheme scheme)
+            return;
+        bool selectedItem = (e.State & DrawItemState.Selected) != 0;
+        using var fill = new SolidBrush(selectedItem ? Theme.AccentLight : Color.White);
+        e.Graphics.FillRectangle(fill, e.Bounds);
+        var bounds = e.Bounds;
+        bounds.Inflate(-3, 0);
+        const TextFormatFlags format = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+        string label = SchemeLabel(scheme);
+        Color foreground = selectedItem ? Theme.Accent : Theme.Text;
+        if (TextRenderer.MeasureText(e.Graphics, label, schemes.Font, Size.Empty, format).Width <= bounds.Width)
+            TextRenderer.DrawText(e.Graphics, label, schemes.Font, bounds, foreground, format);
+        else
+        {
+            string count = $" · {scheme.Macros.Count} 个宏";
+            int countWidth = TextRenderer.MeasureText(e.Graphics, count, schemes.Font, Size.Empty, format).Width;
+            TextRenderer.DrawText(e.Graphics, scheme.Name, schemes.Font,
+                new Rectangle(bounds.X, bounds.Y, Math.Max(0, bounds.Width - countWidth), bounds.Height),
+                foreground, format | TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(e.Graphics, count, schemes.Font, bounds, foreground, format | TextFormatFlags.Right);
+        }
+        e.DrawFocusRectangle();
+    }
+
     private void PopulateSchemes()
     {
         loading = true;
@@ -970,6 +1008,8 @@ internal sealed class MacroPage : UserControl
         PopulatePresets();
         Scratch = null;
         LoadDraft(scheme.Macros.FirstOrDefault());
+        string status = $"已切换到「{scheme.Name}」· {scheme.Macros.Count} 个宏。";
+        StatusChanged?.Invoke(TriggerConflict is string conflict ? status + " " + conflict : status);
     }
 
     private void ChangePreset()
@@ -1069,19 +1109,80 @@ internal sealed class MacroPage : UserControl
     {
         if (!ConfirmDiscard())
             return;
-        using var dialog = new Form { Text = "新建方案", ClientSize = new Size(410, 110), Font = Font,
+        if (PromptName("新建方案", "") is string newName)
+            AddScheme(new MacroScheme { Name = newName });
+    }
+
+    private string? PromptName(string title, string initial)
+    {
+        using var dialog = new Form { Text = title, ClientSize = new Size(410, 110), Font = Font,
             FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
             MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false };
-        var planName = new TextBox { Width = 350, MaxLength = 100, AccessibleName = "方案名称" };
-        var ok = Theme.Button("新建", primary: true);
+        var planName = new TextBox { Width = 350, MaxLength = 100, AccessibleName = "方案名称", Text = initial };
+        var ok = Theme.Button("确定", primary: true);
+        var cancel = Theme.Button("取消");
         ok.DialogResult = DialogResult.OK;
-        ok.Enabled = false;
+        cancel.DialogResult = DialogResult.Cancel;
+        ok.Enabled = initial.Trim().Length > 0;
         planName.TextChanged += (_, _) => ok.Enabled = planName.Text.Trim().Length > 0;
         dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
         dialog.Controls.Add(Theme.Stack(new Padding(14),
-            (planName, SizeType.AutoSize, 0), (Theme.Row(ok), SizeType.AutoSize, 0)));
-        if (dialog.ShowDialog(this) == DialogResult.OK)
-            AddScheme(new MacroScheme { Name = planName.Text.Trim() });
+            (planName, SizeType.AutoSize, 0), (Theme.Row(ok, cancel), SizeType.AutoSize, 0)));
+        planName.SelectAll();
+        return dialog.ShowDialog(this) == DialogResult.OK ? planName.Text.Trim() : null;
+    }
+
+    internal bool RenameScheme(string name, bool confirm = true)
+    {
+        var current = ActiveScheme;
+        var renamed = new MacroScheme { Id = current.Id, Name = name.Trim(), Macros = current.Macros };
+        if (!renamed.IsValid())
+        {
+            StatusChanged?.Invoke("方案名称无效，或方案包含无效的宏。");
+            return false;
+        }
+        if (renamed.Name == current.Name)
+            return true;
+        bool discardDraft = confirm && dirty;
+        if (discardDraft && !ConfirmDiscard())
+            return false;
+        var updated = new MacroWorkspace { ActiveScheme = current.Id,
+            Schemes = workspace.Schemes.Select(scheme => scheme.Id == current.Id ? renamed : scheme).ToList() };
+        if (!Store(updated))
+            return false;
+        PopulateSchemes();
+        if (discardDraft)
+        {
+            Scratch = null;
+            LoadDraft(renamed.Macros.Find(recipe => recipe.Id == activeId));
+        }
+        StatusChanged?.Invoke(TriggerConflict ?? $"方案已重命名为「{renamed.Name}」。");
+        return true;
+    }
+
+    internal bool DeleteScheme(bool confirm = true)
+    {
+        if (workspace.Schemes.Count <= 1)
+        {
+            StatusChanged?.Invoke("至少保留一个方案。");
+            return false;
+        }
+        var current = ActiveScheme;
+        if (confirm && (!ConfirmDiscard() || MessageBox.Show(this,
+            $"删除方案「{current.Name}」及其 {current.Macros.Count} 个宏？", "删除方案",
+            MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes))
+            return false;
+        var remaining = workspace.Schemes.Where(scheme => scheme.Id != current.Id).ToList();
+        var next = remaining[0];
+        if (!Store(new MacroWorkspace { ActiveScheme = next.Id, Schemes = remaining }, disarm: true))
+            return false;
+        PopulateSchemes();
+        PopulatePresets();
+        Scratch = null;
+        LoadDraft(next.Macros.FirstOrDefault());
+        StatusChanged?.Invoke($"已删除方案「{current.Name}」，当前为「{next.Name}」。触发器总开关已关闭。");
+        return true;
     }
 
     private void CreateTemplate(string template)
@@ -1123,6 +1224,7 @@ internal sealed class MacroPage : UserControl
             return;
         PopulateSchemes();
         PopulatePresets();
+        Scratch = null;
         LoadDraft(scheme.Macros.FirstOrDefault());
         StatusChanged?.Invoke(TriggerConflict ?? "方案已保存。");
     }
