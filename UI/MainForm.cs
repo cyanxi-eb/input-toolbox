@@ -17,7 +17,7 @@ internal sealed class MainForm : Form
     private readonly WorkspaceStorage workspaceStorage;
     private readonly RunHistoryStore historyStore;
     private readonly string dataDirectory;
-    private readonly MacroRuntimeManager runtime = new();
+    private readonly MacroRuntimeManager runtime;
     private bool watchingPower;
     private readonly RunLedger runs = new();
     private readonly ControlService control;
@@ -39,9 +39,10 @@ internal sealed class MainForm : Form
     private IntPtr foregroundHook;
 
     internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null,
-        ServerLibrary? serverLibrary = null)
+        ServerLibrary? serverLibrary = null, InputBroker? inputBroker = null)
     {
         library ??= new MacroLibrary();
+        runtime = new MacroRuntimeManager(inputBroker);
         workspaceStorage = new WorkspaceStorage(library.DirectoryPath);
         historyStore = new RunHistoryStore(library.DirectoryPath);
         dataDirectory = library.DirectoryPath;

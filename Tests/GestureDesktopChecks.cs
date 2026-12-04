@@ -14,8 +14,27 @@ namespace KeyboardTyper.Checks;
 internal static class GestureDesktopChecks
 {
     private const string ReceiverTitle = "Input Toolbox gesture check";
+
+    private sealed class ReceiverKeys(Control field, Action<string> record) : IMessageFilter
+    {
+        public bool PreFilterMessage(ref Message message)
+        {
+            if (message.HWnd == field.Handle)
+            {
+                string? edge = message.Msg switch
+                {
+                    0x0100 or 0x0104 => "down",
+                    0x0101 or 0x0105 => "up",
+                    _ => null,
+                };
+                if (edge is not null)
+                    record($"{edge} {(Keys)message.WParam.ToInt32()}");
+            }
+            return false;
+        }
+    }
     // This opt-in integration check only sends input to its own separate receiver process.
-    internal static void Receive(string log, bool endurance = false)
+    internal static void Receive(string log, uint mouseMessageTag = 0)
     {
         using var form = new Form { Text = ReceiverTitle, ClientSize = new Size(520, 400),
             StartPosition = FormStartPosition.CenterScreen, KeyPreview = true };
@@ -30,10 +49,15 @@ internal static class GestureDesktopChecks
         using var stream = new FileStream(log, FileMode.Create, FileAccess.Write, FileShare.ReadWrite);
         using var writer = new StreamWriter(stream) { AutoFlush = true };
         void Record(string value) => writer.WriteLine($"{value} {clock.ElapsedMilliseconds}");
-        field.KeyDown += (_, e) => Record("down " + e.KeyCode);
-        field.KeyUp += (_, e) => Record("up " + e.KeyCode);
-        field.MouseDown += (_, e) => Record("down " + e.Button);
-        field.MouseUp += (_, e) => Record("up " + e.Button);
+        var keys = new ReceiverKeys(field, Record);
+        field.KeyPress += (_, e) => Record("char " + (int)e.KeyChar);
+        void RecordButton(string edge, MouseButtons button)
+        {
+            if (mouseMessageTag == 0 || unchecked((uint)GetMessageExtraInfo().ToInt64()) == mouseMessageTag)
+                Record($"{edge} {button}");
+        }
+        field.MouseDown += (_, e) => RecordButton("down", e.Button);
+        field.MouseUp += (_, e) => RecordButton("up", e.Button);
         field.MouseWheel += (_, e) => Record("wheel " + e.Delta);
         Point lastMove = new(int.MinValue, int.MinValue);
         void RecordMove()
@@ -47,14 +71,16 @@ internal static class GestureDesktopChecks
         using var movement = new Timer { Interval = 15 };
         movement.Tick += (_, _) => RecordMove();
         form.Shown += (_, _) => { field.Focus(); Record("ready"); RecordMove(); movement.Start(); };
-        using var limit = new Timer { Interval = endurance ? 780000 : 120000 };
+        using var limit = new Timer { Interval = mouseMessageTag != 0 ? 780000 : 120000 };
         limit.Tick += (_, _) => form.Close();
         limit.Start();
-        Application.Run(form);
+        Application.AddMessageFilter(keys);
+        try { Application.Run(form); }
+        finally { Application.RemoveMessageFilter(keys); }
     }
 
     internal static bool Run(string mode, bool concurrent = false, bool lanes = false, bool triggers = false,
-        bool precision = false, bool endurance = false)
+        bool precision = false, bool endurance = false, bool scenario = false)
     {
         if (DesktopGate.TrySkip(mode, out _)) return true;
         string directory = Path.Combine(Path.GetTempPath(), $"InputToolbox-gesture-{Guid.NewGuid():N}");
@@ -78,40 +104,53 @@ internal static class GestureDesktopChecks
         if ((concurrent || triggers) &&
             !library.TrySave(MacroWorkspace.Create(triggers ? triggerFixtures.ToList() : [a, b])))
             throw new InvalidOperationException("Could not save desktop fixtures.");
-        using var form = new MainForm(watchDesktop: concurrent || triggers || precision, library: library);
+        uint mouseMessageTag = endurance ? BitConverter.ToUInt32(Guid.NewGuid().ToByteArray(), 0) | 1U : 0;
+        using var input = endurance ? new InputBroker(mouseMessageTag: mouseMessageTag) : null;
+        using var form = new MainForm(watchDesktop: concurrent || triggers || precision, library: library, inputBroker: input);
         var playback = (MacroRuntimeManager)typeof(MainForm).GetField("runtime", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(form)!;
         string state = "", message = "";
         playback.Completed += (_, result, report) => { state = result; message = report; };
         Exception? failure = null;
+        bool completed = false;
+        Process? receiver = null;
         form.Shown += async (_, _) =>
         {
             try
             {
                 await Task.Yield(); // Finish showing the launcher before its receiver can take focus.
-                using var receiver = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
-                    $"--input-receiver \"{log}\"" + (endurance ? " endurance" : "")) { UseShellExecute = false, CreateNoWindow = true });
-                try
+                receiver = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
+                    $"--input-receiver \"{log}\"" + (endurance ? $" {mouseMessageTag}" : "")) { UseShellExecute = false, CreateNoWindow = true });
                 {
                     AllowSetForegroundWindow((uint)receiver.Id);
                     var target = await ActivateReceiver(receiver, log);
+                    if (scenario)
+                    {
+                        await CheckScenario(playback, target, log);
+                        completed = true;
+                        return;
+                    }
                     if (endurance)
                     {
                         await CheckEndurance(playback, target, log);
+                        completed = true;
                         return;
                     }
                     if (precision)
                     {
                         await CheckPrecision(form, playback, target, log);
+                        completed = true;
                         return;
                     }
                     if (triggers)
                     {
                         await CheckTriggers(form, playback, log, triggerFixtures);
+                        completed = true;
                         return;
                     }
                     if (concurrent)
                     {
                         await CheckConcurrency(form, playback, target, a, b, log);
+                        completed = true;
                         return;
                     }
                     void Start(params MacroStep[] steps)
@@ -178,21 +217,37 @@ internal static class GestureDesktopChecks
                     if (WindowsInput.IsDown(Keys.W) || WindowsInput.IsDown(Keys.LShiftKey))
                         throw new InvalidOperationException("Keys remained down after closing the workbench.");
                     Console.WriteLine("Closing the real main window released W and Shift.");
+                    completed = true;
                 }
-                finally { receiver.CloseMainWindow(); receiver.WaitForExit(2000); }
             }
             catch (Exception e) { failure = e; }
             finally { if (!form.IsDisposed) form.Close(); }
         };
         try { Application.Run(form); }
-        finally { Directory.Delete(directory, recursive: true); }
+        finally
+        {
+            if (receiver is not null)
+            {
+                using (receiver)
+                {
+                    if (!receiver.HasExited && (!receiver.CloseMainWindow() || !receiver.WaitForExit(2000)))
+                    {
+                        receiver.Kill();
+                        receiver.WaitForExit(2000);
+                    }
+                }
+            }
+            Directory.Delete(directory, recursive: true);
+        }
         if (failure is DesktopUnavailableException unavailable)
         {
             DesktopGate.Skip(mode, unavailable.Message);
             return true;
         }
         if (failure != null) throw new InvalidOperationException("Desktop gesture checks failed.", failure);
-        if (precision || endurance) Console.WriteLine($"RESULT: PASSED {mode}");
+        if (!completed)
+            throw new InvalidOperationException("Desktop gesture checks ended before the scenario completed.");
+        if (precision || endurance || scenario) Console.WriteLine($"RESULT: PASSED {mode}");
         return false;
     }
 
@@ -353,8 +408,15 @@ internal static class GestureDesktopChecks
                 new MacroStep { Kind = ActionKind.LoopEnd },
             ],
         };
-        string? state = null;
-        runtime.Completed += (id, result, _) => { if (id == recipe.Id) state = result; };
+        string? state = null, message = null;
+        runtime.Completed += (id, result, detail) =>
+        {
+            if (id == recipe.Id)
+            {
+                state = result;
+                message = detail;
+            }
+        };
         var elapsed = Stopwatch.StartNew();
         if (runtime.Start(target, IntPtr.Zero, Keys.None, recipe, false) is string error)
             throw new InvalidOperationException(error);
@@ -363,11 +425,80 @@ internal static class GestureDesktopChecks
             .Select(row => long.Parse(row.Split(' ').Last())).ToArray();
         long cadence = clicks.Length == 0 ? 0 : clicks.Last() - clicks.First() + interval;
         long duration = elapsed.ElapsedMilliseconds;
+        if (state != "succeeded")
+            throw new InvalidOperationException($"Endurance stopped after {clicks.Length}/{expected} clicks at {duration} ms ({state}): {message}");
         Console.WriteLine($"Endurance: {clicks.Length}/{expected} clicks (skipped {expected - clicks.Length}), {cadence} ms by receiver, {duration} ms elapsed, expected {totalMs} ms.");
-        if (state != "succeeded" || clicks.Length < expected - 4 || clicks.Length > expected ||
+        if (clicks.Length < expected - 4 || clicks.Length > expected ||
             Math.Abs(cadence - totalMs) > 2000 || Math.Abs(duration - totalMs) > 2000 ||
             clicks.Zip(clicks.Skip(1), (before, after) => after - before).Any(gap => gap < 100))
             throw new InvalidOperationException("12-minute cadence outside tolerance.");
+    }
+
+    private static async Task CheckScenario(MacroRuntimeManager runtime, InputTarget target, string log)
+    {
+        var recipe = new MacroRecipe
+        {
+            Name = "三轮组合操作验收", LockTarget = true,
+            Steps =
+            [
+                new MacroStep { Kind = ActionKind.Text, Text = "AA" },
+                new MacroStep { Kind = ActionKind.LoopStart, Repetitions = 3 },
+                new MacroStep { Kind = ActionKind.Wait, Milliseconds = 500 },
+                new MacroStep { Kind = ActionKind.Text, Text = "BB" },
+                new MacroStep { Kind = ActionKind.Keys, Key = Keys.A, Modifiers = Modifiers.Ctrl },
+                new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow, X = 100, Y = 100 },
+                new MacroStep { Kind = ActionKind.LoopEnd },
+            ],
+        };
+        string? state = null;
+        string? message = null;
+        runtime.Completed += (id, result, detail) =>
+        {
+            if (id == recipe.Id)
+            {
+                state = result;
+                message = detail;
+            }
+        };
+        int traceMark = ReadTrace(log).Length;
+        if (runtime.Start(target, IntPtr.Zero, Keys.None, recipe, false) is string error)
+            throw new InvalidOperationException(error);
+        await Until(() => state is not null, "three-round scenario");
+        if (state != "succeeded")
+            throw new InvalidOperationException(message ?? "The three-round macro did not succeed.");
+        await Until(() => ReadTrace(log).Skip(traceMark).Count(row => row.StartsWith("up Left ", StringComparison.Ordinal)) >= 3,
+            "three clicks at the scenario receiver");
+
+        var expected = new List<string> { "char 65", "char 65" };
+        string[] round = ["char 66", "char 66", "down Control", "down A", "up A", "up Control", "down Left", "up Left"];
+        for (int number = 0; number < 3; number++)
+            expected.AddRange(round);
+        var actions = new HashSet<string>(expected, StringComparer.Ordinal);
+        var observed = ReadTrace(log).Skip(traceMark).Select(row =>
+            {
+                int boundary = row.LastIndexOf(' ');
+                string kind = row.Substring(0, boundary) switch
+                {
+                    "down ControlKey" or "down LControlKey" or "down RControlKey" => "down Control",
+                    "up ControlKey" or "up LControlKey" or "up RControlKey" => "up Control",
+                    var value => value,
+                };
+                return (Kind: kind, At: long.Parse(row.Substring(boundary + 1)));
+            })
+            .Where(action => actions.Contains(action.Kind))
+            .ToArray();
+        if (!observed.Select(action => action.Kind).SequenceEqual(expected))
+            throw new InvalidOperationException("Scenario event order differed: " + string.Join(", ", observed.Select(action => action.Kind)));
+        var gaps = new List<long>();
+        for (int number = 0; number < 3; number++)
+        {
+            int first = 2 + number * round.Length;
+            long gap = observed[first].At - observed[first - 1].At;
+            if (gap < 400)
+                throw new InvalidOperationException($"Scenario round {number + 1} waited only {gap} ms.");
+            gaps.Add(gap);
+        }
+        Console.WriteLine($"Scenario: 3 rounds of text, Ctrl+A and click, waits [{string.Join(", ", gaps)}] ms, macro {state}.");
     }
 
     private static MacroRecipe[] CreateTriggerFixtures()
@@ -632,6 +763,9 @@ internal static class GestureDesktopChecks
 
     [DllImport("user32.dll")]
     private static extern bool AllowSetForegroundWindow(uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetMessageExtraInfo();
 
     [DllImport("user32.dll")]
     private static extern bool AttachThreadInput(uint sourceThreadId, uint targetThreadId, bool attach);

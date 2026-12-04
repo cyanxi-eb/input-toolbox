@@ -30,7 +30,7 @@ internal static class Program
             }
             if (args.Length is 2 or 3 && args[0] == "--input-receiver")
             {
-                GestureDesktopChecks.Receive(args[1], args.Length == 3 && args[2] == "endurance");
+                GestureDesktopChecks.Receive(args[1], args.Length == 3 ? uint.Parse(args[2]) : 0);
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--precision-idle")
@@ -76,10 +76,11 @@ internal static class Program
             if (args.Length == 1 && args[0] == "--desktop")
                 skipped = DesktopChecks.Run();
             else if (args.Length == 1 && args[0] is "--desktop-input" or "--desktop-concurrent" or "--desktop-lanes" or
-                     "--desktop-triggers" or "--desktop-precision" or "--desktop-endurance")
+                     "--desktop-triggers" or "--desktop-precision" or "--desktop-endurance" or "--desktop-scenario")
                 skipped = GestureDesktopChecks.Run(args[0], concurrent: args[0] == "--desktop-concurrent",
                     lanes: args[0] == "--desktop-lanes", triggers: args[0] == "--desktop-triggers",
-                    precision: args[0] == "--desktop-precision", endurance: args[0] == "--desktop-endurance");
+                    precision: args[0] == "--desktop-precision", endurance: args[0] == "--desktop-endurance",
+                    scenario: args[0] == "--desktop-scenario");
             else if (args.Length == 1)
                 RenderForm(args[0]);
             else if (args.Length == 2 && args[0] == "--compact")

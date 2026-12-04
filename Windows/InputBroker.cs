@@ -17,6 +17,7 @@ internal sealed class InputBroker : IDisposable
     private readonly bool useKeyEventsForTap;
     private readonly bool batchKeys, batchButtons, batchClicks;
     private readonly Func<WindowsInput.Input[], int> sendBatch;
+    private readonly uint mouseMessageTag;
     private InputBatch? batch;
     private readonly Func<ClickButton, bool, bool> buttonEvent;
     private readonly Func<long> now;
@@ -33,13 +34,14 @@ internal sealed class InputBroker : IDisposable
     internal event Action<Guid, string>? HoldExpired;
     internal InputBroker(Func<Keys, bool, bool>? keys = null, Func<ClickButton, bool, bool>? buttons = null,
         Func<long>? milliseconds = null, Func<Point, ClickButton, bool>? click = null,
-        Func<WindowsInput.Input[], int>? sendBatch = null)
+        Func<WindowsInput.Input[], int>? sendBatch = null, uint mouseMessageTag = 0)
     {
         useKeyEventsForTap = keys != null || sendBatch != null;
         batchKeys = keys == null;
         batchButtons = buttons == null;
         batchClicks = click == null;
         this.sendBatch = sendBatch ?? WindowsInput.SendInputCount;
+        this.mouseMessageTag = mouseMessageTag;
         keyEvent = keys ?? ((key, down) => this.sendBatch([WindowsInput.KeyInput(key, down)]) == 1);
         buttonEvent = buttons ?? ((button, down) => this.sendBatch([WindowsInput.ButtonInput(button, down)]) == 1);
         this.click = click ?? WindowsInput.SendClick;
@@ -281,7 +283,12 @@ internal sealed class InputBroker : IDisposable
             int sent = 0;
             try
             {
-                sent = broker.sendBatch(pending.Select(input => input.Input).ToArray());
+                var inputs = pending.Select(input => input.Input).ToArray();
+                if (broker.mouseMessageTag != 0)
+                    for (int i = 0; i < inputs.Length; i++)
+                        if (inputs[i].Type == 0)
+                            inputs[i].Data.Mouse.ExtraInfo = new UIntPtr(broker.mouseMessageTag);
+                sent = broker.sendBatch(inputs);
             }
             catch (Exception)
             {
