@@ -11,8 +11,9 @@ internal static class DesktopChecks
 {
     internal const string ReportVariable = "INPUT_TOOLBOX_DESKTOP_CHECK_REPORT";
 
-    internal static void Run()
+    internal static bool Run()
     {
+        if (DesktopGate.TrySkip("--desktop", out _)) return true;
         string path = Path.Combine(Path.GetTempPath(), $"KeyboardTyper-check-{Guid.NewGuid():N}.txt");
         string executable = Assembly.GetExecutingAssembly().Location;
         Environment.SetEnvironmentVariable(ReportVariable, path);
@@ -25,7 +26,7 @@ internal static class DesktopChecks
         launcher.Controls.Add(new Label { Text = "Testing keyboard and mouse output on the isolated receiver.",
             Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter });
 
-        using var playback = new Playback();
+        using var playback = new MacroRuntimeManager { Sync = launcher };
         MacroTriggers? trigger = null;
         using var deadline = new Timer { Interval = 15000 };
         string? error = null;
@@ -126,6 +127,7 @@ internal static class DesktopChecks
         if (!testedClick || !testedTrigger)
             throw new InvalidOperationException("The desktop check ended before running its scenarios.");
         Console.WriteLine("Desktop launch, typing, Tab, loops, click, and interval trigger passed.");
+        return false;
     }
 
     internal static void Receive(string path)

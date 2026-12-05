@@ -15,7 +15,7 @@ internal static class WindowsInput
     private const uint SkipOwnProcess = 0x0002;
     private const uint NoRepeat = 0x4000;
     private const uint KeyboardInput = 1;
-    private const uint KeyUp = 2;
+    private const uint KeyUpFlag = 2;
     private const uint Unicode = 4;
     private const int BatchSize = 16;
 
@@ -40,11 +40,11 @@ internal static class WindowsInput
         return TargetFromWindow(window);
     }
 
-    internal static string WindowTitle(IntPtr window)
+    internal static string WindowTitle(IntPtr window, string fallback = "未命名窗口")
     {
         var title = new StringBuilder(256);
         GetWindowText(window, title, title.Capacity);
-        return title.Length == 0 ? "未命名窗口" : title.ToString();
+        return title.Length == 0 ? fallback : title.ToString();
     }
 
     internal static bool IsDesktopSwitcher(IntPtr window)
@@ -65,10 +65,6 @@ internal static class WindowsInput
 
     internal static bool IsDown(Keys key) => (GetAsyncKeyState((int)key) & 0x8000) != 0;
 
-    internal static bool TypingKeysAreDown(Keys triggerKey) =>
-        IsDown(Keys.ControlKey) || IsDown(Keys.Menu) || IsDown(Keys.ShiftKey) ||
-        IsDown(Keys.LWin) || IsDown(Keys.RWin) || (triggerKey != Keys.None && IsDown(triggerKey));
-
     internal static bool SendBatch(string text, ref int offset)
     {
         int count = Math.Min(BatchSize, text.Length - offset);
@@ -81,19 +77,21 @@ internal static class WindowsInput
         {
             char character = text[offset + index];
             events[index * 2] = Input.ForCharacter(character, Unicode);
-            events[index * 2 + 1] = Input.ForCharacter(character, Unicode | KeyUp);
+            events[index * 2 + 1] = Input.ForCharacter(character, Unicode | KeyUpFlag);
         }
 
         int inputSize = Marshal.SizeOf<Input>();
-        uint sent = SendInput((uint)events.Length, events, inputSize);
+        uint sent = CallSendInput((uint)events.Length, events, inputSize);
+        if (sent != events.Length)
+            LastError = Marshal.GetLastWin32Error();
         if ((sent & 1) != 0)
-            SendInput(1, new[] { events[sent] }, inputSize);
+            CallSendInput(1, new[] { events[sent] }, inputSize);
 
         offset += (int)sent / 2;
         return sent == events.Length;
     }
 
-    internal static bool SendKeys(Modifiers modifiers, Keys key)
+    internal static List<Keys> Chord(Modifiers modifiers, Keys key)
     {
         var keys = new List<Keys>(5);
         if (modifiers.HasFlag(Modifiers.Ctrl)) keys.Add(Keys.LControlKey);
@@ -102,44 +100,88 @@ internal static class WindowsInput
         if (modifiers.HasFlag(Modifiers.Win)) keys.Add(Keys.LWin);
         keys.Add(key);
 
+        return keys;
+    }
+
+    internal static bool SendKeys(Modifiers modifiers, Keys key)
+    {
+        var keys = Chord(modifiers, key);
         var events = new Input[keys.Count * 2];
         for (int i = 0; i < keys.Count; i++)
         {
             events[i] = Input.ForKey(keys[i], 0);
-            events[events.Length - 1 - i] = Input.ForKey(keys[i], KeyUp);
+            events[events.Length - 1 - i] = Input.ForKey(keys[i], KeyUpFlag);
         }
 
-        int inputSize = Marshal.SizeOf<Input>();
-        uint sent = SendInput((uint)events.Length, events, inputSize);
+        return SendInputs(events, sent =>
+        {
+            int held = Math.Min(sent, events.Length - sent);
+            for (int i = held - 1; i >= 0; i--)
+                KeyUp(keys[i]);
+        });
+    }
+
+    internal static bool KeyDown(Keys key) => SendInputs([Input.ForKey(key, 0)]);
+    internal static bool KeyUp(Keys key) => SendInputs([Input.ForKey(key, KeyUpFlag)]);
+    internal static bool MouseDown(ClickButton button) => SendInputs([Input.ForMouse(ButtonFlag(button))]);
+    internal static bool MouseUp(ClickButton button) => SendInputs([Input.ForMouse(ButtonFlag(button) << 1)]);
+    internal static bool Wheel(int delta) => SendInputs([Input.ForMouse(0x0800, data: unchecked((uint)delta))]);
+    internal static bool MoveTo(Point point) => SendInputs([AbsoluteMove(point)]);
+
+    internal static bool SendInputs(Input[] events, Action<int>? recover = null)
+    {
+        int sent = SendInputCount(events);
         if (sent == events.Length)
             return true;
-
-        int held = Math.Min((int)sent, events.Length - (int)sent);
-        for (int i = held - 1; i >= 0; i--)
-            SendInput(1, new[] { Input.ForKey(keys[i], KeyUp) }, inputSize);
+        int error = LastError;
+        recover?.Invoke(sent);
+        LastError = error;
         return false;
     }
 
-    internal static bool CanClick(InputTarget target, Point point)
-    {
-        if (!IsOnScreen(point))
-            return false;
-        if (target.Window == IntPtr.Zero)
-            return true;
+    private static long sendInputCalls;
+    internal static long SendInputCalls => System.Threading.Interlocked.Read(ref sendInputCalls);
 
-        return GetAncestor(WindowFromPoint(point), 2) == target.Window;
+    private static uint CallSendInput(uint count, Input[] inputs, int inputSize)
+    {
+        System.Threading.Interlocked.Increment(ref sendInputCalls);
+        return SendInput(count, inputs, inputSize);
+    }
+
+    internal static int SendInputCount(Input[] inputs)
+    {
+        int sent = (int)CallSendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>());
+        if (sent != inputs.Length)
+            LastError = Marshal.GetLastWin32Error();
+        return sent;
+    }
+
+    internal static Input KeyInput(Keys key, bool down) => Input.ForKey(key, down ? 0 : KeyUpFlag);
+    internal static Input ButtonInput(ClickButton button, bool down) =>
+        Input.ForMouse(down ? ButtonFlag(button) : ButtonFlag(button) << 1);
+    internal static Input WheelInput(int delta) => Input.ForMouse(0x0800, data: unchecked((uint)delta));
+
+    [ThreadStatic] internal static int LastError;
+
+    internal static bool CanClick(InputTarget target, Point point, out IntPtr topWindow)
+    {
+        topWindow = target.Window == IntPtr.Zero ? IntPtr.Zero : GetAncestor(WindowFromPoint(point), 2);
+        return topWindow == target.Window;
     }
 
     internal static bool IsOnScreen(Point point) =>
         Screen.AllScreens.Any(screen => screen.Bounds.Contains(point));
 
     internal static Point? ResolveClickPoint(InputTarget target, MacroStep step)
+        => ResolvePoint(target, step.Coordinate, step.X, step.Y);
+
+    internal static Point? ResolvePoint(InputTarget target, ClickCoordinate coordinate, int x, int y)
     {
-        if (step.Coordinate == ClickCoordinate.Screen)
-            return new Point(step.X, step.Y);
+        if (coordinate == ClickCoordinate.Screen)
+            return new Point(x, y);
         var bounds = new RECT();
         return target.Window != IntPtr.Zero && GetWindowRect(target.Window, ref bounds)
-            ? new Point(bounds.Left + step.X, bounds.Top + step.Y) : null;
+            ? new Point(bounds.Left + x, bounds.Top + y) : null;
     }
 
     internal static bool TryGetWindowBounds(IntPtr window, out Rectangle bounds)
@@ -151,29 +193,30 @@ internal static class WindowsInput
         return result;
     }
 
-    internal static bool SendClick(Point point, ClickButton button)
+    internal static Input AbsoluteMove(Point point)
     {
         Rectangle desktop = SystemInformation.VirtualScreen;
         int x = (int)((point.X - desktop.Left + 0.5) * 65536 / desktop.Width);
         int y = (int)((point.Y - desktop.Top + 0.5) * 65536 / desktop.Height);
-        uint down = button switch
-        {
-            ClickButton.Left => 0x0002,
-            ClickButton.Right => 0x0008,
-            _ => 0x0020,
-        };
-        const uint AbsoluteMove = 0x0001 | 0x4000 | 0x8000;
-        Input release = Input.ForMouse(down << 1);
-        Input[] events = { Input.ForMouse(AbsoluteMove, x, y), Input.ForMouse(down), release };
-        int inputSize = Marshal.SizeOf<Input>();
-        uint sent = SendInput((uint)events.Length, events, inputSize);
-        if (sent == 2)
-            SendInput(1, new[] { release }, inputSize);
-        return sent == events.Length;
+        return Input.ForMouse(0x0001 | 0x4000 | 0x8000, x, y);
+    }
+
+    internal static uint ButtonFlag(ClickButton button) => button switch
+    {
+        ClickButton.Left => 0x0002,
+        ClickButton.Right => 0x0008,
+        _ => 0x0020,
+    };
+
+    internal static bool SendClick(Point point, ClickButton button)
+    {
+        uint down = ButtonFlag(button);
+        return SendInputs([AbsoluteMove(point), Input.ForMouse(down), Input.ForMouse(down << 1)],
+            sent => { if (sent == 2) MouseUp(button); });
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct Input
+    internal struct Input
     {
         public uint Type;
         public InputData Data;
@@ -197,14 +240,14 @@ internal static class WindowsInput
             };
         }
 
-        public static Input ForMouse(uint flags, int x = 0, int y = 0) => new()
+        public static Input ForMouse(uint flags, int x = 0, int y = 0, uint data = 0) => new()
         {
-            Data = new InputData { Mouse = new MouseEvent { X = x, Y = y, Flags = flags } },
+            Data = new InputData { Mouse = new MouseEvent { X = x, Y = y, Flags = flags, MouseData = data } },
         };
     }
 
     [StructLayout(LayoutKind.Explicit)]
-    private struct InputData
+    internal struct InputData
     {
         [FieldOffset(0)] public KeyboardEvent Keyboard;
         // INPUT uses the size of its largest union member, even for keyboard events.
@@ -212,7 +255,7 @@ internal static class WindowsInput
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct KeyboardEvent
+    internal struct KeyboardEvent
     {
         public ushort VirtualKey;
         public ushort Scan;
@@ -222,7 +265,7 @@ internal static class WindowsInput
     }
 
     [StructLayout(LayoutKind.Sequential)]
-    private struct MouseEvent
+    internal struct MouseEvent
     {
         public int X;
         public int Y;
@@ -291,7 +334,7 @@ internal static class WindowsInput
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int key);
 
-    [DllImport("user32.dll")]
+    [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, [In] Input[] inputs, int inputSize);
 
     [DllImport("user32.dll")]

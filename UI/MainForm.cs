@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace KeyboardTyper;
 
@@ -15,29 +16,36 @@ internal sealed class MainForm : Form
     private readonly CommandPage commands;
     private readonly WorkspaceStorage workspaceStorage;
     private readonly RunHistoryStore historyStore;
-    private readonly Playback playback = new();
+    private readonly string dataDirectory;
+    private readonly MacroRuntimeManager runtime;
+    private bool watchingPower;
     private readonly RunLedger runs = new();
     private readonly ControlService control;
     private readonly Label targetLabel = Theme.Label("上一个窗口 · 尚未找到");
     private readonly Label status = Theme.Label("就绪");
-    private readonly Queue<string> history = new();
+    private readonly Queue<RunHistoryEntry> history = new();
     private readonly WindowsInput.ForegroundHandler foregroundHandler;
     private readonly ShortcutBinding quickShortcut;
     private readonly ShortcutBinding macroShortcut;
     private readonly Form shortcutWindow;
     private MacroTriggers? triggers;
+    private int triggerShortcutFailures;
     private LocalControlServer? localServer;
-    private WorkbenchRun? programMacro;
+    private readonly Dictionary<Guid, WorkbenchRun> programMacros = [];
     private InputTarget lastTarget;
     private InputTarget programTarget;
+    private const int EmergencyId = 5;
+    private bool emergencyRegistered;
     private IntPtr foregroundHook;
 
     internal MainForm(bool watchDesktop = true, MacroLibrary? library = null, CommandLibrary? commandLibrary = null,
-        ServerLibrary? serverLibrary = null)
+        ServerLibrary? serverLibrary = null, InputBroker? inputBroker = null)
     {
         library ??= new MacroLibrary();
+        runtime = new MacroRuntimeManager(inputBroker);
         workspaceStorage = new WorkspaceStorage(library.DirectoryPath);
         historyStore = new RunHistoryStore(library.DirectoryPath);
+        dataDirectory = library.DirectoryPath;
         commandLibrary ??= new CommandLibrary(library.DirectoryPath);
         serverLibrary ??= new ServerLibrary(library.DirectoryPath);
         macros = new MacroPage(library) { Dock = DockStyle.Fill };
@@ -58,28 +66,45 @@ internal sealed class MainForm : Form
         var macroTab = Theme.Button("宏工作台");
         var commandTab = Theme.Button("命令工作台");
         var dataButton = Theme.Button("数据 ▾");
+        var settingsButton = Theme.Button("设置");
+        var aboutButton = Theme.Button("关于");
         var dataMenu = new ContextMenuStrip();
         dataMenu.Items.Add("导入数据…", null, (_, _) => ImportData());
         dataMenu.Items.Add("导出数据…", null, (_, _) => ExportData());
         dataButton.Click += (_, _) => dataMenu.Show(dataButton, new Point(0, dataButton.Height));
+        aboutButton.Click += (_, _) => ShowAbout();
         dataButton.Disposed += (_, _) => dataMenu.Dispose();
-        var header = Theme.Row(title, macroTab, commandTab, dataButton);
+        var header = Theme.Row(title, macroTab, commandTab, dataButton, settingsButton, aboutButton);
         var storedHistory = historyStore.Load();
-        foreach (var item in storedHistory.Skip(Math.Max(0, storedHistory.Count - 40)))
-            history.Enqueue(item.Report);
+        foreach (var item in storedHistory)
+            history.Enqueue(item);
         var workspace = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        workspace.Controls.AddRange([macros, commands]);
+        var settingsPage = new SettingsPage(ApplySettings, SetStatus) { Visible = false };
+        workspace.Controls.AddRange([macros, commands, settingsPage]);
         void ShowCommands(bool show)
         {
+            settingsPage.Visible = false;
             macros.Visible = !show;
             commands.Visible = show;
             title.Text = show ? "命令工作台" : "宏工作台";
             macroTab.BackColor = show ? Color.White : Theme.AccentLight;
             commandTab.BackColor = show ? Theme.AccentLight : Color.White;
+            settingsButton.BackColor = Color.White;
         }
         ShowCommands(false);
         macroTab.Click += (_, _) => ShowCommands(false);
         commandTab.Click += (_, _) => ShowCommands(true);
+        settingsButton.Click += (_, _) =>
+        {
+            macros.Visible = commands.Visible = false;
+            settingsPage.SetAbout(dataDirectory, quickShortcut?.Configured.ToString() ?? Hotkey.Default.ToString());
+            settingsPage.RefreshRecent();
+            settingsPage.Visible = true;
+            settingsPage.BringToFront();
+            title.Text = "设置";
+            macroTab.BackColor = commandTab.BackColor = Color.White;
+            settingsButton.BackColor = Theme.AccentLight;
+        };
 
         targetLabel.AutoSize = status.AutoSize = false;
         targetLabel.Dock = status.Dock = DockStyle.Fill;
@@ -108,18 +133,30 @@ internal sealed class MainForm : Form
         shortcutWindow = CreateShortcutWindow(quickPicker, macroPicker);
         quickShortcut = new ShortcutBinding(this, quickPicker, "Hotkey", Hotkey.Default, 1, SendQuickText);
         macroShortcut = new ShortcutBinding(this, macroPicker, "MacroHotkey", Hotkey.MacroDefault, 3,
-            key => Start(macros.Current, key, previous: false));
+            key =>
+            {
+                var macro = macros.Current;
+                if (macro.Enabled)
+                    Start(macro, key, previous: false);
+            });
         macros.PlayRequested += () => Start(macros.Current, Keys.None, previous: true);
-        macros.StopRequested += playback.Cancel;
+        macros.StopRequested += () =>
+        {
+            runtime.StopAll();
+            triggers?.DiscardPendingInput();
+        };
+        macros.StopCurrentRequested += id => runtime.StopRun(id);
         macros.StatusChanged += SetStatus;
         macros.ShortcutSettingsRequested += () => shortcutWindow.ShowDialog(this);
         macros.WorkspaceChanged += ConfigureTriggers;
         macros.LogRequested += ShowHistory;
         macros.PreflightRequested += PreflightMacro;
-        playback.StatusChanged += SetStatus;
-        playback.ProgressChanged += macros.SetProgress;
-        playback.Finished += Record;
-        playback.Completed += CompleteProgramMacro;
+        runtime.Sync = this;
+        runtime.StatusChanged += SetStatus;
+        runtime.DriftCorrected += Record;
+        runtime.ProgressChanged += macros.SetProgress;
+        runtime.Finished += Record;
+        runtime.Completed += CompleteProgramMacro;
         commands.Report += SetStatus;
         commands.FillRequested += (label, text) => Start(new MacroRecipe
         {
@@ -137,14 +174,64 @@ internal sealed class MainForm : Form
             Shown += (_, _) =>
             {
                 foregroundHook = WindowsInput.WatchForeground(foregroundHandler);
-                triggers = new MacroTriggers(Handle, () => Enabled && !playback.IsRunning,
-                    (macro, key) => Start(macro, key, previous: false), Record);
-                quickShortcut.RegisterInitial();
-                macroShortcut.RegisterInitial();
-                if (foregroundHook == IntPtr.Zero)
+                triggers = new MacroTriggers(Handle, () => Enabled,
+                    (macro, key) => Start(macro, key, previous: false, source: macro.Trigger?.Kind switch
+                    {
+                        TriggerKind.Key => "单键触发",
+                        TriggerKind.MouseButton => "鼠标触发",
+                        TriggerKind.Interval => "定间隔触发",
+                        TriggerKind.Daily => "每日触发",
+                        TriggerKind.Foreground => "前台应用触发",
+                        _ => "方案快捷键",
+                    }), Record,
+                    runtime.FindRunId, (macroId, runId) => runtime.StopRun(macroId, runId));
+                emergencyRegistered = WindowsInput.RegisterShortcut(Handle, EmergencyId, new Hotkey(Modifiers.Ctrl | Modifiers.Alt, Keys.Q));
+                quickShortcut.SetArmed(true);
+                if (AppSettings.Current.AutoArmTriggers)
+                    macros.SetTriggersArmed(true);
+                ConfigureTriggers();
+                if (macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
+                    .FirstOrDefault(conflict => conflict != null) is string warning)
+                    SetStatus(warning);
+                else if (!emergencyRegistered)
+                    SetStatus("急停键 Ctrl+Alt+Q 被占用，运行时可按住 Esc 停止。");
+                else if (foregroundHook == IntPtr.Zero)
                     SetStatus("无法跟踪上一个窗口。可切到目标后按快捷键。");
             };
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
+            watchingPower = true;
         }
+    }
+
+    private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume)
+            runtime.NotifyResumed();
+    }
+
+    private void UnwatchPower()
+    {
+        if (!watchingPower)
+            return;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        watchingPower = false;
+    }
+
+    private void ShowAbout()
+    {
+        using var dialog = new AboutDialog(dataDirectory, quickShortcut.Configured.ToString());
+        dialog.ShowDialog(this);
+    }
+
+    private void ApplySettings()
+    {
+        runtime.ConfigureSettings();
+        bool needsTrim = history.Count > AppSettings.Current.HistoryLimit;
+        while (history.Count > AppSettings.Current.HistoryLimit)
+            history.Dequeue();
+        SetStatus(needsTrim && !historyStore.Save(history)
+            ? "设置已保存，运行历史暂未能写入磁盘。"
+            : "设置已保存。");
     }
 
     private WorkspaceData SavedData() => new()
@@ -210,8 +297,9 @@ internal sealed class MainForm : Form
             }
             macros.ApplyImportedData(merged.Data.Macros);
             commands.ApplyImportedData(merged.Data.Commands, merged.Data.Servers);
-            SetStatus($"已导入：{merged.Schemes} 个宏方案、{merged.Macros} 个宏、" +
-                $"{merged.Commands} 条命令、{merged.Servers} 个服务器方案。");
+            SetStatus(macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
+                .FirstOrDefault(conflict => conflict != null) ??
+                $"已导入：{merged.Schemes} 个宏方案、{merged.Macros} 个宏、{merged.Commands} 条命令、{merged.Servers} 个服务器方案。");
         }
         catch (FormatException error)
         {
@@ -226,21 +314,32 @@ internal sealed class MainForm : Form
     private Form CreateShortcutWindow(ShortcutPicker quick, ShortcutPicker macro)
     {
         var window = new Form { Text = "快捷键", StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(500, 350), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
+            ClientSize = new Size(500, 390), FormBorderStyle = FormBorderStyle.FixedDialog, Font = Font,
             BackColor = Theme.Background, ShowInTaskbar = false, MinimizeBox = false, MaximizeBox = false };
         window.Controls.Add(Theme.Stack(new Padding(18),
             (Theme.Label("临时文字", 12, true), SizeType.AutoSize, 0),
             (quick, SizeType.Absolute, ShortcutPicker.CardHeight),
             (Theme.Label("当前宏", 12, true), SizeType.AutoSize, 0),
-            (macro, SizeType.Absolute, ShortcutPicker.CardHeight)));
+            (macro, SizeType.Absolute, ShortcutPicker.CardHeight),
+            (Theme.Label("全局急停　Ctrl+Alt+Q"), SizeType.AutoSize, 0)));
         return window;
     }
 
     private void ConfigureTriggers()
     {
-        int failures = triggers?.Configure(macros.ArmedRecipes, macros.TriggersArmed) ?? 0;
-        if (failures > 0)
-            SetStatus($"有 {failures} 个方案快捷键无法注册。");
+        if (triggers is null)
+            return;
+        bool armed = macros.TriggersArmed;
+        macroShortcut.SetArmed(armed);
+        triggerShortcutFailures = triggers.Configure(macros.ArmedRecipes, armed);
+        if (macros.TriggerConflict is string warning)
+            SetStatus(warning);
+        else if (triggerShortcutFailures > 0)
+            SetStatus(TriggerShortcutWarning);
+        else if (triggers.HooksFailed)
+            SetStatus(HookFailure);
+        else if (!armed)
+            SetStatus("触发器总开关已关闭，单键、鼠标键和方案快捷键不响应。");
     }
 
     private void RunCommandFromUi(CommandEntry entry)
@@ -259,7 +358,7 @@ internal sealed class MainForm : Form
 
     private void PreflightMacro()
     {
-        var issues = Playback.Diagnose(macros.Current, lastTarget);
+        var issues = MacroRuntimeManager.Diagnose(macros.Current, lastTarget);
         MessageBox.Show(this, issues.Count == 0
             ? "预检通过。运行时仍会检查目标窗口和输入焦点。"
             : string.Join(Environment.NewLine, issues.Select(issue => "· " + issue)),
@@ -326,39 +425,44 @@ internal sealed class MainForm : Form
 
     private WorkbenchRun StartProgramMacro(MacroRecipe macro)
     {
-        if (!Enabled || playback.IsRunning)
-            throw new ControlError("busy", "桌面工作台正在交互或已有宏在运行。");
-        if (Playback.NeedsInitialTarget(macro))
+        if (!Enabled)
+            throw new ControlError("busy", "桌面工作台正在交互。");
+        if (MacroRuntimeManager.NeedsInitialTarget(macro, requireBoundTarget: true))
         {
             var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
             if (programTarget.Window == IntPtr.Zero || programTarget.Window != foreground.Window ||
                 programTarget.Process != foreground.Process)
                 throw new ControlError("target_inactive", "请在命令工作台绑定目标窗口，再将该窗口置于前台。");
         }
-        if (playback.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false) is string error)
+        if (runtime.Start(programTarget, IntPtr.Zero, Keys.None, macro, pinFocus: false, requireLock: true,
+            source: "本机接口") is string error)
             throw new ControlError("macro_start_failed", error);
         var run = runs.Add(macro.Name, "macro", true);
-        run.Cancel = playback.Cancel;
-        programMacro = run;
+        run.Cancel = () => runtime.StopRun(macro.Id);
+        programMacros.Add(macro.Id, run);
         return run;
     }
 
-    private void CompleteProgramMacro(string state, string message)
+    private void CompleteProgramMacro(Guid macroId, string state, string message)
     {
-        if (programMacro is WorkbenchRun run)
+        if (programMacros.TryGetValue(macroId, out var run))
+        {
+            programMacros.Remove(macroId);
             run.Complete(state, message);
-        programMacro = null;
+        }
     }
 
     private void Record(string report)
     {
-        if (history.Count == 40)
+        int limit = Math.Max(1, AppSettings.Current.HistoryLimit);
+        while (history.Count >= limit)
             history.Dequeue();
-        history.Enqueue($"{DateTime.Now:HH:mm:ss} · {report}");
-        historyStore.Save(history.Select(item => new RunHistoryEntry
+        DateTime now = DateTime.Now;
+        history.Enqueue(new RunHistoryEntry
         {
-            StartedLocal = DateTime.Now, Report = item,
-        }));
+            StartedLocal = now, Report = $"{now:HH:mm:ss} · {report}",
+        });
+        historyStore.Save(history);
     }
 
     private void ShowHistory()
@@ -367,7 +471,7 @@ internal sealed class MainForm : Form
             StartPosition = FormStartPosition.CenterParent, Font = Font, ShowInTaskbar = false };
         dialog.Controls.Add(new TextBox { Dock = DockStyle.Fill, ReadOnly = true, Multiline = true,
             ScrollBars = ScrollBars.Vertical, Text = history.Count == 0 ? "还没有运行记录。" :
-                string.Join(Environment.NewLine, history.Reverse()) });
+                string.Join(Environment.NewLine, history.Reverse().Select(item => item.Report)) });
         dialog.ShowDialog(this);
     }
 
@@ -388,7 +492,15 @@ internal sealed class MainForm : Form
         if (message.Msg == WindowsInput.HotkeyMessage)
         {
             int id = message.WParam.ToInt32();
-            if (quickShortcut?.TryRun(id) == true || macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)
+            if (id == EmergencyId && emergencyRegistered)
+            {
+                string result = runtime.EmergencyStop();
+                triggers?.DiscardPendingInput();
+                SetStatus(result);
+                return;
+            }
+            if (quickShortcut?.TryRun(id) == true || (macros.TriggersArmed &&
+                (macroShortcut?.TryRun(id) == true || triggers?.Handle(id) == true)))
                 return;
         }
         base.WndProc(ref message);
@@ -397,19 +509,27 @@ internal sealed class MainForm : Form
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         if (e.CloseReason == CloseReason.UserClosing && (!macros.ConfirmDiscard() || !commands.ConfirmDiscard()))
+        {
             e.Cancel = true;
+            return;
+        }
         base.OnFormClosing(e);
+        if (!e.Cancel)
+            runtime.StopAll();
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        UnwatchPower();
         localServer?.Dispose();
         localServer = null;
         runs.Changed -= ObserveRun;
         runs.Dispose();
-        playback.Dispose();
+        runtime.Dispose();
         triggers?.Dispose();
         shortcutWindow.Dispose();
+        if (emergencyRegistered)
+            WindowsInput.UnregisterHotKey(Handle, EmergencyId);
         quickShortcut.Unregister();
         macroShortcut.Unregister();
         if (foregroundHook != IntPtr.Zero)
@@ -417,17 +537,27 @@ internal sealed class MainForm : Form
         base.OnFormClosed(e);
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            UnwatchPower();
+            runtime.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     private void SendQuickText(Keys trigger)
     {
         if (macros.Scratch is MacroRecipe scratch)
-            Start(scratch, trigger, previous: false, pinFocus: true);
+            Start(scratch, trigger, previous: false, pinFocus: true, source: "快速粘贴");
         else
             SetStatus("请先在宏工作台粘贴临时文字。");
     }
 
-    private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false)
+    private void Start(MacroRecipe macro, Keys trigger, bool previous, bool pinFocus = false, string? source = null)
     {
-        var diagnosis = Playback.Diagnose(macro, lastTarget);
+        var diagnosis = MacroRuntimeManager.Diagnose(macro, lastTarget);
         if (diagnosis.Count != 0)
         {
             SetStatus(diagnosis[0]);
@@ -437,7 +567,7 @@ internal sealed class MainForm : Form
             return;
 
         InputTarget target = previous ? lastTarget : WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
-        playback.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus);
+        runtime.Start(target, previous ? Handle : IntPtr.Zero, trigger, macro, pinFocus, source: source);
     }
 
     private void RememberWindow(IntPtr window)
@@ -451,10 +581,19 @@ internal sealed class MainForm : Form
         targetLabel.Text = $"上一个窗口 · {WindowsInput.WindowTitle(window)}";
     }
 
+    private const string HookFailure = "低级钩子安装失败，单键/鼠标触发不可用。";
+    private string TriggerShortcutWarning => $"有 {triggerShortcutFailures} 个方案快捷键无法注册。";
+
     private void SetStatus(string message)
     {
-        status.Text = message;
-        macros.SetRunning(playback.IsRunning);
+        if (triggerShortcutFailures > 0 && message != TriggerShortcutWarning && macros.TriggerConflict == null)
+            message = TriggerShortcutWarning + " " + message;
+        if (triggers?.HooksFailed == true && message != HookFailure)
+            message = HookFailure + " " + message;
+        status.Text = runtime.RunningCount <= 1 ? message :
+            $"正在运行 {runtime.RunningCount} 个宏 · " + (message.StartsWith("正在运行 ", StringComparison.Ordinal)
+                ? "Ctrl+Alt+Q 急停或按住 Esc" : message);
+        macros.SetRunning(runtime.RunningMacroIds);
     }
 
     private sealed class ShortcutBinding
@@ -462,9 +601,12 @@ internal sealed class MainForm : Form
         private readonly MainForm owner;
         private readonly ShortcutPicker picker;
         private readonly string setting;
-        private readonly Hotkey initial;
+        private Hotkey configured;
+        private bool armed;
         private readonly int firstId;
         private readonly Action<Keys> run;
+
+        internal Hotkey Configured => configured;
         private Hotkey active;
         private int id;
 
@@ -476,16 +618,28 @@ internal sealed class MainForm : Form
             this.setting = setting;
             this.firstId = firstId;
             this.run = run;
-            initial = Hotkey.Load(setting, fallback);
-            picker.SelectShortcut(initial);
+            configured = Hotkey.Load(setting, fallback);
+            picker.SelectShortcut(configured);
             picker.SaveRequested += shortcut => Update(shortcut, save: true);
         }
 
-        internal void RegisterInitial() => Update(initial, save: false);
+        internal void SetArmed(bool value)
+        {
+            if (armed == value)
+                return;
+            armed = value;
+            if (armed)
+                Update(configured, save: false);
+            else
+            {
+                Unregister();
+                picker.ShowShortcut(null);
+            }
+        }
 
         internal bool TryRun(int identifier)
         {
-            if (id == 0 || id != identifier)
+            if (!armed || id == 0 || id != identifier)
                 return false;
             run(active.Key);
             return true;
@@ -495,6 +649,7 @@ internal sealed class MainForm : Form
         {
             if (id != 0)
                 WindowsInput.UnregisterHotKey(owner.Handle, id);
+            id = 0;
         }
 
         private void Update(Hotkey shortcut, bool save)
@@ -502,6 +657,14 @@ internal sealed class MainForm : Form
             if (shortcut.Modifiers == 0)
             {
                 owner.SetStatus("请至少选择一个修饰键。");
+                return;
+            }
+
+            if (!armed)
+            {
+                configured = shortcut;
+                if (save)
+                    owner.SetStatus(shortcut.TrySave(setting) ? "快捷键已保存，打开触发器总开关后生效。" : "快捷键保存失败。");
                 return;
             }
 
@@ -518,6 +681,7 @@ internal sealed class MainForm : Form
                 id = next;
                 active = shortcut;
             }
+            configured = shortcut;
             picker.ShowShortcut(active);
             if (save)
                 owner.SetStatus(shortcut.TrySave(setting) ? "快捷键已保存。" : "快捷键已生效，保存设置失败。");

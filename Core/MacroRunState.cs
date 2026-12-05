@@ -3,7 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Threading.Tasks;
+using System.Threading;
 
 namespace KeyboardTyper;
 
@@ -38,10 +38,16 @@ internal sealed class StepCursor(IReadOnlyList<MacroStep> steps)
     }
 }
 
-internal sealed class MacroClock(ClockSettings settings, long startedAt)
+internal sealed class MacroClock(ClockSettings settings, long startedAt, int stallMs = 2000)
 {
     private const int CounterTimeout = 3500;
-    private const int MaxHeartbeatGap = 2000;
+    private readonly int maxHeartbeatGap = stallMs;
+    private DateTime previousWall = DateTime.UtcNow;
+    internal bool Resumed { get; private set; }
+    internal int HeartbeatLimitMs => maxHeartbeatGap;
+    internal long LastHeartbeatGap { get; private set; }
+    internal long LastSleepMs { get; private set; }
+    internal bool StallStopped { get; private set; }
     private readonly long start = startedAt;
     private long previousHeartbeat = startedAt;
     private long counterChangedAt = startedAt;
@@ -53,7 +59,7 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
     internal string? Error { get; private set; }
     internal double LateBy => Math.Max(0, Position - Due);
 
-    internal void Wait(int units)
+    internal void Wait(double units)
     {
         // Recover bounded polling jitter without consuming the wait after a slow action.
         double window = settings.Kind == ClockKind.CounterFile ? 1 : settings.PerSecond * 0.010;
@@ -61,12 +67,29 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
     }
     internal void Rebase() => Due = Position;
 
-    internal void Tick(long now, long? sample = null)
+    internal void Tick(long now, long? sample = null, bool requireCounter = true, DateTime? utcNow = null,
+        bool resumed = false)
     {
-        if (now - previousHeartbeat > MaxHeartbeatGap)
+        long qpcGap = now - previousHeartbeat;
+        LastHeartbeatGap = qpcGap;
+        if (utcNow is DateTime wall)
         {
-            Error = "调度长时间暂停，宏已停止。";
-            return;
+            double wallGap = (wall - previousWall).TotalMilliseconds;
+            resumed |= qpcGap > maxHeartbeatGap && wallGap - qpcGap > 5000;
+            LastSleepMs = resumed ? (long)Math.Max(0, wallGap - qpcGap) : 0;
+            previousWall = wall;
+        }
+        Resumed = resumed;
+        if (qpcGap > maxHeartbeatGap)
+        {
+            if (!resumed)
+            {
+                StallStopped = true;
+                Error = $"调度 {maxHeartbeatGap / 1000} 秒无响应，宏已停止。";
+                return;
+            }
+            previousHeartbeat = now;
+            Due = Position;
         }
         previousHeartbeat = now;
 
@@ -90,35 +113,50 @@ internal sealed class MacroClock(ClockSettings settings, long startedAt)
             // Subtract as integers to retain resolution for large external counters.
             if (counterOrigin is null)
                 counterOrigin = counter;
+            if (resumed && lastCounter is long)
+                counterOrigin = counter - (long)Position;
             Position = counter - counterOrigin.Value;
             Ready = true;
         }
 
-        if (now - counterChangedAt >= CounterTimeout)
+        if (!requireCounter || resumed)
+            counterChangedAt = now;
+        else if (now - counterChangedAt >= CounterTimeout)
             Error = "外部时钟不可读或计数停滞，宏已停止。";
     }
 }
 
-internal sealed class CounterFile(string path)
+internal sealed class CounterFile : IDisposable
 {
-    private Task<long?>? reading;
-    private long nextRead;
+    private readonly string path;
+    private readonly Timer timer;
+    private object? latest;
+    private int reading;
 
-    internal long? Poll(long now)
+    internal CounterFile(string path)
     {
-        if (reading is { IsCompleted: true })
-        {
-            long? result = reading.GetAwaiter().GetResult();
-            reading = null;
-            return result;
-        }
-        if (reading is null && now >= nextRead)
-        {
-            nextRead = now + 20;
-            reading = Task.Run(ReadCount);
-        }
-        return null;
+        this.path = path;
+        timer = new Timer(_ => Poll(), null, 0, 250);
     }
+
+    internal long? Latest => Volatile.Read(ref latest) is long count ? count : null;
+
+    private void Poll()
+    {
+        if (Interlocked.Exchange(ref reading, 1) == 1)
+            return;
+        try
+        {
+            if (ReadCount() is long value)
+                Volatile.Write(ref latest, value);
+        }
+        finally
+        {
+            Volatile.Write(ref reading, 0);
+        }
+    }
+
+    public void Dispose() => timer.Dispose();
 
     private long? ReadCount()
     {

@@ -18,7 +18,7 @@ internal sealed class ChordPicker : FlowLayoutPanel
     };
     private readonly Keys[] supported;
 
-    internal ChordPicker(Keys[] supported)
+    internal ChordPicker(Keys[] supported, bool modifiers = true)
     {
         this.supported = supported;
         AutoSize = true;
@@ -26,6 +26,7 @@ internal sealed class ChordPicker : FlowLayoutPanel
         Margin = Padding.Empty;
         key.Items.AddRange(supported.Select(item => (object)Hotkey.KeyName(item)).ToArray());
         Controls.AddRange([ctrl, alt, shift, win, key]);
+        ctrl.Visible = alt.Visible = shift.Visible = win.Visible = modifiers;
         key.SelectedIndex = 0;
     }
 

@@ -43,11 +43,13 @@ internal sealed class MacroLibrary
         }
         catch (Exception error) when (IsStorageError(error))
         {
+            ReadError = error is MacroFormatException ? error.Message : null;
             readFailed = true;
             return MacroWorkspace.Create();
         }
     }
 
+    internal string? ReadError { get; private set; }
     internal bool ReadFailed => readFailed;
 
     internal static T Read<T>(string path, DataContractJsonSerializer format) where T : class

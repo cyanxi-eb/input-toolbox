@@ -56,6 +56,10 @@ internal static class WorkspaceArchive
                 command.AllowProgram = false;
             return result;
         }
+        catch (MacroFormatException error)
+        {
+            throw new FormatException(error.Message, error);
+        }
         catch (Exception error) when (error is SerializationException or XmlException or ArgumentException)
         {
             throw new FormatException("数据文件的 JSON 格式或字段无效。", error);
