@@ -118,6 +118,7 @@ internal static class GestureDesktopChecks
             try
             {
                 await Task.Yield(); // Finish showing the launcher before its receiver can take focus.
+                RequireAvailableDesktop();
                 receiver = Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,
                     $"--input-receiver \"{log}\"" + (endurance ? $" {mouseMessageTag}" : "")) { UseShellExecute = false, CreateNoWindow = true });
                 {
@@ -221,11 +222,18 @@ internal static class GestureDesktopChecks
                 }
             }
             catch (Exception e) { failure = e; }
-            finally { if (!form.IsDisposed) form.Close(); }
+            finally
+            {
+                if (failure is not DesktopUnavailableException && DesktopGate.TryDescribe(out string reason))
+                    failure = new DesktopUnavailableException(reason);
+                if (!form.IsDisposed) form.Close();
+            }
         };
         try { Application.Run(form); }
         finally
         {
+            if (!completed && failure is null && DesktopGate.TryDescribe(out string reason))
+                failure = new DesktopUnavailableException(reason);
             if (receiver is not null)
             {
                 using (receiver)
@@ -794,8 +802,7 @@ internal static class GestureDesktopChecks
         }, $"receiver startup (PID {receiver.Id}, expected '{ReceiverTitle}')");
         for (int attempt = 0; attempt < 3; attempt++)
         {
-            if (DesktopGate.TryDescribe(out string reason))
-                throw new DesktopUnavailableException(reason);
+            RequireAvailableDesktop();
             if (!IsReceiver(window, (uint)receiver.Id))
                 throw new InvalidOperationException($"Receiver window changed for PID {receiver.Id}.");
             IntPtr currentForeground = WindowsInput.GetForegroundWindow();
@@ -832,6 +839,12 @@ internal static class GestureDesktopChecks
         actual == process && string.Equals(WindowsInput.WindowTitle(window), ReceiverTitle, StringComparison.Ordinal);
 
     private sealed class DesktopUnavailableException(string message) : Exception(message);
+
+    private static void RequireAvailableDesktop()
+    {
+        if (DesktopGate.TryDescribe(out string reason))
+            throw new DesktopUnavailableException(reason);
+    }
 
     [DllImport("user32.dll")]
     private static extern bool PostMessage(IntPtr target, uint msg, IntPtr id, IntPtr data);
@@ -970,8 +983,10 @@ internal static class GestureDesktopChecks
     private static async Task Until(Func<bool> ready, string condition, int timeout = 6000)
     {
         var elapsed = Stopwatch.StartNew();
-        while (!ready())
+        while (true)
         {
+            RequireAvailableDesktop();
+            if (ready()) return;
             if (elapsed.ElapsedMilliseconds > timeout)
                 throw new TimeoutException($"Timed out waiting for {condition}.");
             await Task.Delay(15);

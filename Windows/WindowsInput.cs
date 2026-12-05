@@ -40,11 +40,11 @@ internal static class WindowsInput
         return TargetFromWindow(window);
     }
 
-    internal static string WindowTitle(IntPtr window)
+    internal static string WindowTitle(IntPtr window, string fallback = "未命名窗口")
     {
         var title = new StringBuilder(256);
         GetWindowText(window, title, title.Capacity);
-        return title.Length == 0 ? "未命名窗口" : title.ToString();
+        return title.Length == 0 ? fallback : title.ToString();
     }
 
     internal static bool IsDesktopSwitcher(IntPtr window)
@@ -163,14 +163,10 @@ internal static class WindowsInput
 
     [ThreadStatic] internal static int LastError;
 
-    internal static bool CanClick(InputTarget target, Point point)
+    internal static bool CanClick(InputTarget target, Point point, out IntPtr topWindow)
     {
-        if (!IsOnScreen(point))
-            return false;
-        if (target.Window == IntPtr.Zero)
-            return true;
-
-        return GetAncestor(WindowFromPoint(point), 2) == target.Window;
+        topWindow = target.Window == IntPtr.Zero ? IntPtr.Zero : GetAncestor(WindowFromPoint(point), 2);
+        return topWindow == target.Window;
     }
 
     internal static bool IsOnScreen(Point point) =>

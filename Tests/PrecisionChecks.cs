@@ -34,16 +34,59 @@ internal static class PrecisionChecks
         }
     }
 
+    private sealed class CoordinateDesktop : Desktop
+    {
+        internal static readonly IntPtr Cover = new(701);
+        internal bool OnScreen { get; set; }
+        internal int HitTests { get; private set; }
+
+        internal override Point? ResolvePoint(InputTarget target, ClickCoordinate coordinate, int x, int y) => new Point(x, y);
+        internal override bool IsOnScreen(Point point) => OnScreen;
+        internal override bool CanClick(InputTarget target, Point point, out IntPtr topWindow)
+        {
+            HitTests++;
+            topWindow = Cover;
+            return false;
+        }
+        internal override string WindowTitle(IntPtr window) => window == Cover ? "测试遮挡窗口" : base.WindowTitle(window);
+    }
+
     internal static void Run()
     {
         CheckLifecycle();
         CheckTickFault();
         CheckAdmissionTimeout();
         CheckGrid();
+        CheckCoordinateGuard();
         CheckBatch();
         CheckWatchdogDuringBatch();
         CheckTriggerQueue();
         Console.WriteLine("M2-4 scheduler lifecycle, absolute grid, native batch recovery, concurrent bindings and short Hold passed.");
+    }
+
+    private static void CheckCoordinateGuard()
+    {
+        var desktop = new CoordinateDesktop();
+        int clicks = 0;
+        using var broker = new InputBroker(click: (_, _) => { clicks++; return true; });
+        using var runtime = new MacroRuntimeManager(broker, autoStart: false, desktop: desktop);
+        string? state = null, message = null;
+        runtime.Completed += (_, result, report) => { state = result; message = report; };
+
+        var step = new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow, X = 10, Y = 10 };
+        Start(runtime, Recipe("offscreen fixture", step));
+        runtime.TickAll();
+        Check(state == "failed" && message == "鼠标位置超出所选坐标范围，宏已停止。" && desktop.HitTests == 0,
+            "An off-screen coordinate did not report the bounds failure before hit-testing.");
+
+        desktop.OnScreen = true;
+        Start(runtime, Recipe("covered fixture", step));
+        runtime.TickAll();
+        Check(state == "failed" && message == "目标窗口不在最前或已被遮挡，宏已停止。" && desktop.HitTests == 1 && clicks == 0,
+            "A covered target did not report the obstruction or prevent input.");
+        Check(RunLog.RecentLines.Any(line => line.Contains("\tCoordinateGuard\tcovered fixture · (10, 10) · 顶层窗口：测试遮挡窗口")),
+            "The coordinate guard did not log the window at the blocked point.");
+        Console.WriteLine("Coordinate guard: off-screen and covered-target messages and window logging passed.");
     }
 
     internal static void CheckIdle()

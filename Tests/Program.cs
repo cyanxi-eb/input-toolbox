@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.Linq;
 using System.Reflection;
 
@@ -30,7 +31,13 @@ internal static class Program
             }
             if (args.Length is 2 or 3 && args[0] == "--input-receiver")
             {
-                GestureDesktopChecks.Receive(args[1], args.Length == 3 ? uint.Parse(args[2]) : 0);
+                uint mouseMessageTag = 0;
+                if (args.Length == 3 && !uint.TryParse(args[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out mouseMessageTag))
+                {
+                    Console.Error.WriteLine("Invalid --input-receiver tag: expected an unsigned 32-bit integer (0–4294967295).");
+                    return 2;
+                }
+                GestureDesktopChecks.Receive(args[1], mouseMessageTag);
                 return 0;
             }
             if (args.Length == 1 && args[0] == "--precision-idle")
@@ -40,6 +47,7 @@ internal static class Program
             }
             checksDirectory = Path.Combine(Path.GetTempPath(), $"InputToolbox-checks-{Guid.NewGuid():N}");
             AppSettings.UseChecksDirectory(checksDirectory);
+            CheckInputReceiverArgument();
             CheckLoops();
             CheckClocks();
             CheckLibraryAndCode();
@@ -125,6 +133,22 @@ internal static class Program
                 }
             }
         }
+    }
+
+    private static void CheckInputReceiverArgument()
+    {
+        using var error = new StringWriter();
+        TextWriter original = Console.Error;
+        int exitCode;
+        try
+        {
+            Console.SetError(error);
+            exitCode = Main(["--input-receiver", "unused", "4294967296"]);
+        }
+        finally { Console.SetError(original); }
+        Expect(exitCode == 2 && error.ToString().StartsWith("Invalid --input-receiver tag:", StringComparison.Ordinal),
+            "An invalid receiver tag did not return a clear usage error.");
+        Console.WriteLine("Input receiver: invalid tag returns exit 2 with a usage error.");
     }
 
     private static void Expect(bool result, string description)

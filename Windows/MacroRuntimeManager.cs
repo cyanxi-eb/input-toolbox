@@ -107,6 +107,11 @@ internal sealed class MacroRuntimeManager : IDisposable
         internal virtual IntPtr FocusedControl(InputTarget target) => WindowsInput.FocusedControl(target.Window, target.Process);
         internal virtual bool IsDesktopSwitcher(IntPtr window) => WindowsInput.IsDesktopSwitcher(window);
         internal virtual bool IsOnScreen(Point point) => WindowsInput.IsOnScreen(point);
+        internal virtual Point? ResolvePoint(InputTarget target, ClickCoordinate coordinate, int x, int y) =>
+            WindowsInput.ResolvePoint(target, coordinate, x, y);
+        internal virtual bool CanClick(InputTarget target, Point point, out IntPtr topWindow) =>
+            WindowsInput.CanClick(target, point, out topWindow);
+        internal virtual string WindowTitle(IntPtr window) => WindowsInput.WindowTitle(window, "未知窗口");
         internal virtual bool IsDown(Keys key) => WindowsInput.IsDown(key);
     }
 
@@ -721,7 +726,7 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     private bool TryPoint(MacroRun current, MacroStep step, int x, int y, out Point point)
     {
-        var resolved = WindowsInput.ResolvePoint(current.Target, step.Coordinate, x, y);
+        var resolved = desktop.ResolvePoint(current.Target, step.Coordinate, x, y);
         point = resolved.GetValueOrDefault();
         if (resolved.HasValue)
             return ValidPoint(current, step, point);
@@ -731,10 +736,15 @@ internal sealed class MacroRuntimeManager : IDisposable
 
     private bool ValidPoint(MacroRun current, MacroStep step, Point point)
     {
-        if (step.Coordinate == ClickCoordinate.Screen ? desktop.IsOnScreen(point) :
-            WindowsInput.CanClick(current.Target, point))
+        if (!desktop.IsOnScreen(point))
+        {
+            Stop(current, "鼠标位置超出所选坐标范围，宏已停止。");
+            return false;
+        }
+        if (step.Coordinate == ClickCoordinate.Screen || desktop.CanClick(current.Target, point, out var topWindow))
             return true;
-        Stop(current, "鼠标位置超出所选坐标范围，宏已停止。");
+        RunLog.Write("CoordinateGuard", $"{current.Name} · ({point.X}, {point.Y}) · 顶层窗口：{desktop.WindowTitle(topWindow)}");
+        Stop(current, "目标窗口不在最前或已被遮挡，宏已停止。");
         return false;
     }
 
