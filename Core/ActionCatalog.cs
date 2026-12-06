@@ -22,9 +22,9 @@ internal static class ActionCatalog
     internal static readonly IReadOnlyList<ActionDescriptor> Descriptors =
     [
         new(ActionKind.Text, "键盘文字", "键盘", "输入固定文字或变量"),
-        new(ActionKind.Keys, "按键组合", "键盘", "发送导航键和组合键"),
-        new(ActionKind.KeyDown, "按下键盘", "键盘", "按住按键或组合键"),
-        new(ActionKind.KeyUp, "抬起键盘", "键盘", "释放已按住的组合键"),
+        new(ActionKind.Keys, "轻按键", "键盘", "按下再松开，可设置按住时长和重复"),
+        new(ActionKind.KeyDown, "按下键", "键盘", "按住按键，直到松开动作或宏停止"),
+        new(ActionKind.KeyUp, "松开键", "键盘", "释放同一条轨中按住的键"),
         new(ActionKind.Click, "鼠标点击", "鼠标", "点击屏幕或目标窗口坐标"),
         new(ActionKind.MouseDown, "按下鼠标", "鼠标", "移动到指定位置并按住按钮"),
         new(ActionKind.MouseUp, "抬起鼠标", "鼠标", "在指定位置释放按钮"),

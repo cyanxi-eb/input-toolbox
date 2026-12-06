@@ -16,6 +16,8 @@ internal static class TriggerChecks
             !TriggerHooks.ShouldFire(TriggerKind.MouseButton, TriggerHooks.MouseInjected) &&
             TriggerHooks.ShouldFire(TriggerKind.Key, 0) && TriggerHooks.ShouldFire(TriggerKind.MouseButton, 0),
             "Injected hooks were not filtered by source.");
+        CheckInterception();
+        CheckUnifiedRecording();
 
         var active = new Dictionary<Guid, Guid>();
         var events = new List<string>();
@@ -43,7 +45,7 @@ internal static class TriggerChecks
         void Key(Keys key, bool down, bool modified = false) =>
             trigger.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.Key, down, key, modified: modified));
         void Mouse(bool down, bool modified = false) => trigger.HandleInput(
-            new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, down, button: ClickButton.Left, modified: modified));
+            new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, down, button: TriggerButton.Left, modified: modified));
         void Click(Keys key) { Key(key, true); Key(key, false); }
 
         var press = Recipe("Press", TriggerKind.Key, Keys.W);
@@ -137,9 +139,9 @@ internal static class TriggerChecks
         held.Trigger.Mode = (TriggerMode)99;
         Check(!held.Trigger.IsValid(), "Raw trigger accepted an unknown mode.");
         held.Trigger.Mode = TriggerMode.Hold;
-        pointer.Trigger!.Button = (ClickButton)3;
+        pointer.Trigger!.Button = (TriggerButton)99;
         Check(!pointer.Trigger.IsValid(), "Unsupported mouse button was accepted.");
-        pointer.Trigger.Button = ClickButton.Middle;
+        pointer.Trigger.Button = TriggerButton.Middle;
 
         var serializer = new DataContractJsonSerializer(typeof(MacroRecipe));
         foreach (int version in new[] { 1, 2 })
@@ -159,13 +161,152 @@ internal static class TriggerChecks
             serializer.WriteObject(stream, pointer);
             stream.Position = 0;
             var restored = (MacroRecipe)serializer.ReadObject(stream)!;
-            Check(!restored.Enabled && restored.Trigger?.Button == ClickButton.Middle &&
+            Check(!restored.Enabled && restored.Trigger?.Button == TriggerButton.Middle &&
                 restored.Trigger.Mode == TriggerMode.Toggle, "Native persistence lost the disabled state or raw binding.");
         }
         var imported = MacroCode.ReadMacro(MacroCode.Write(pointer));
-        Check(!imported.Enabled && imported.Trigger?.Button == ClickButton.Middle && imported.Trigger.Mode == TriggerMode.Toggle,
+        Check(!imported.Enabled && imported.Trigger?.Button == TriggerButton.Middle && imported.Trigger.Mode == TriggerMode.Toggle,
             "Portable macro code lost the disabled state or raw binding.");
-        Console.WriteLine("M2-3 trigger filtering, Press/Hold/Toggle, conflicts, rapid presses and legacy settings passed.");
+        var keypad = Recipe("Numpad Enter", TriggerKind.Key, MacroKeys.NumPadEnter, TriggerMode.Hold);
+        Check(MacroCode.ReadMacro(MacroCode.Write(keypad)).Trigger?.Key == MacroKeys.NumPadEnter,
+            "The keypad Enter trigger did not round-trip distinctly.");
+        var g502 = Recipe("G502", TriggerKind.MouseButton, mode: TriggerMode.Hold);
+        g502.Trigger!.Button = TriggerButton.G502G9;
+        Check(MacroCode.ReadMacro(MacroCode.Write(g502)).Trigger?.Button == TriggerButton.G502G9,
+            "The G502 binding did not round-trip.");
+        trigger.Configure([keypad, g502], enabled: true);
+        int beforeExtras = events.Count;
+        Click(Keys.Enter);
+        Click(MacroKeys.NumPadEnter);
+        trigger.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, true, button: TriggerButton.G502G9));
+        trigger.HandleInput(new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, false, button: TriggerButton.G502G9));
+        Check(events.Skip(beforeExtras).SequenceEqual(new[] { "start Numpad Enter", "stop", "start G502", "stop" }),
+            "A keypad or G502 trigger had lost its own press and release edges.");
+        var wheel = Recipe("Wheel", TriggerKind.MouseButton, mode: TriggerMode.Hold);
+        wheel.Trigger!.Button = TriggerButton.WheelLeft;
+        Check(!wheel.Trigger.IsValid(), "An impulse-only scroll accepted Hold.");
+        wheel.Trigger.Mode = TriggerMode.Press;
+        trigger.Configure([wheel], enabled: true);
+        var pulse = TriggerHooks.DecodeMouse(0x020E, 0xFF880000)!.Value;
+        beforeExtras = events.Count;
+        trigger.HandleInput(pulse);
+        active.Remove(wheel.Id);
+        trigger.HandleInput(pulse);
+        Check(events.Skip(beforeExtras).SequenceEqual(new[] { "start Wheel", "start Wheel" }),
+            "A scroll retained a held state and blocked a subsequent scroll.");
+        Check(MacroTrigger.ValidateTriggers([Recipe("generic", TriggerKind.Key, Keys.ControlKey),
+            Recipe("left", TriggerKind.Key, Keys.LControlKey)]) is not null, "Generic and left Ctrl conflict was missed.");
+        Console.WriteLine("M2-3 trigger decoding, interception, Press/Hold/Toggle, G502 routing, and legacy settings passed.");
+    }
+
+    private static void CheckInterception()
+    {
+        Check(TriggerHooks.DecodeKey((uint)Keys.ControlKey, 0x1D, 1) == Keys.RControlKey &&
+            TriggerHooks.DecodeKey((uint)Keys.Enter, 0x1C, 1) == MacroKeys.NumPadEnter &&
+            TriggerHooks.DecodeKey((uint)Keys.Home, 0x47, 0) == Keys.NumPad7 &&
+            TriggerHooks.DecodeKey((uint)Keys.Home, 0x47, 1) == Keys.Home,
+            "The low-level hook lost keyboard key positions.");
+        var sideDown = TriggerHooks.DecodeMouse(0x020B, 0x00020000)!.Value;
+        var sideUp = TriggerHooks.DecodeMouse(0x020C, 0x00020000)!.Value;
+        Check(sideDown.Button == TriggerButton.XButton2 && sideDown.Down && sideUp.Button == TriggerButton.XButton2 && !sideUp.Down &&
+            TriggerHooks.DecodeMouse(0x020B, 0x00010000)?.Button == TriggerButton.XButton1 &&
+            TriggerHooks.DecodeMouse(0x020A, 0x00780000)?.Button == TriggerButton.WheelUp &&
+            TriggerHooks.DecodeMouse(0x020E, 0xFF880000)?.Button == TriggerButton.WheelLeft,
+            "The low-level hook lost XBUTTON or wheel direction information.");
+
+        var route = new List<(bool Down, bool Released)>();
+        bool armed = true, inScope = false;
+        using var hooks = new TriggerHooks(() => armed, (input, released) => route.Add((input.Down, released)),
+            bound: input => input.Button == TriggerButton.XButton2, intercept: (_, _) => inScope);
+        Check(!hooks.Receive(sideDown), "An out-of-scope press was intercepted.");
+        inScope = true;
+        Check(!hooks.Receive(sideDown) && !hooks.Receive(sideUp), "A partly passed-through press was intercepted after scope changed.");
+        Check(hooks.Receive(sideDown) && hooks.Receive(sideDown), "An in-scope press or its repeat was passed through.");
+        Check(hooks.Receive(sideUp), "The release of an intercepted press was passed through.");
+        hooks.Drain();
+        Check(route.SequenceEqual(new[] { (true, true), (false, false) }), "The hook queued a duplicate or lost one edge.");
+        route.Clear();
+        Check(hooks.Receive(sideDown), "A completed press blocked a later binding.");
+        armed = false;
+        Check(hooks.Receive(sideUp), "Disarming leaked the key-up of an intercepted press.");
+        hooks.Drain();
+        Check(route.Count == 0, "Disarming left a queued press eligible to run.");
+
+        var registeredCombo = new List<TriggerHooks.TriggerEvent>();
+        using var combiningHooks = new TriggerHooks(() => true, (input, _) => registeredCombo.Add(input),
+            bound: input => input.Kind == TriggerKind.Shortcut || input.Key == Keys.LControlKey, intercept: (_, _) => true);
+        var ctrl = new TriggerHooks.TriggerEvent(TriggerKind.Key, true, Keys.LControlKey);
+        var ctrlTab = new TriggerHooks.TriggerEvent(TriggerKind.Key, true, Keys.Tab, modifiers: Modifiers.Ctrl);
+        Check(combiningHooks.Receive(ctrl) && combiningHooks.Receive(ctrlTab), "A standalone Ctrl prevented the registered combination.");
+        combiningHooks.Drain();
+        Check(registeredCombo.Any(input => input.Kind == TriggerKind.Shortcut && input.Key == Keys.Tab && input.Modifiers == Modifiers.Ctrl),
+            "The registered chord was not routed after its modifier was intercepted.");
+
+        var original = Enumerable.Range(1, TriggerInput.G502SlotCount).Select(i => (byte)i).ToArray();
+        var g9 = TriggerInput.G502Slot(TriggerButton.G502G9);
+        var mapping = G502ButtonSession.BuildMapping(original, (1 << g9) | 1);
+        Check(mapping[g9] == 0 && original[g9] != 0 && mapping[0] == 1 &&
+            mapping.Where((_, i) => i != g9).SequenceEqual(original.Where((_, i) => i != g9)),
+            "The device mapping touched buttons outside the selected physical slot.");
+    }
+
+    private static void CheckUnifiedRecording()
+    {
+        static TriggerHooks.TriggerEvent Key(Keys key, bool down) => new(TriggerKind.Key, down, key);
+
+        foreach (var key in new[] { Keys.RControlKey, Keys.LShiftKey, Keys.Capital, Keys.Tab, Keys.LWin })
+        {
+            var recording = new TriggerRecording();
+            Check(recording.Read(Key(key, true), true) && recording.Result is null &&
+                recording.Read(Key(key, false), true) && recording.Result is { Kind: TriggerKind.Key, Modifiers: 0 } single && single.Key == key,
+                $"Recording {key} alone did not produce a standalone shortcut.");
+        }
+
+        var combination = new TriggerRecording();
+        combination.Read(Key(Keys.RControlKey, true), true);
+        combination.Read(Key(Keys.LShiftKey, true), true);
+        combination.Read(Key(Keys.Tab, true), true);
+        combination.Read(Key(Keys.RControlKey, false), true);
+        combination.Read(Key(Keys.Tab, false), true);
+        Check(combination.Result is null, "Combination recording ended before all captured keys were released.");
+        combination.Read(Key(Keys.LShiftKey, false), true);
+        Check(combination.Result is { Kind: TriggerKind.Shortcut, Key: Keys.Tab, Modifiers: Modifiers.Ctrl | Modifiers.Shift },
+            "Control+Shift+Tab was not captured in the same recording path as a single key.");
+
+        var overlap = new TriggerRecording();
+        overlap.Read(Key(Keys.A, true), true);
+        overlap.Read(Key(Keys.B, true), true);
+        overlap.Read(Key(Keys.B, false), true);
+        overlap.Read(Key(Keys.A, false), true);
+        Check(overlap.Result is null && overlap.Feedback is not null, "Overlapping letters silently saved a different shortcut.");
+        overlap.Read(Key(Keys.A, true), true);
+        overlap.Read(Key(Keys.A, false), true);
+        Check(overlap.Result is { Key: Keys.A, Modifiers: 0 }, "Recording could not recover after an unsupported chord.");
+
+        var mouse = new TriggerRecording();
+        var side = new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, true, button: TriggerButton.XButton1);
+        Check(!mouse.Read(side, false) && mouse.Read(side, true) && mouse.Read(
+            new TriggerHooks.TriggerEvent(TriggerKind.MouseButton, false, button: side.Button), false) &&
+            mouse.Result is { Kind: TriggerKind.MouseButton, Button: TriggerButton.XButton1 }, "Mouse recording lost focus or its release edge.");
+
+        var legacy = TriggerBinding.FromRegistryValue(((int)(Modifiers.Ctrl | Modifiers.Alt) << 16) | (int)Keys.F8);
+        var singleRegistry = TriggerBinding.FromRegistryValue((int)Keys.Tab);
+        var mouseRegistry = TriggerBinding.FromRegistryValue((1 << 28) | (int)TriggerButton.XButton1);
+        Check(legacy.IsValid && legacy.Matches(new TriggerBinding(Keys.F8, Modifiers.Ctrl | Modifiers.Alt)) &&
+            singleRegistry.IsValid && singleRegistry.Matches(new TriggerBinding(Keys.Tab)) &&
+            mouseRegistry.IsValid && mouseRegistry.Matches(new TriggerBinding(Keys.None, button: TriggerButton.XButton1)),
+            "Global shortcut settings lost legacy or standalone bindings.");
+
+        var combinationTrigger = combination.Result!.Value.ToTrigger();
+        using var dialog = new MacroSettingsDialog(null, combinationTrigger, false, true);
+        const System.Reflection.BindingFlags members = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var picker = (TriggerBindingPicker)typeof(MacroSettingsDialog).GetField("binding", members)!.GetValue(dialog)!;
+        Check(picker.Value is { } existing && existing.Matches(combination.Result.Value), "The trigger editor did not preload an existing chord.");
+        picker.Value = mouse.Result;
+        typeof(MacroSettingsDialog).GetMethod("Confirm", members)!.Invoke(dialog, null);
+        Check(dialog.Trigger is { Kind: TriggerKind.MouseButton, Button: TriggerButton.XButton1 },
+            "The trigger editor did not save a mouse key into the same field as the existing chord.");
+        Console.WriteLine("Unified shortcut recording, editor, and legacy registry decoding passed.");
     }
 
     private static MacroRecipe Recipe(string name, TriggerKind kind, Keys key = Keys.None, TriggerMode mode = TriggerMode.Press) =>

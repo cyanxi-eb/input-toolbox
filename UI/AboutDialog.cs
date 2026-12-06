@@ -11,14 +11,14 @@ internal sealed class AboutDialog : Form
     internal AboutDialog(string dataDirectory, string quickHotkey)
     {
         Text = "关于输入工具箱";
-        ClientSize = new Size(680, 580);
+        ClientSize = new Size(680, 560);
         StartPosition = FormStartPosition.CenterParent;
-        Font = new Font("Segoe UI", 10F);
-        BackColor = Color.White;
+        Font = Theme.UiFont(9.5f);
+        BackColor = Theme.Surface;
         var body = new TextBox
         {
-            Multiline = true, ReadOnly = true, Dock = DockStyle.Fill,
-            ScrollBars = ScrollBars.Vertical, Font = new Font("Consolas", 9F),
+            Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, BackColor = Theme.SurfaceSubtle,
+            ScrollBars = ScrollBars.Vertical, Font = Theme.MonoFont(9.5f),
             Text = Describe(dataDirectory), AccessibleName = "关于信息",
         };
         var close = Theme.Button("关闭");

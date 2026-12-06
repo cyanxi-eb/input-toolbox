@@ -10,8 +10,8 @@ namespace KeyboardTyper;
 
 internal enum ActionKind { Text, Keys, Click, Wait, Launch, LoopStart, LoopEnd, Ai, KeyDown, KeyUp, MouseDown, MouseUp, Move, Wheel, Drag, Parallel }
 internal enum TimeUnit { Milliseconds = 0, Clock = 1 }
-internal enum ClickButton { Left, Right, Middle }
-internal enum ClickCoordinate { Screen, TargetWindow }
+internal enum ClickButton { Left, Right, Middle, XButton1, XButton2 }
+internal enum ClickCoordinate { Screen, TargetWindow, CurrentPosition }
 internal enum ClockKind { Milliseconds, Frames, Ticks, CounterFile }
 internal enum TriggerKind { Manual, Shortcut, Interval, Daily, Foreground, MouseButton, Key }
 internal enum TriggerMode { Press, Hold, Toggle }
@@ -50,7 +50,8 @@ internal sealed class MacroStep
 
     internal bool IsPointer => Kind is ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp
         or ActionKind.Move or ActionKind.Wheel or ActionKind.Drag;
-    internal bool IsChord => Kind is ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp;
+    internal bool IsKeyAction => Kind is ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp;
+    internal bool UsesCurrentPointer => IsPointer && Coordinate == ClickCoordinate.CurrentPosition;
     internal bool IsRepeatable => Kind is ActionKind.Keys or ActionKind.Click;
     internal string UnitLabel(string clockUnit) => Unit == TimeUnit.Clock ? clockUnit : "ms";
 
@@ -107,23 +108,17 @@ internal sealed class MacroStep
         }
     }
 
-    internal static readonly Keys[] PlaybackKeys =
-    [
-        ..Hotkey.AvailableKeys, Keys.Enter, Keys.Tab, Keys.Space, Keys.Back, Keys.Delete,
-        Keys.Insert, Keys.Home, Keys.End, Keys.PageUp, Keys.PageDown,
-        Keys.Up, Keys.Down, Keys.Left, Keys.Right
-    ];
-
-    private bool ValidPoint(int x, int y) => Coordinate == ClickCoordinate.Screen || (x >= 0 && y >= 0);
+    private bool ValidPoint(int x, int y) => Coordinate != ClickCoordinate.TargetWindow || (x >= 0 && y >= 0);
 
     internal bool IsValid() => Enum.IsDefined(typeof(TimeUnit), Unit) &&
         Enum.IsDefined(typeof(ClickCoordinate), Coordinate) && Enum.IsDefined(typeof(ClickButton), Button) &&
-        Enum.IsDefined(typeof(Keys), Key) && ((uint)Modifiers & ~0xFu) == 0 &&
+        (!UsesCurrentPointer || Kind is ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp) &&
+        (IsKeyAction || Enum.IsDefined(typeof(Keys), Key)) && ((uint)Modifiers & ~0xFu) == 0 &&
         (!IsRepeatable || (Hold >= 0 && Repeat is >= 1 and <= 1000 && Interval >= 0)) && Kind switch
     {
         ActionKind.Text => (!string.IsNullOrEmpty(Text) && string.IsNullOrEmpty(Variable)) ||
             (string.IsNullOrEmpty(Text) && IsVariable(Variable)),
-        ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => Array.IndexOf(PlaybackKeys, Key) >= 0,
+        ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => MacroKeys.IsSupported(Key),
         ActionKind.Click => true,
         ActionKind.MouseDown or ActionKind.MouseUp => ValidPoint(X, Y),
         ActionKind.Wheel => ValidPoint(X, Y) && Delta != 0 && Delta % 120 == 0 && Delta is >= -12000 and <= 12000,
@@ -156,11 +151,13 @@ internal sealed class MacroStep
         ActionKind.Text => string.IsNullOrEmpty(Variable) ? $"已隐藏 · {Text?.Length ?? 0} 个字符" : $"变量 {Variable}",
         ActionKind.Keys => Gesture(new Hotkey(Modifiers, Key).ToString()),
         ActionKind.KeyDown or ActionKind.KeyUp => new Hotkey(Modifiers, Key).ToString(),
+        ActionKind.MouseDown or ActionKind.MouseUp when UsesCurrentPointer => $"{ButtonName(Button)} · 当前位置",
         ActionKind.MouseDown or ActionKind.MouseUp => $"{ButtonName(Button)} ({X}, {Y})",
         ActionKind.Move => $"移至 ({X}, {Y})",
         ActionKind.Drag => $"({FromX}, {FromY}) → ({X}, {Y})",
         ActionKind.Wheel => $"滚动 {Delta / 120:+#;-#} 格",
         ActionKind.Click when Repeat > 1 || Hold > 0 => Gesture(ButtonName(Button)),
+        ActionKind.Click when UsesCurrentPointer => $"{ButtonName(Button)} · 当前位置",
         ActionKind.Click => $"{ButtonName(Button)}  ({X}, {Y})" +
             (Coordinate == ClickCoordinate.TargetWindow ? " · 窗口" : " · 屏幕"),
         ActionKind.Parallel => ParallelSummary(),
@@ -203,6 +200,8 @@ internal sealed class MacroStep
     {
         ClickButton.Left => "左键",
         ClickButton.Right => "右键",
+        ClickButton.XButton1 => "侧键 1",
+        ClickButton.XButton2 => "侧键 2",
         _ => "中键",
     };
 }
@@ -337,23 +336,27 @@ internal sealed class MacroTrigger
     [DataMember] internal int Seconds { get; set; } = 60;
     [DataMember] internal int MinuteOfDay { get; set; } = 540;
     [DataMember] internal string? TargetExe { get; set; }
-    [DataMember(EmitDefaultValue = false)] internal ClickButton Button { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal TriggerButton Button { get; set; }
     [DataMember(EmitDefaultValue = false)] internal TriggerMode Mode { get; set; }
+
+    internal bool IsInputBinding => Kind is TriggerKind.Key or TriggerKind.MouseButton;
+    internal bool UsesBinding => IsInputBinding || Kind == TriggerKind.Shortcut;
 
     internal bool IsValid() => Kind switch
     {
         TriggerKind.Manual => true,
         TriggerKind.Shortcut => Modifiers != 0 && ((uint)Modifiers & ~0xFu) == 0 &&
-            Hotkey.AvailableKeys.Contains(Key),
+            MacroKeys.ShortcutKeys.Contains(Key),
         TriggerKind.Interval => Seconds is >= 1 and <= 86400 && IsExeName(TargetExe),
         TriggerKind.Daily => MinuteOfDay is >= 0 and < 1440 && IsExeName(TargetExe),
         TriggerKind.Foreground => IsExeName(TargetExe),
-        TriggerKind.Key => ValidRawTrigger() && Hotkey.AvailableKeys.Contains(Key),
-        TriggerKind.MouseButton => ValidRawTrigger() && Enum.IsDefined(typeof(ClickButton), Button),
+        TriggerKind.Key => ValidRawTrigger() && MacroKeys.IsTriggerKey(Key),
+        TriggerKind.MouseButton => ValidRawTrigger() && Enum.IsDefined(typeof(TriggerButton), Button),
         _ => false,
     };
 
     private bool ValidRawTrigger() => Modifiers == 0 && Enum.IsDefined(typeof(TriggerMode), Mode) &&
+        (!TriggerInput.IsPulse(Kind, Key, Button) || Mode == TriggerMode.Press) &&
         (string.IsNullOrEmpty(TargetExe) || IsExeName(TargetExe));
 
     internal static string? ValidateTriggers(IEnumerable<MacroRecipe> macros)
@@ -365,7 +368,7 @@ internal sealed class MacroTrigger
             {
                 TriggerKind.Shortcut => $"快捷键 {new Hotkey(trigger.Modifiers, trigger.Key)}",
                 TriggerKind.Key => $"键 {Hotkey.KeyName(trigger.Key)}",
-                _ => $"鼠标键 {MacroStep.ButtonName(trigger.Button)}",
+                _ => TriggerInput.NameOf(trigger.Button),
             };
             return $"「{first.Name}」和「{duplicate.Name}」绑定了同一个{name}。";
         }
@@ -383,7 +386,7 @@ internal sealed class MacroTrigger
             if (kind is not (TriggerKind.Shortcut or TriggerKind.Key or TriggerKind.MouseButton))
                 continue;
             var binding = (kind, kind == TriggerKind.Shortcut ? trigger.Modifiers : 0,
-                kind == TriggerKind.MouseButton ? (int)trigger.Button : (int)trigger.Key);
+                kind == TriggerKind.MouseButton ? (int)trigger.Button : (int)MacroKeys.Normalize(trigger.Key));
             if (!seen.TryGetValue(binding, out var first))
             {
                 seen.Add(binding, macro);

@@ -34,6 +34,8 @@ internal sealed class ServerDialog : Form
         ShowInTaskbar = false;
         ClientSize = new Size(780, 560);
         MinimumSize = new Size(720, 500);
+        Font = Theme.UiFont(9.5f);
+        BackColor = Theme.Surface;
         status.ForeColor = Theme.Muted;
 
         var newServer = Theme.Button("＋ 新建服务器");

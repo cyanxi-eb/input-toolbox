@@ -12,6 +12,7 @@ internal sealed class InputBroker : IDisposable
 {
     private readonly object gate = new();
     private readonly Dictionary<Keys, Dictionary<Guid, long>> heldKeys = [];
+    private readonly Dictionary<Keys, WindowsInput.Input> keyPackets = [];
     private readonly Dictionary<ClickButton, Dictionary<Guid, long>> heldButtons = [];
     private readonly Func<Keys, bool, bool> keyEvent;
     private readonly bool useKeyEventsForTap;
@@ -42,9 +43,9 @@ internal sealed class InputBroker : IDisposable
         batchClicks = click == null;
         this.sendBatch = sendBatch ?? WindowsInput.SendInputCount;
         this.mouseMessageTag = mouseMessageTag;
-        keyEvent = keys ?? ((key, down) => this.sendBatch([WindowsInput.KeyInput(key, down)]) == 1);
+        keyEvent = keys ?? ((key, down) => this.sendBatch([EncodeKey(key, down)]) == 1);
         buttonEvent = buttons ?? ((button, down) => this.sendBatch([WindowsInput.ButtonInput(button, down)]) == 1);
-        this.click = click ?? WindowsInput.SendClick;
+        this.click = click ?? ((point, button) => WindowsInput.SendClick(point, button));
         now = milliseconds ?? (() => clock.ElapsedMilliseconds);
         watchdog = new System.Threading.Timer(_ => InspectHolds(), null, 500, 500);
         AppDomain.CurrentDomain.ProcessExit += OnExit;
@@ -130,8 +131,8 @@ internal sealed class InputBroker : IDisposable
         return Checked(sent);
     }
 
-    internal bool PressKey(Guid owner, Keys key) => Change(heldKeys, owner, key, true, keyEvent);
-    internal bool ReleaseKey(Guid owner, Keys key) => Change(heldKeys, owner, key, false, keyEvent);
+    internal bool PressKey(Guid owner, Keys key) => Change(heldKeys, owner, MacroKeys.Normalize(key), true, keyEvent);
+    internal bool ReleaseKey(Guid owner, Keys key) => Change(heldKeys, owner, MacroKeys.Normalize(key), false, keyEvent);
     internal bool PressButton(Guid owner, ClickButton button) => Change(heldButtons, owner, button, true, buttonEvent);
     internal bool ReleaseButton(Guid owner, ClickButton button) => Change(heldButtons, owner, button, false, buttonEvent);
 
@@ -162,20 +163,23 @@ internal sealed class InputBroker : IDisposable
         }
     }
 
-    internal bool TapButton(Point point, ClickButton button)
+    internal bool TapButton(Guid owner, Point? point, ClickButton button)
     {
         lock (gate)
         {
             if (heldButtons.ContainsKey(button))
-                return MoveTo(point);
+                return point is not Point heldPosition || MoveTo(heldPosition);
             if (LocalBatch is { } active && batchClicks && batchButtons)
             {
-                active.Add(new PendingInput(WindowsInput.AbsoluteMove(point)));
+                if (point is Point position)
+                    active.Add(new PendingInput(WindowsInput.AbsoluteMove(position)));
                 active.Add(new PendingInput(WindowsInput.ButtonInput(button, true), Button: button, Down: true));
                 active.Add(new PendingInput(WindowsInput.ButtonInput(button, false), Button: button, Down: false));
                 return true;
             }
-            return Checked(click(point, button));
+            if (point is Point target)
+                return Checked(click(target, button));
+            return PressButton(owner, button) && ReleaseButton(owner, button);
         }
     }
 
@@ -219,12 +223,21 @@ internal sealed class InputBroker : IDisposable
         if (LocalBatch is not { } active)
             return false;
         if (item is Keys key && batchKeys)
-            active.Add(new PendingInput(WindowsInput.KeyInput(key, down), Key: key, Down: down));
+            active.Add(new PendingInput(EncodeKey(key, down), Key: key, Down: down));
         else if (item is ClickButton button && batchButtons)
             active.Add(new PendingInput(WindowsInput.ButtonInput(button, down), Button: button, Down: down));
         else
             return false;
         return true;
+    }
+
+    private WindowsInput.Input EncodeKey(Keys key, bool down)
+    {
+        // A held key must be released with the same scan code, even after a
+        // foreground/layout change or when the watchdog runs on another thread.
+        if (down || !keyPackets.TryGetValue(key, out var input))
+            keyPackets[key] = input = WindowsInput.KeyInput(key, true);
+        return WindowsInput.KeyEdge(input, down);
     }
 
     private void TrackOwnership<T>(T item) where T : struct
@@ -322,7 +335,7 @@ internal sealed class InputBroker : IDisposable
     private void Reconcile(List<PendingInput> pending, int sent)
     {
         // SendInput reports an accepted prefix. Recover only inputs touched by that batch.
-        var keys = new Dictionary<Keys, bool>();
+        var keys = new Dictionary<Keys, (bool Down, WindowsInput.Input Packet)>();
         var buttons = new Dictionary<ClickButton, bool>();
         for (int i = 0; i < pending.Count; i++)
         {
@@ -330,7 +343,7 @@ internal sealed class InputBroker : IDisposable
             if (input.PhysicalKey is Keys key)
             {
                 if (i < sent || !keys.ContainsKey(key))
-                    keys[key] = i < sent ? input.IsDown : !input.IsDown;
+                    keys[key] = (i < sent ? input.IsDown : !input.IsDown, input.Input);
             }
             if (input.PhysicalButton is ClickButton button)
             {
@@ -339,7 +352,11 @@ internal sealed class InputBroker : IDisposable
             }
         }
         foreach (var item in keys)
-            RepairHold(heldKeys, item.Key, item.Value, WindowsInput.KeyInput(item.Key, false));
+        {
+            if (item.Value.Down)
+                keyPackets[item.Key] = item.Value.Packet;
+            RepairHold(heldKeys, item.Key, item.Value.Down, WindowsInput.KeyEdge(item.Value.Packet, false));
+        }
         foreach (var item in buttons)
             RepairHold(heldButtons, item.Key, item.Value, WindowsInput.ButtonInput(item.Key, false));
     }
@@ -396,7 +413,7 @@ internal sealed class InputBroker : IDisposable
 
     internal bool HoldsKey(Keys key)
     {
-        lock (gate) return heldKeys.ContainsKey(key);
+        lock (gate) return heldKeys.ContainsKey(MacroKeys.Normalize(key));
     }
 
     internal bool HoldsButton(ClickButton button)

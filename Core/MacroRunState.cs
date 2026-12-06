@@ -15,6 +15,7 @@ internal sealed class StepCursor(IReadOnlyList<MacroStep> steps)
     internal long Completed { get; private set; }
     internal bool Done => Index == steps.Count;
     internal MacroStep Current => steps[Index];
+    internal MacroStep? Next => Index + 1 < steps.Count ? steps[Index + 1] : null;
 
     internal void Advance()
     {

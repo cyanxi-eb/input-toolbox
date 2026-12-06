@@ -18,8 +18,11 @@ internal sealed class MacroSequence : UserControl
         TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter;
 
     private readonly VScrollBar scrollbar = new() { Dock = DockStyle.Right, SmallChange = 1, TabStop = false };
+    private readonly ToolTip tip = new() { AutoPopDelay = 6000, InitialDelay = 500, ReshowDelay = 200 };
     private IReadOnlyList<MacroStep> steps = Array.Empty<MacroStep>();
+    private int[] loopDepths = [];
     private int selected = -1;
+    private int hovered = -1;
     private int playing = -1;
     private int insertion = -1;
     private int dragIndex = -1;
@@ -49,11 +52,11 @@ internal sealed class MacroSequence : UserControl
     private int Px(int value) => (value * DeviceDpi + 48) / 96;
     private int PaddingSize => Px(14);
     private int Gap => Px(12);
-    private int CardHeight => Px(74);
+    private int CardHeight => Px(78);
     private int RowPitch => CardHeight + Gap;
     private int BoardWidth => Math.Max(1, ClientSize.Width - scrollbar.Width);
     private int ContentWidth => Math.Max(1, BoardWidth - PaddingSize * 2);
-    private int Columns => Math.Max(1, (ContentWidth + Gap) / (Px(145) + Gap));
+    private int Columns => Math.Max(1, (ContentWidth + Gap) / (Px(158) + Gap));
     private int ColumnPitch => Math.Max(1, (ContentWidth + Gap) / Columns);
     private int VisibleRows => Math.Max(1, (ClientSize.Height - PaddingSize) / RowPitch);
     private int TotalRows => steps.Count / Columns + 1;
@@ -64,6 +67,16 @@ internal sealed class MacroSequence : UserControl
         steps = items;
         selected = index;
         unit = timingUnit;
+        loopDepths = new int[steps.Count];
+        int depth = 0;
+        for (int i = 0; i < steps.Count; i++)
+        {
+            if (steps[i].Kind == ActionKind.LoopEnd)
+                depth = Math.Max(0, depth - 1);
+            loopDepths[i] = depth;
+            if (steps[i].Kind == ActionKind.LoopStart)
+                depth++;
+        }
         UpdateScroll();
         if (selected >= 0)
             Reveal(selected);
@@ -116,9 +129,9 @@ internal sealed class MacroSequence : UserControl
         base.OnPaint(e);
         var graphics = e.Graphics;
         graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using var caption = new Font(Font.FontFamily, Math.Max(8, Font.SizeInPoints - 1));
-        using var keyFont = new Font(Font.FontFamily, Font.SizeInPoints + 1, FontStyle.Bold);
-        using var line = new Pen(Theme.Border);
+        using var caption = new Font(Font.FontFamily, Math.Max(7.8f, Font.SizeInPoints - 1.2f));
+        using var keyFont = new Font(Font.FontFamily, Font.SizeInPoints + 0.5f, FontStyle.Bold);
+        using var line = new Pen(Theme.BorderStrong);
         using var drop = new Pen(Theme.Accent, Px(3));
         int first = scrollbar.Value * Columns;
         int last = Math.Min(steps.Count, first + (VisibleRows + 1) * Columns - 1);
@@ -128,34 +141,76 @@ internal sealed class MacroSequence : UserControl
             if (i < steps.Count)
             {
                 var step = steps[i];
-                var accent = step.IsChord ? Accents[(int)ActionKind.Keys] :
-                    step.IsPointer ? Accents[(int)ActionKind.Click] :
-                    step.Kind == ActionKind.Parallel ? Theme.Muted : Accents[(int)step.Kind];
-                if (i % Columns < Columns - 1)
-                    graphics.DrawLine(line, bounds.Right, bounds.Top + bounds.Height / 2,
-                        bounds.Right + Gap, bounds.Top + bounds.Height / 2);
-                DrawCard(graphics, bounds, i, accent);
-                var title = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(8), bounds.Width - Px(24), Px(21));
-                TextRenderer.DrawText(graphics, $"{i + 1:00}  {step.TypeName}", caption, title, accent, TextStyle);
-                var description = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(31), bounds.Width - Px(24), Px(31));
-                string value = step.Kind == ActionKind.Wait ? $"{step.Duration:N0} {step.UnitLabel(unit)}" : step.Description;
-                if (step.Kind == ActionKind.Keys)
+                var accent = step.Kind switch
                 {
-                    description.Width = Math.Min(description.Width,
-                        TextRenderer.MeasureText(graphics, value, keyFont, new Size(int.MaxValue, int.MaxValue),
-                            TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix).Width + Px(14));
-                    var keycap = new Rectangle(description.Left, description.Top + Px(2), description.Width, Px(27));
-                    using var keyFill = new SolidBrush(Theme.AccentLight);
-                    using var keyShape = Rounded(keycap);
+                    ActionKind.KeyDown => Color.FromArgb(15, 118, 110),
+                    ActionKind.KeyUp => Color.FromArgb(113, 73, 162),
+                    ActionKind.Parallel => Theme.Muted,
+                    _ when step.IsPointer => Accents[(int)ActionKind.Click],
+                    _ => Accents[(int)step.Kind],
+                };
+                if (i % Columns < Columns - 1)
+                {
+                    int midY = bounds.Top + bounds.Height / 2;
+                    graphics.DrawLine(line, bounds.Right, midY, bounds.Right + Gap, midY);
+                    int tipX = bounds.Right + Gap - Px(2);
+                    graphics.DrawLine(line, tipX - Px(4), midY - Px(3), tipX, midY);
+                    graphics.DrawLine(line, tipX - Px(4), midY + Px(3), tipX, midY);
+                }
+                DrawCard(graphics, bounds, i, accent);
+                var title = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(8), bounds.Width - Px(24), Px(20));
+                string action = step.Kind switch
+                {
+                    ActionKind.KeyDown => "↓ 按下",
+                    ActionKind.KeyUp => "↑ 松开",
+                    ActionKind.Keys when step.Hold > 0 => "按住后松开",
+                    _ => step.TypeName,
+                };
+                TextRenderer.DrawText(graphics, $"{i + 1:00}  {action}", caption, title, accent, TextStyle);
+                if (i < loopDepths.Length && loopDepths[i] > 0)
+                {
+                    string loopBadge = loopDepths[i] == 1 ? "↻" : $"↻{loopDepths[i]}";
+                    TextRenderer.DrawText(graphics, loopBadge, caption, title, Color.FromArgb(124, 58, 237),
+                        TextStyle | TextFormatFlags.Right);
+                }
+                var description = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(30), bounds.Width - Px(24), Px(27));
+                if (description.Width <= 0)
+                    continue;
+                string value;
+                if (step.IsKeyAction)
+                {
+                    value = new Hotkey(step.Modifiers, step.Key).ToString();
+                    description.Width = Math.Min(description.Width, TextRenderer.MeasureText(graphics, value, keyFont,
+                        new Size(int.MaxValue, int.MaxValue), TextStyle).Width + Px(16));
+                    using var keyFill = new SolidBrush(Color.FromArgb(24, accent));
+                    using var keyShape = Rounded(description);
                     graphics.FillPath(keyFill, keyShape);
                     description.Inflate(-Px(6), 0);
+
+                    string timing = step.Hold > 0 ? $"{step.Hold:N0} {step.UnitLabel(unit)}" : "";
+                    if (step.Repeat > 1)
+                        timing += timing.Length == 0 ? $"×{step.Repeat}" : $"  ·  ×{step.Repeat}";
+                    if (timing.Length > 0)
+                    {
+                        var footer = new Rectangle(title.Left, bounds.Top + Px(57), title.Width, Px(15));
+                        TextRenderer.DrawText(graphics, timing, caption, footer, Theme.Muted, TextStyle);
+                    }
                 }
-                TextRenderer.DrawText(graphics, value, keyFont, description, Theme.Text, TextStyle);
+                else
+                    value = step.Kind == ActionKind.Wait ? $"{step.Duration:N0} {step.UnitLabel(unit)}" : step.Description;
+                TextRenderer.DrawText(graphics, value, keyFont, description,
+                    step.Kind == ActionKind.Wait ? accent : Theme.Text, TextStyle);
             }
             else
             {
-                using var dashed = new Pen(Theme.Border) { DashStyle = DashStyle.Dash };
+                bool addHovered = hovered == steps.Count;
                 using var path = Rounded(bounds);
+                if (addHovered)
+                {
+                    using var hoverFill = new SolidBrush(Theme.AccentLight);
+                    graphics.FillPath(hoverFill, path);
+                }
+                using var dashed = new Pen(addHovered ? Theme.Accent : Theme.BorderStrong) { DashStyle = DashStyle.Dash };
                 graphics.DrawPath(dashed, path);
                 TextRenderer.DrawText(graphics, "＋  添加动作", keyFont, bounds, Theme.Accent,
                     TextStyle | TextFormatFlags.HorizontalCenter);
@@ -167,18 +222,28 @@ internal sealed class MacroSequence : UserControl
 
     private void DrawCard(Graphics graphics, Rectangle bounds, int index, Color accent)
     {
+        bool isSelected = index == selected;
+        bool isHovered = index == hovered && !isSelected;
+        bool inLoop = index < loopDepths.Length && loopDepths[index] > 0;
+        Color cardBack = isSelected ? Theme.AccentLight
+            : isHovered ? Color.FromArgb(248, 250, 255)
+            : inLoop ? Color.FromArgb(251, 249, 255)
+            : Color.White;
+        Color borderColor = isSelected ? Theme.Accent
+            : index == playing ? Theme.Success
+            : isHovered ? Color.FromArgb(147, 182, 245)
+            : Theme.Border;
         using var path = Rounded(bounds);
-        using var fill = new SolidBrush(index == selected ? Theme.AccentLight : Color.White);
-        using var border = new Pen(index == selected ? Theme.Accent :
-            index == playing ? Color.FromArgb(17, 122, 103) : Theme.Border, Px(index == selected || index == playing ? 2 : 1));
+        using var fill = new SolidBrush(cardBack);
+        using var border = new Pen(borderColor, Px(isSelected || index == playing ? 2 : 1));
         using var stripe = new SolidBrush(accent);
         graphics.FillPath(fill, path);
         graphics.DrawPath(border, path);
         graphics.FillRectangle(stripe, bounds.Left + Px(1), bounds.Top + Px(11), Px(3), bounds.Height - Px(22));
         if (index == playing)
         {
-            using var dot = new SolidBrush(Color.FromArgb(17, 122, 103));
-            graphics.FillEllipse(dot, bounds.Right - Px(16), bounds.Top + Px(13), Px(6), Px(6));
+            using var dot = new SolidBrush(Theme.Success);
+            graphics.FillEllipse(dot, bounds.Right - Px(16), bounds.Top + Px(13), Px(7), Px(7));
         }
     }
 
@@ -236,7 +301,43 @@ internal sealed class MacroSequence : UserControl
             int index = dragIndex;
             dragIndex = -1;
             DoDragDrop(index, DragDropEffects.Move);
+            return;
         }
+        int nextHover = IndexAt(e.Location);
+        if (nextHover != hovered)
+        {
+            hovered = nextHover;
+            Cursor = hovered >= 0 ? Cursors.Hand : Cursors.Default;
+            if (hovered >= 0 && hovered < steps.Count)
+            {
+                var step = steps[hovered];
+                string desc = step.Kind == ActionKind.Wait ? $"{step.Duration} {step.UnitLabel(unit)}" : step.Description;
+                tip.SetToolTip(this, $"第 {hovered + 1} 步 · {step.TypeName}\n{desc}\n双击编辑，拖动可调整顺序");
+            }
+            else if (hovered == steps.Count)
+                tip.SetToolTip(this, "点击打开动作面板，在末尾添加新动作");
+            else
+                tip.SetToolTip(this, null);
+            Invalidate();
+        }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        if (hovered != -1)
+        {
+            hovered = -1;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+        base.OnMouseLeave(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            tip.Dispose();
+        base.Dispose(disposing);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)

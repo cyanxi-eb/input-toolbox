@@ -19,11 +19,12 @@ internal sealed class TriggerOverviewDialog : Form
     internal TriggerOverviewDialog(IReadOnlyList<MacroRecipe> macros, Action<Guid> select)
     {
         Text = "触发器总览";
-        ClientSize = new Size(720, 420);
+        ClientSize = new Size(740, 430);
         MinimumSize = new Size(500, 280);
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
-        Font = new Font("Segoe UI", 10F);
+        BackColor = Theme.Surface;
+        Font = Theme.UiFont(9.5f);
 
         grid.Columns.Add("macro", "宏");
         grid.Columns.Add("type", "类型");
@@ -74,12 +75,11 @@ internal sealed class TriggerOverviewDialog : Form
 
     private static (string Kind, string Parameter) Describe(MacroTrigger? trigger) => trigger?.Kind switch
     {
-        TriggerKind.Shortcut => ("快捷键", new Hotkey(trigger.Modifiers, trigger.Key).ToString()),
+        TriggerKind.Shortcut => ("按键触发", TriggerBinding.From(trigger).ToString()),
         TriggerKind.Interval => ("固定间隔", $"每 {trigger.Seconds} 秒 · {trigger.TargetExe}"),
         TriggerKind.Daily => ("每天指定时间", $"{trigger.MinuteOfDay / 60:00}:{trigger.MinuteOfDay % 60:00} · {trigger.TargetExe}"),
         TriggerKind.Foreground => ("目标应用进入前台", trigger.TargetExe ?? ""),
-        TriggerKind.Key => ("单键", DescribeRaw(Hotkey.KeyName(trigger.Key), trigger)),
-        TriggerKind.MouseButton => ("鼠标键", DescribeRaw(MacroStep.ButtonName(trigger.Button), trigger)),
+        TriggerKind.Key or TriggerKind.MouseButton => ("按键触发", DescribeRaw(TriggerBinding.From(trigger).ToString(), trigger)),
         _ => ("手动", "—"),
     };
 

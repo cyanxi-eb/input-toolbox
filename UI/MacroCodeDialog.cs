@@ -24,8 +24,8 @@ internal sealed class MacroCodeDialog<T> : Form where T : class
         StartPosition = FormStartPosition.CenterParent;
         ClientSize = new Size(800, 535);
         MinimumSize = new Size(625, 430);
-        Font = new Font("Segoe UI", 10F);
-        BackColor = Color.White;
+        Font = Theme.UiFont(9.5f);
+        BackColor = Theme.Surface;
         ShowInTaskbar = false;
         source.Text = initial.TrimStart('\uFEFF');
 

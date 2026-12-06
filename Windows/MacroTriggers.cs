@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Diagnostics;
+using System.Drawing;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace KeyboardTyper;
@@ -25,18 +27,23 @@ internal sealed class MacroTriggers : IDisposable
     private sealed class Bindings
     {
         internal readonly Dictionary<Keys, MacroRecipe> Keys = new();
-        internal readonly Dictionary<ClickButton, MacroRecipe> Buttons = new();
+        internal readonly Dictionary<TriggerButton, MacroRecipe> Buttons = new();
+        internal readonly Dictionary<(Modifiers, Keys), MacroRecipe> Shortcuts = new();
     }
     private volatile Bindings bindings = new();
     private readonly HashSet<Keys> downKeys = [];
-    private readonly HashSet<ClickButton> downButtons = [];
+    private readonly HashSet<TriggerButton> downButtons = [];
     private readonly Dictionary<Guid, Guid> heldRuns = new();
+    private G502ButtonSession? g502;
+    private string? g502Error;
+    private long lastDeviceScopeCheck;
     private volatile bool armed;
     internal bool HooksFailed { get; private set; }
+    internal event Action<string>? DeviceWarning;
 
     internal MacroTriggers(IntPtr owner, Func<bool> canRun, Action<MacroRecipe, Keys> run, Action<string> record,
         Func<Guid, Guid?>? currentRun = null, Func<Guid, Guid, bool>? stopRun = null,
-        bool installHooks = true, Func<string?>? foregroundImage = null)
+        bool installHooks = true, Func<string?>? foregroundImage = null, Action? emergency = null)
     {
         this.owner = owner;
         this.canRun = canRun;
@@ -47,13 +54,30 @@ internal sealed class MacroTriggers : IDisposable
         this.installHooks = installHooks;
         this.foregroundImage = foregroundImage ?? (() => ImageName(
             WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow()).Process));
-        hooks = new TriggerHooks(() => armed, HandleInput, IsBound);
+        hooks = new TriggerHooks(() => armed, HandleInput, IsBound, CanIntercept, emergency);
         timer.Tick += (_, _) =>
         {
             lock (gate)
             {
                 hooks.Drain();
-                if (others.Count > 0)
+                if (g502 is { } device)
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    if (now - lastDeviceScopeCheck >= 45)
+                    {
+                        lastDeviceScopeCheck = now;
+                        RefreshG502Scope();
+                    }
+                    device.Drain(HandleInputCore);
+                    string? failure = device.Error;
+                    if (failure is not null && failure != g502Error)
+                    {
+                        record(failure);
+                        DeviceWarning?.Invoke(failure);
+                    }
+                    g502Error = failure;
+                }
+                if (others.Count > 0 && clock.ElapsedMilliseconds - lastPulse >= 250)
                     Check();
             }
         };
@@ -65,8 +89,47 @@ internal sealed class MacroTriggers : IDisposable
     private int nextId = 100;
     internal bool IsBound(TriggerHooks.TriggerEvent input)
     {
+        return FindBinding(input) is not null;
+    }
+
+    private MacroRecipe? FindBinding(TriggerHooks.TriggerEvent input)
+    {
         var snapshot = bindings;
-        return input.Kind == TriggerKind.Key ? snapshot.Keys.ContainsKey(input.Key) : snapshot.Buttons.ContainsKey(input.Button);
+        return input.Kind switch
+        {
+            TriggerKind.Key when snapshot.Keys.TryGetValue(MacroKeys.Normalize(input.Key), out var key) => key,
+            TriggerKind.MouseButton when snapshot.Buttons.TryGetValue(input.Button, out var mouse) => mouse,
+            TriggerKind.Shortcut when snapshot.Shortcuts.TryGetValue((input.Modifiers, input.Key), out var combo) => combo,
+            _ => null,
+        };
+    }
+
+    private bool CanIntercept(TriggerHooks.TriggerEvent input, Point? point)
+    {
+        if (!canRun() || FindBinding(input)?.Trigger is not { } trigger)
+            return false;
+        uint toolbox = WindowsInput.GetCurrentProcessId();
+        var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+        if (foreground.Process == toolbox || (point is { } position && WindowsInput.TargetFromPoint(position).Process == toolbox))
+            return false;
+        return MatchesTarget(trigger);
+    }
+
+    private bool MatchesTarget(MacroTrigger trigger) => string.IsNullOrEmpty(trigger.TargetExe) ||
+        string.Equals(trigger.TargetExe, foregroundImage(), StringComparison.OrdinalIgnoreCase);
+
+    internal void RefreshG502Scope()
+    {
+        if (g502 is not { } device)
+            return;
+        int mask = 0;
+        if (armed && canRun() && WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow()).Process != WindowsInput.GetCurrentProcessId())
+        {
+            foreach (var item in bindings.Buttons)
+                if (TriggerInput.IsG502(item.Key) && MatchesTarget(item.Value.Trigger!))
+                    mask |= 1 << TriggerInput.G502Slot(item.Key);
+        }
+        device.Mask = mask;
     }
 
     internal int Configure(IEnumerable<MacroRecipe> recipes, bool enabled)
@@ -74,6 +137,10 @@ internal sealed class MacroTriggers : IDisposable
         lock (gate)
             return ConfigureCore(recipes, enabled);
     }
+
+    internal bool HasBinding(Guid recipeId) => shortcuts.Values.Any(recipe => recipe.Id == recipeId) ||
+        (!HooksFailed && bindings.Keys.Values.Any(recipe => recipe.Id == recipeId)) ||
+        bindings.Buttons.Any(entry => entry.Value.Id == recipeId && (!HooksFailed || TriggerInput.IsG502(entry.Key)));
 
     private int ConfigureCore(IEnumerable<MacroRecipe> recipes, bool enabled)
     {
@@ -95,18 +162,22 @@ internal sealed class MacroTriggers : IDisposable
                 int id = nextId++;
                 if (nextId >= 0xBFFF)
                     nextId = 100;
-                if (WindowsInput.RegisterShortcut(owner, id, new Hotkey(trigger.Modifiers, trigger.Key)))
+                var combo = (trigger.Modifiers, trigger.Key);
+                if (!snapshot.Shortcuts.ContainsKey(combo) && WindowsInput.RegisterShortcut(owner, id, new Hotkey(trigger.Modifiers, trigger.Key)))
+                {
                     shortcuts.Add(id, recipe);
+                    snapshot.Shortcuts.Add(combo, recipe);
+                }
                 else
                     failures++;
             }
             else if (trigger.Kind == TriggerKind.Key)
             {
-                AddBinding(snapshot.Keys, trigger.Key, recipe, $"键 {Hotkey.KeyName(trigger.Key)}");
+                AddBinding(snapshot.Keys, MacroKeys.Normalize(trigger.Key), recipe, $"键 {Hotkey.KeyName(trigger.Key)}");
             }
             else if (trigger.Kind == TriggerKind.MouseButton)
             {
-                AddBinding(snapshot.Buttons, trigger.Button, recipe, $"鼠标键 {MacroStep.ButtonName(trigger.Button)}");
+                AddBinding(snapshot.Buttons, trigger.Button, recipe, TriggerInput.NameOf(trigger.Button));
             }
             else
             {
@@ -115,13 +186,23 @@ internal sealed class MacroTriggers : IDisposable
         }
         bindings = snapshot;
         armed = true;
-        bool hasRaw = snapshot.Keys.Count != 0 || snapshot.Buttons.Count != 0;
+        bool hasG502 = false, hasStandard = snapshot.Keys.Count != 0;
+        foreach (var button in snapshot.Buttons.Keys)
+            if (TriggerInput.IsG502(button))
+                hasG502 = true;
+            else
+                hasStandard = true;
+        bool hasRaw = hasStandard || hasG502;
         if (hasRaw && installHooks)
-        {
             HooksFailed = !hooks.Install();
-            CaptureHeldInputs();
+        if (hasG502 && installHooks)
+        {
+            g502 = new G502ButtonSession();
+            RefreshG502Scope();
         }
-        if (others.Count > 0 || (hasRaw && !HooksFailed))
+        bool pollInputs = hasG502 || (hasStandard && !HooksFailed);
+        timer.Interval = pollInputs ? 15 : 250;
+        if (others.Count > 0 || pollInputs)
             timer.Start();
         return failures;
     }
@@ -154,22 +235,33 @@ internal sealed class MacroTriggers : IDisposable
 
     private void HandleInputCore(TriggerHooks.TriggerEvent input, bool releasedInBatch)
     {
-        if (!armed || HooksFailed)
+        bool device = input.Kind == TriggerKind.MouseButton && TriggerInput.IsG502(input.Button);
+        if (!armed || (HooksFailed && !device))
             return;
-        var snapshot = bindings;
-        MacroRecipe? macro;
-        if (input.Kind == TriggerKind.Key && snapshot.Keys.TryGetValue(input.Key, out macro))
+        if (FindBinding(input) is not { } macro)
+            return;
+        if (input.Kind == TriggerKind.Shortcut)
         {
-            if (!(input.Down ? downKeys.Add(input.Key) : downKeys.Remove(input.Key)))
+            if (canRun() && input.Down)
+                run(macro, input.Key);
+            return;
+        }
+        if (input.IsPulse)
+        {
+            if (!input.Down)
                 return;
         }
-        else if (input.Kind == TriggerKind.MouseButton && snapshot.Buttons.TryGetValue(input.Button, out macro))
+        else if (input.Kind == TriggerKind.Key)
+        {
+            var key = MacroKeys.Normalize(input.Key);
+            if (!(input.Down ? downKeys.Add(key) : downKeys.Remove(key)))
+                return;
+        }
+        else
         {
             if (!(input.Down ? downButtons.Add(input.Button) : downButtons.Remove(input.Button)))
                 return;
         }
-        else
-            return;
 
         if (!input.Down)
         {
@@ -187,20 +279,21 @@ internal sealed class MacroTriggers : IDisposable
         var trigger = macro.Trigger!;
         if (releasedInBatch && trigger.Mode == TriggerMode.Hold)
             return;
-        if (!string.IsNullOrEmpty(trigger.TargetExe) &&
-            !string.Equals(trigger.TargetExe, foregroundImage(), StringComparison.OrdinalIgnoreCase))
+        if (!MatchesTarget(trigger))
             return;
+        if (device && installHooks && WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow()).Process == WindowsInput.GetCurrentProcessId())
+            return;
+        if (!canRun())
+        {
+            record($"{macro.Name} · 系统忙，已跳过触发。");
+            return;
+        }
         if (currentRun(macro.Id) is Guid active)
         {
             if (trigger.Mode == TriggerMode.Toggle)
                 stopRun(macro.Id, active);
             else
                 record($"{macro.Name} · 已在运行，已跳过触发。");
-            return;
-        }
-        if (!canRun())
-        {
-            record($"{macro.Name} · 系统忙，已跳过触发。");
             return;
         }
         // A raw hold must start while the physical trigger is still down.
@@ -282,20 +375,8 @@ internal sealed class MacroTriggers : IDisposable
     {
         hooks.Clear();
         heldRuns.Clear();
-        CaptureHeldInputs();
-    }
-
-    private void CaptureHeldInputs()
-    {
         downKeys.Clear();
         downButtons.Clear();
-        foreach (var key in bindings.Keys.Keys)
-            if (WindowsInput.IsDown(key))
-                downKeys.Add(key);
-        foreach (var button in bindings.Buttons.Keys)
-            if (WindowsInput.IsDown(button switch { ClickButton.Left => Keys.LButton,
-                ClickButton.Right => Keys.RButton, _ => Keys.MButton }))
-                downButtons.Add(button);
     }
 
     private void Reset()
@@ -307,6 +388,9 @@ internal sealed class MacroTriggers : IDisposable
         foreach (var held in heldRuns)
             stopRun(held.Key, held.Value);
         heldRuns.Clear();
+        g502?.Dispose();
+        g502 = null;
+        g502Error = null;
         bindings = new Bindings();
         downKeys.Clear();
         downButtons.Clear();

@@ -16,6 +16,8 @@ internal static class WindowsInput
     private const uint NoRepeat = 0x4000;
     private const uint KeyboardInput = 1;
     private const uint KeyUpFlag = 2;
+    private const uint ExtendedKey = 1;
+    private const uint ScanCode = 8;
     private const uint Unicode = 4;
     private const int BatchSize = 16;
 
@@ -98,7 +100,9 @@ internal static class WindowsInput
         if (modifiers.HasFlag(Modifiers.Alt)) keys.Add(Keys.LMenu);
         if (modifiers.HasFlag(Modifiers.Shift)) keys.Add(Keys.LShiftKey);
         if (modifiers.HasFlag(Modifiers.Win)) keys.Add(Keys.LWin);
-        keys.Add(key);
+        key = MacroKeys.Normalize(key);
+        if (!keys.Contains(key))
+            keys.Add(key);
 
         return keys;
     }
@@ -109,22 +113,19 @@ internal static class WindowsInput
         var events = new Input[keys.Count * 2];
         for (int i = 0; i < keys.Count; i++)
         {
-            events[i] = Input.ForKey(keys[i], 0);
-            events[events.Length - 1 - i] = Input.ForKey(keys[i], KeyUpFlag);
+            events[i] = KeyInput(keys[i], true);
+            events[events.Length - 1 - i] = KeyEdge(events[i], false);
         }
 
         return SendInputs(events, sent =>
         {
             int held = Math.Min(sent, events.Length - sent);
             for (int i = held - 1; i >= 0; i--)
-                KeyUp(keys[i]);
+                SendInputs([events[events.Length - 1 - i]]);
         });
     }
 
-    internal static bool KeyDown(Keys key) => SendInputs([Input.ForKey(key, 0)]);
-    internal static bool KeyUp(Keys key) => SendInputs([Input.ForKey(key, KeyUpFlag)]);
-    internal static bool MouseDown(ClickButton button) => SendInputs([Input.ForMouse(ButtonFlag(button))]);
-    internal static bool MouseUp(ClickButton button) => SendInputs([Input.ForMouse(ButtonFlag(button) << 1)]);
+    internal static bool MouseUp(ClickButton button) => SendInputs([ButtonInput(button, false)]);
     internal static bool Wheel(int delta) => SendInputs([Input.ForMouse(0x0800, data: unchecked((uint)delta))]);
     internal static bool MoveTo(Point point) => SendInputs([AbsoluteMove(point)]);
 
@@ -156,9 +157,41 @@ internal static class WindowsInput
         return sent;
     }
 
-    internal static Input KeyInput(Keys key, bool down) => Input.ForKey(key, down ? 0 : KeyUpFlag);
-    internal static Input ButtonInput(ClickButton button, bool down) =>
-        Input.ForMouse(down ? ButtonFlag(button) : ButtonFlag(button) << 1);
+    internal static Input KeyInput(Keys key, bool down)
+    {
+        key = MacroKeys.Normalize(key);
+        if (key == MacroKeys.NumPadEnter)
+            return Input.ForScan(0xE01C, down ? 0 : KeyUpFlag);
+        // Preserve virtual-key semantics for keypad digits and special keys whose
+        // native scan sequences or behavior depend on lock state.
+        if (key is not (Keys.Pause or Keys.PrintScreen or Keys.NumLock or Keys.Cancel or Keys.Decimal
+            or >= Keys.NumPad0 and <= Keys.NumPad9))
+        {
+            const uint VirtualKeyToExtendedScan = 4;
+            uint thread = GetWindowThreadProcessId(GetForegroundWindow(), out _);
+            uint scan = MapVirtualKeyEx((uint)key, VirtualKeyToExtendedScan, GetKeyboardLayout(thread));
+            if (scan != 0 && scan >> 8 is 0 or 0xE0)
+                return Input.ForScan(scan, down ? 0 : KeyUpFlag);
+        }
+        return Input.ForKey(key, down ? 0 : KeyUpFlag);
+    }
+
+    internal static Input KeyEdge(Input input, bool down)
+    {
+        input.Data.Keyboard.Flags = down ? input.Data.Keyboard.Flags & ~KeyUpFlag : input.Data.Keyboard.Flags | KeyUpFlag;
+        return input;
+    }
+
+    internal static Input ButtonInput(ClickButton button, bool down)
+    {
+        uint flag = button switch
+        {
+            ClickButton.Left => 0x0002, ClickButton.Right => 0x0008, ClickButton.Middle => 0x0020,
+            _ => 0x0080,
+        };
+        uint data = button switch { ClickButton.XButton1 => 1, ClickButton.XButton2 => 2, _ => 0 };
+        return Input.ForMouse(down ? flag : flag << 1, data: data);
+    }
     internal static Input WheelInput(int delta) => Input.ForMouse(0x0800, data: unchecked((uint)delta));
 
     [ThreadStatic] internal static int LastError;
@@ -201,18 +234,12 @@ internal static class WindowsInput
         return Input.ForMouse(0x0001 | 0x4000 | 0x8000, x, y);
     }
 
-    internal static uint ButtonFlag(ClickButton button) => button switch
+    internal static bool SendClick(Point? point, ClickButton button)
     {
-        ClickButton.Left => 0x0002,
-        ClickButton.Right => 0x0008,
-        _ => 0x0020,
-    };
-
-    internal static bool SendClick(Point point, ClickButton button)
-    {
-        uint down = ButtonFlag(button);
-        return SendInputs([AbsoluteMove(point), Input.ForMouse(down), Input.ForMouse(down << 1)],
-            sent => { if (sent == 2) MouseUp(button); });
+        var down = ButtonInput(button, true);
+        var up = ButtonInput(button, false);
+        Input[] events = point is Point position ? [AbsoluteMove(position), down, up] : [down, up];
+        return SendInputs(events, sent => { if (sent == events.Length - 1) MouseUp(button); });
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -229,16 +256,28 @@ internal static class WindowsInput
 
         public static Input ForKey(Keys key, uint flags)
         {
-            const uint ExtendedKey = 1;
-            if (key is Keys.LWin or Keys.Insert or Keys.Delete or Keys.Home or Keys.End
-                or Keys.PageUp or Keys.PageDown or Keys.Up or Keys.Down or Keys.Left or Keys.Right)
+            key = MacroKeys.Normalize(key);
+            if (key is Keys.RControlKey or Keys.RMenu or Keys.LWin or Keys.RWin or Keys.Apps
+                or Keys.Insert or Keys.Delete or Keys.Home or Keys.End or Keys.PageUp or Keys.PageDown
+                or Keys.Up or Keys.Down or Keys.Left or Keys.Right or Keys.NumLock or Keys.Divide
+                or Keys.PrintScreen or Keys.Cancel or Keys.Sleep or MacroKeys.NumPadEnter
+                or >= Keys.BrowserBack and <= Keys.LaunchApplication2)
                 flags |= ExtendedKey;
+            if (key == MacroKeys.NumPadEnter)
+                key = Keys.Enter;
             return new Input
             {
                 Type = KeyboardInput,
                 Data = new InputData { Keyboard = new KeyboardEvent { VirtualKey = (ushort)key, Flags = flags } },
             };
         }
+
+        public static Input ForScan(uint scan, uint flags) => new()
+        {
+            Type = KeyboardInput,
+            Data = new InputData { Keyboard = new KeyboardEvent { Scan = (ushort)(scan & 0xFF),
+                Flags = flags | ScanCode | (scan >> 8 == 0xE0 ? ExtendedKey : 0) } },
+        };
 
         public static Input ForMouse(uint flags, int x = 0, int y = 0, uint data = 0) => new()
         {
@@ -336,6 +375,12 @@ internal static class WindowsInput
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern uint SendInput(uint count, [In] Input[] inputs, int inputSize);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetKeyboardLayout(uint threadId);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern uint MapVirtualKeyEx(uint code, uint mapType, IntPtr layout);
 
     [DllImport("user32.dll")]
     private static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);

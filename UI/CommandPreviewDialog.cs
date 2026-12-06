@@ -16,7 +16,8 @@ internal sealed class CommandPreviewDialog : Form
         Text = "命令预览 · " + item.Name;
         ClientSize = new Size(680, 445);
         MinimumSize = new Size(540, 350);
-        Font = new Font("Segoe UI", 10F);
+        Font = Theme.UiFont(9.5f);
+        BackColor = Theme.Surface;
         StartPosition = FormStartPosition.CenterParent;
         ShowInTaskbar = false;
         string[] parameters = item.Parameters;

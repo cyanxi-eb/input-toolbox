@@ -7,7 +7,7 @@ using System.Windows.Forms;
 
 namespace KeyboardTyper;
 
-internal sealed class MacroStepDialog : Form
+internal sealed class MacroStepDialog : Form, IMessageFilter
 {
     // The combo used to be indexed by the raw ActionKind value, which made any
     // filter shift every entry. The visible kinds are now an explicit list; a
@@ -16,8 +16,8 @@ internal sealed class MacroStepDialog : Form
     // ParallelGroupDialog, so Parallel is never a step this dialog can build.
     internal static readonly ActionKind[] StandardKinds =
     [
-        ActionKind.Text, ActionKind.Keys, ActionKind.Click, ActionKind.Wait, ActionKind.Launch,
-        ActionKind.LoopStart, ActionKind.LoopEnd, ActionKind.Ai, ActionKind.KeyDown, ActionKind.KeyUp,
+        ActionKind.Text, ActionKind.Keys, ActionKind.KeyDown, ActionKind.KeyUp, ActionKind.Click,
+        ActionKind.Wait, ActionKind.Launch, ActionKind.LoopStart, ActionKind.LoopEnd, ActionKind.Ai,
         ActionKind.MouseDown, ActionKind.MouseUp, ActionKind.Move, ActionKind.Wheel, ActionKind.Drag,
     ];
 
@@ -30,10 +30,10 @@ internal sealed class MacroStepDialog : Form
         Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical,
         MaxLength = int.MaxValue, AccessibleName = "宏文字",
     };
-    private readonly ChordPicker keys = new(MacroStep.PlaybackKeys);
+    private readonly MacroKeyPicker keys;
     private readonly ComboBox clickButton = new()
     {
-        DropDownStyle = ComboBoxStyle.DropDownList, Width = 82, AccessibleName = "鼠标按钮",
+        DropDownStyle = ComboBoxStyle.DropDownList, Width = 94, AccessibleName = "鼠标按钮",
     };
     private readonly ComboBox coordinate = new()
     {
@@ -65,16 +65,19 @@ internal sealed class MacroStepDialog : Form
     private readonly Label hint = Theme.Label("");
     private readonly Panel editor = new() { Dock = DockStyle.Fill };
     private readonly Button capture = Theme.Button("3 秒后取坐标");
-    private readonly Button captureKeys = Theme.Button("按键录入");
+    private readonly Button captureFrom = Theme.Button("3 秒后取起点");
+    private readonly Button captureKeys = Theme.Button("录入按键");
     private readonly Button accept = Theme.Button("确定", primary: true);
     private readonly Panel clickOptions = new() { Dock = DockStyle.Fill };
     private readonly Panel delayOptions = new() { Dock = DockStyle.Fill };
     private readonly Control[] options;
-    private readonly Timer captureTimer = new() { Interval = 100 };
+    private readonly Timer captureTimer = new() { Interval = 80 };
     private readonly Stopwatch captureClock = new();
     private readonly string unit;
     private readonly ActionKind[] kinds;
     private bool waitingForKeys;
+    private bool capturingStartPoint;
+    private Keys recordedMessageKey;
 
     internal MacroStepDialog(MacroStep? original, ActionKind initial, string unit, IReadOnlyList<ActionKind>? allowed = null)
     {
@@ -89,9 +92,9 @@ internal sealed class MacroStepDialog : Form
         MinimizeBox = false;
         ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(615, 465);
-        BackColor = Color.White;
-        Font = new Font("Segoe UI", 10F);
+        ClientSize = new Size(620, 440);
+        BackColor = Theme.Surface;
+        Font = Theme.UiFont(9.5f);
 
         var cancel = Theme.Button("取消");
         cancel.DialogResult = DialogResult.Cancel;
@@ -107,20 +110,44 @@ internal sealed class MacroStepDialog : Form
         fromRow = Theme.Row(Theme.Label("起点 X"), fromX, Theme.Label("起点 Y"), fromY);
         delta.Increment = 120;
         wheelRow = Theme.Row(Theme.Label("滚轮增量（120 为一格）"), delta);
+
+        // Quick wait duration preset chips
+        var waitPresetRow = Theme.Row(Theme.Label("常用时长：", 9f));
+        ((Label)waitPresetRow.Controls[0]).ForeColor = Theme.Muted;
+        ((Label)waitPresetRow.Controls[0]).Margin = new Padding(0, 6, 4, 0);
+        foreach (var (labelText, ms) in new[] { ("50ms", 50), ("100ms", 100), ("250ms", 250), ("500ms", 500), ("1s", 1000), ("2s", 2000) })
+        {
+            var chip = Theme.Button(labelText, subtle: true);
+            chip.MinimumSize = new Size(46, 26);
+            chip.Font = Theme.UiFont(8.5f);
+            chip.Padding = new Padding(6, 0, 6, 0);
+            int val = ms;
+            chip.Click += (_, _) =>
+            {
+                timeUnit.SelectedIndex = (int)TimeUnit.Milliseconds;
+                wait.Value = Math.Min(wait.Maximum, Math.Max(wait.Minimum, val));
+            };
+            waitPresetRow.Controls.Add(chip);
+        }
+        delayOptions.Controls.Add(waitPresetRow);
+
         Controls.Add(Theme.Stack(new Padding(18),
             (kind, SizeType.AutoSize, 0),
-            (hint, SizeType.Absolute, 34),
+            (hint, SizeType.Absolute, 36),
             (editor, SizeType.Percent, 100),
             (durationRow, SizeType.AutoSize, 0), (repeatRow, SizeType.AutoSize, 0),
             (unitRow, SizeType.AutoSize, 0), (buttons, SizeType.AutoSize, 0)));
 
         hint.ForeColor = Theme.Muted;
-        hint.Margin = new Padding(0, 6, 0, 0);
-        editor.Padding = new Padding(0, 0, 0, 12);
+        hint.AutoSize = false;
+        hint.Dock = DockStyle.Fill;
+        hint.TextAlign = ContentAlignment.MiddleLeft;
+        hint.Margin = new Padding(0, 4, 0, 2);
+        editor.Padding = new Padding(0, 0, 0, 8);
         clickOptions.Controls.Add(Theme.Stack(Padding.Empty,
             (fromRow, SizeType.AutoSize, 0), (wheelRow, SizeType.AutoSize, 0),
             (Theme.Row(clickButton, coordinate, Theme.Label("X"), x, Theme.Label("Y"), y), SizeType.AutoSize, 0),
-            (Theme.Row(capture), SizeType.AutoSize, 0)));
+            (Theme.Row(captureFrom, capture), SizeType.AutoSize, 0)));
 
         var variableOptions = Theme.Row(useVariable, textVariable);
         var paste = Theme.Button("从剪贴板粘贴");
@@ -146,27 +173,41 @@ internal sealed class MacroStepDialog : Form
         var aiOptions = Theme.Stack(Padding.Empty,
             (Theme.Row(Theme.Label("模型"), model, Theme.Label("变量"), aiVariable), SizeType.AutoSize, 0),
             (prompt, SizeType.Percent, 100));
-        var keyOptions = Theme.Stack(Padding.Empty,
-            (Theme.Row(captureKeys), SizeType.AutoSize, 0), (keys, SizeType.AutoSize, 0));
+        keys = new MacroKeyPicker(captureKeys);
+        captureKeys.ImeMode = ImeMode.Disable;
+        keys.ModeChanged += () =>
+        {
+            SetKeyCapture(false);
+            hint.Text = KeyHint;
+        };
+        var keyOptions = Theme.Stack(Padding.Empty, (keys, SizeType.AutoSize, 0));
         options = [textOptions, keyOptions, clickOptions, delayOptions, Theme.Row(executable, browse),
             Theme.Row(count, Theme.Label("次")), Theme.Label("返回最近的循环开始。"), aiOptions,
             keyOptions, keyOptions, clickOptions, clickOptions, clickOptions, clickOptions, clickOptions];
         kind.Items.AddRange(kinds.Select(value => (object)new MacroStep { Kind = value }.TypeName).ToArray());
         clickButton.Items.AddRange(Enum.GetValues(typeof(ClickButton)).Cast<ClickButton>()
             .Select(value => (object)MacroStep.ButtonName(value)).ToArray());
-        coordinate.Items.AddRange(Enum.GetValues(typeof(ClickCoordinate)).Cast<ClickCoordinate>()
-            .Select(value => (object)(value == ClickCoordinate.TargetWindow ? "目标窗口" : "屏幕")).ToArray());
+        coordinate.Items.AddRange(["屏幕", "目标窗口", "当前位置"]);
 
         clickButton.SelectedIndex = (int)(original?.Button ?? ClickButton.Left);
         coordinate.SelectedIndex = (int)(original?.Coordinate ?? ClickCoordinate.Screen);
+        coordinate.SelectedIndexChanged += (_, _) => UpdateClickPosition();
+        clickButton.SelectionChangeCommitted += (_, _) =>
+        {
+            if ((ClickButton)clickButton.SelectedIndex is ClickButton.XButton1 or ClickButton.XButton2)
+                coordinate.SelectedIndex = (int)ClickCoordinate.CurrentPosition;
+        };
         kind.SelectedIndexChanged += (_, _) => ShowEditor();
-        capture.Click += (_, _) => StartCapture();
+        capture.Click += (_, _) => StartCapture(forStartPoint: false);
+        captureFrom.Click += (_, _) => StartCapture(forStartPoint: true);
         captureKeys.Click += (_, _) =>
         {
             SetKeyCapture(!waitingForKeys);
             if (waitingForKeys)
                 captureKeys.Focus();
         };
+        Deactivate += (_, _) => SetKeyCapture(false);
+        FormClosed += (_, _) => SetKeyCapture(false);
         captureTimer.Tick += (_, _) => CapturePosition();
         accept.Click += (_, _) => ConfirmStep();
         if (original is not null)
@@ -178,7 +219,7 @@ internal sealed class MacroStepDialog : Form
             executable.Text = original.Executable ?? "";
             prompt.Text = original.Prompt ?? "";
             model.Text = original.Model ?? "";
-            if (original.IsChord)
+            if (original.IsKeyAction)
                 keys.Value = new Hotkey(original.Modifiers, original.Key);
             x.Value = original.X;
             y.Value = original.Y;
@@ -201,7 +242,35 @@ internal sealed class MacroStepDialog : Form
             wait.Value = unit == "ms" ? 250 : 1;
         }
         kind.SelectedIndex = Math.Max(0, Array.IndexOf(kinds, original?.Kind ?? initial));
-        ActiveControl = kind;
+        FocusPrimaryInput();
+    }
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == (Keys.Control | Keys.Enter) && !waitingForKeys && accept.Enabled)
+        {
+            ConfirmStep();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
+    private void FocusPrimaryInput()
+    {
+        var selected = KindAt(kind.SelectedIndex);
+        Control target = selected switch
+        {
+            ActionKind.Text => useVariable.Checked ? textVariable : text,
+            ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => captureKeys,
+            ActionKind.Wait => wait,
+            ActionKind.LoopStart => count,
+            ActionKind.Launch => executable,
+            ActionKind.Ai => string.IsNullOrWhiteSpace(model.Text) ? model : prompt,
+            _ => kind,
+        };
+        ActiveControl = target;
+        if (target is NumericUpDown nud)
+            nud.Select(0, nud.Text.Length);
     }
 
     internal MacroStep? Result { get; private set; }
@@ -251,6 +320,18 @@ internal sealed class MacroStepDialog : Form
         SetKeyCapture(false);
         editor.Controls.Clear();
         ActionKind selected = KindAt(kind.SelectedIndex);
+        int height = selected switch
+        {
+            ActionKind.Text or ActionKind.Ai => 440,
+            ActionKind.Drag => 345,
+            ActionKind.Click => 315,
+            ActionKind.Keys => 305,
+            ActionKind.MouseDown or ActionKind.MouseUp or ActionKind.Move or ActionKind.Wheel => 285,
+            ActionKind.Wait => 255,
+            ActionKind.KeyDown or ActionKind.KeyUp => 245,
+            _ => 215,
+        };
+        ClientSize = new Size(ClientSize.Width, (height * DeviceDpi + 48) / 96);
         repeatRow.Visible = selected is ActionKind.Keys or ActionKind.Click;
         durationRow.Visible = selected is ActionKind.Move or ActionKind.Drag or ActionKind.Wait;
         unitRow.Visible = selected is ActionKind.Keys or ActionKind.Click or ActionKind.Move or ActionKind.Drag or ActionKind.Wait;
@@ -260,113 +341,226 @@ internal sealed class MacroStepDialog : Form
         clickButton.Visible = selected is ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp;
         hint.Text = selected switch
         {
-            ActionKind.Text => "输入固定文字，或引用此前 AI 动作产生的变量。",
-            ActionKind.Keys => "可直接按下组合键，也能手动选择。",
-            ActionKind.Click => coordinate.SelectedIndex == (int)ClickCoordinate.TargetWindow
-                ? "坐标相对目标窗口左上角，适合窗口移动或分辨率变化。"
-                : "输入屏幕坐标，或取点后把鼠标移到目标位置。",
+            ActionKind.Text => "输入固定文字，或引用此前 AI 动作产生的变量（Ctrl+Enter 确定）。",
+            ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp => KeyHint,
             ActionKind.Wait => $"设置等待量，当前时钟单位为 {unit}。",
             ActionKind.Launch => "选择本地 EXE。后续输入会使用该进程的前台窗口。",
             ActionKind.LoopStart => "设置重复次数，并在循环末尾放置「循环结束」。",
             ActionKind.LoopEnd => "配对后回到循环开始，直到达到设置的次数。",
-            ActionKind.Ai => "本机 Ollama 生成文字，结果写入本次运行的变量。",
+            ActionKind.Ai => "本机 Ollama 生成文字，结果写入本次运行的变量（Ctrl+Enter 确定）。",
             _ => ActionCatalog.Get(selected).Description,
         };
+        UpdateClickPosition();
         editor.Controls.Add(options[(int)selected]);
         AcceptButton = selected is ActionKind.Text or ActionKind.Ai ? null : accept;
+        if (IsHandleCreated)
+            FocusPrimaryInput();
     }
+
+    private void UpdateClickPosition()
+    {
+        var selected = KindAt(kind.SelectedIndex);
+        bool buttonAction = selected is ActionKind.Click or ActionKind.MouseDown or ActionKind.MouseUp;
+        bool pointerAction = buttonAction || selected is ActionKind.Move or ActionKind.Drag or ActionKind.Wheel;
+        if (!pointerAction)
+            return;
+        if (!buttonAction && coordinate.Items.Count == 3)
+        {
+            if (coordinate.SelectedIndex == (int)ClickCoordinate.CurrentPosition)
+                coordinate.SelectedIndex = (int)ClickCoordinate.Screen;
+            coordinate.Items.RemoveAt((int)ClickCoordinate.CurrentPosition);
+        }
+        else if (buttonAction && coordinate.Items.Count == 2)
+            coordinate.Items.Add("当前位置");
+
+        bool current = coordinate.SelectedIndex == (int)ClickCoordinate.CurrentPosition;
+        x.Enabled = y.Enabled = !current;
+        capture.Visible = !current;
+        captureFrom.Visible = !current && selected == ActionKind.Drag;
+        capture.Text = selected == ActionKind.Drag ? "3 秒后取终点" : "3 秒后取坐标";
+        if (buttonAction)
+            hint.Text = (ClickCoordinate)coordinate.SelectedIndex switch
+            {
+                ClickCoordinate.CurrentPosition => "在当前目标窗口发送鼠标键，鼠标指针保持原位。",
+                ClickCoordinate.TargetWindow => "坐标相对目标窗口左上角，适合窗口移动或分辨率变化。",
+                _ => "输入屏幕坐标，或点下方取点按钮（取点时按 Space 可立即捕获）。",
+            };
+    }
+
+    private string KeyHint => keys.IsCombination
+        ? "按住修饰键再按主键，或在下方手动选择。"
+        : $"{ActionCatalog.Get(KindAt(kind.SelectedIndex)).Description}。可手动选键或录入。";
 
     private void SetKeyCapture(bool listening)
     {
+        if (waitingForKeys == listening)
+            return;
         waitingForKeys = listening;
-        captureKeys.Text = listening ? "取消录入" : "按键录入";
+        recordedMessageKey = Keys.None;
+        captureKeys.Text = listening ? "等待按键… (取消)" : "录入按键";
+        captureKeys.BackColor = listening ? Theme.Accent : Theme.Surface;
+        captureKeys.ForeColor = listening ? Color.White : Theme.Text;
+        captureKeys.FlatAppearance.BorderColor = listening ? Theme.Accent : Theme.Border;
+        accept.Enabled = !listening;
         if (listening)
-            hint.Text = "请按下要录入的组合键，Esc 取消。";
-        else if (KindAt(kind.SelectedIndex) == ActionKind.Keys)
-            hint.Text = "可直接按下组合键，也能手动选择。";
+            Application.AddMessageFilter(this);
+        else
+            Application.RemoveMessageFilter(this);
+        hint.ForeColor = listening ? Theme.Accent : Theme.Muted;
+        hint.Text = listening && !keys.IsCombination ? "请按下目标键（Tab、Enter、Esc 均可直接录入）。" : KeyHint;
     }
 
-    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    public bool PreFilterMessage(ref Message message)
     {
-        if (!waitingForKeys)
-            return base.ProcessCmdKey(ref msg, keyData);
+        if (!waitingForKeys || message.Msg is not (0x0100 or 0x0101 or 0x0104 or 0x0105))
+            return false;
+        var control = Control.FromChildHandle(message.HWnd);
+        if (control != this && (control is null || !Contains(control)))
+            return false;
 
-        var key = keyData & Keys.KeyCode;
-        if (key == Keys.Escape)
+        var messageKey = (Keys)message.WParam.ToInt32();
+        if (message.Msg is 0x0101 or 0x0105)
         {
-            SetKeyCapture(false);
+            if (recordedMessageKey != Keys.None && recordedMessageKey == messageKey)
+                FinishKeyCapture();
+            else if (!keys.IsCombination && recordedMessageKey == Keys.None && messageKey == Keys.PrintScreen)
+            {
+                keys.Value = new Hotkey(0, Keys.PrintScreen);
+                FinishKeyCapture();
+            }
             return true;
         }
-
-        if (key is Keys.ControlKey or Keys.ShiftKey or Keys.Menu or Keys.LWin or Keys.RWin)
+        if (recordedMessageKey != Keys.None)
             return true;
-        if (!MacroStep.PlaybackKeys.Contains(key))
+
+        var key = MacroKeys.FromMessage(messageKey, unchecked((int)message.LParam.ToInt64()));
+        if (!MacroKeys.IsSupported(key))
         {
-            hint.Text = "这个键暂不支持，可换一个键或按 Esc 退出录入。";
+            hint.Text = "这个键暂不支持，请试另一个键或点击「取消录入」。";
             return true;
         }
 
         Modifiers modifiers = 0;
-        if ((keyData & Keys.Control) != 0) modifiers |= Modifiers.Ctrl;
-        if ((keyData & Keys.Alt) != 0) modifiers |= Modifiers.Alt;
-        if ((keyData & Keys.Shift) != 0) modifiers |= Modifiers.Shift;
+        if (keys.IsCombination)
+        {
+            if (MacroKeys.IsModifier(key))
+                return true;
+            var held = ModifierKeys;
+            if ((held & Keys.Control) != 0) modifiers |= Modifiers.Ctrl;
+            if ((held & Keys.Alt) != 0) modifiers |= Modifiers.Alt;
+            if ((held & Keys.Shift) != 0) modifiers |= Modifiers.Shift;
+            if (WindowsInput.IsDown(Keys.LWin) || WindowsInput.IsDown(Keys.RWin)) modifiers |= Modifiers.Win;
+            if (modifiers == 0)
+            {
+                hint.Text = "请按住至少一个修饰键，再按主键。";
+                return true;
+            }
+        }
         keys.Value = new Hotkey(modifiers, key);
-        SetKeyCapture(false);
-        hint.Text = $"已录入 {keys.Value}";
+        if (key == Keys.Pause)
+            FinishKeyCapture();
+        else
+        {
+            recordedMessageKey = messageKey;
+            hint.Text = $"松开 {Hotkey.KeyName(key)} 完成录入。";
+        }
         return true;
     }
 
-    private void StartCapture()
+    private void FinishKeyCapture()
     {
+        SetKeyCapture(false);
+        hint.Text = $"已录入 {keys.Value}";
+    }
+
+    private void StartCapture(bool forStartPoint)
+    {
+        capturingStartPoint = forStartPoint;
         captureClock.Restart();
         capture.Enabled = false;
+        captureFrom.Enabled = false;
         kind.Enabled = false;
         accept.Enabled = false;
-        hint.Text = "请把鼠标移到目标位置，3 秒后取点。按住 Esc 取消。";
+        hint.ForeColor = Theme.Accent;
+        hint.Text = $"移动鼠标到{(forStartPoint ? "起点" : "目标")}位置 · 3.0 秒后自动取点 · 按 Space 立即取点 · Esc 取消";
         captureTimer.Start();
     }
 
     private void CapturePosition()
     {
         bool canceled = WindowsInput.IsDown(Keys.Escape);
-        if (!canceled && captureClock.ElapsedMilliseconds < 3000)
+        bool instant = captureClock.ElapsedMilliseconds >= 250 && WindowsInput.IsDown(Keys.Space);
+        Point raw = Cursor.Position;
+        Point preview = raw;
+        bool windowMode = coordinate.SelectedIndex == (int)ClickCoordinate.TargetWindow;
+        bool hasWindow = true;
+        if (windowMode)
+        {
+            var target = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
+            if (WindowsInput.TryGetWindowBounds(target.Window, out Rectangle bounds))
+                preview = new Point(raw.X - bounds.Left, raw.Y - bounds.Top);
+            else
+                hasWindow = false;
+        }
+        if (!canceled && !instant && captureClock.ElapsedMilliseconds < 3000)
+        {
+            double remain = Math.Max(0, (3000 - captureClock.ElapsedMilliseconds) / 1000.0);
+            string coordText = hasWindow ? $"({preview.X}, {preview.Y})" : "未识别窗口";
+            hint.Text = $"倒计时 {remain:0.0} 秒 · 当前{coordText} · 按 Space 立即取点 · Esc 取消";
             return;
+        }
 
         captureTimer.Stop();
         kind.Enabled = true;
         accept.Enabled = true;
         capture.Enabled = true;
+        captureFrom.Enabled = true;
+        hint.ForeColor = Theme.Muted;
         if (canceled)
         {
             hint.Text = "已取消取点。";
             return;
         }
-
-        Point point = Cursor.Position;
-        if (coordinate.SelectedIndex == (int)ClickCoordinate.TargetWindow)
+        if (windowMode && !hasWindow)
         {
-            var target = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
-            if (WindowsInput.TryGetWindowBounds(target.Window, out Rectangle bounds))
-            {
-                point = new Point(point.X - bounds.Left, point.Y - bounds.Top);
-                hint.Text = $"已取窗口坐标 ({point.X}, {point.Y})。";
-            }
-            else
-            {
-                hint.Text = "未能读取目标窗口，请重新取点。";
-                return;
-            }
+            hint.ForeColor = Theme.Danger;
+            hint.Text = "未能读取目标窗口，请重新取点。";
+            return;
+        }
+        string label = capturingStartPoint ? "起点" : (KindAt(kind.SelectedIndex) == ActionKind.Drag ? "终点" : "");
+        hint.ForeColor = Theme.Success;
+        hint.Text = windowMode
+            ? $"已取窗口{label}坐标 ({preview.X}, {preview.Y})。"
+            : $"已取屏幕{label}坐标 ({preview.X}, {preview.Y})。";
+        if (capturingStartPoint)
+        {
+            fromX.Value = preview.X;
+            fromY.Value = preview.Y;
         }
         else
-            hint.Text = $"已取屏幕坐标 ({point.X}, {point.Y})。";
-        x.Value = point.X;
-        y.Value = point.Y;
+        {
+            x.Value = preview.X;
+            y.Value = preview.Y;
+        }
     }
 
     private void ConfirmStep()
     {
         var chord = keys.Value;
         var selected = KindAt(kind.SelectedIndex);
+        if (selected is ActionKind.Keys or ActionKind.KeyDown or ActionKind.KeyUp)
+        {
+            if (chord.Key == Keys.None)
+            {
+                hint.Text = "请选择或录入一个按键。";
+                return;
+            }
+            if (keys.IsCombination && (chord.Modifiers == 0 || WindowsInput.Chord(chord.Modifiers, chord.Key).Count == 1))
+            {
+                hint.Text = "组合键需要至少两个不同的键。";
+                return;
+            }
+        }
         var step = selected switch
         {
             ActionKind.Text => new MacroStep { Kind = ActionKind.Text,
@@ -412,6 +606,8 @@ internal sealed class MacroStepDialog : Form
     {
         if (disposing)
         {
+            if (waitingForKeys)
+                SetKeyCapture(false);
             captureTimer.Dispose();
             foreach (var option in (options ?? Array.Empty<Control>()).Distinct())
                 option.Dispose();

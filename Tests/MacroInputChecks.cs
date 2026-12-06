@@ -29,8 +29,8 @@ internal static class MacroInputChecks
             Check(dialog.Result?.Kind == kind, $"Editor lost action {kind}.");
             var copy = Copy(dialog.Result!);
             Check(copy.Kind == kind && (!step.IsPointer || (copy.X == 20 && copy.Y == 40)) &&
-                (!step.IsChord || copy.Key == Keys.W), $"Lost {kind} parameters.");
-            if (step.IsChord) step.Modifiers = (Modifiers)16;
+                (!step.IsKeyAction || copy.Key == Keys.W), $"Lost {kind} parameters.");
+            if (step.IsKeyAction) step.Modifiers = (Modifiers)16;
             else if (kind == ActionKind.Wheel) step.Delta = 0;
             else if (kind == ActionKind.Drag) { step.FromX = step.X; step.FromY = step.Y; }
             else step.Coordinate = (ClickCoordinate)99;
@@ -75,7 +75,76 @@ internal static class MacroInputChecks
             catch (FormatException e) when (e.Message.Contains("第 2 步")) { }
         }
         CheckBroker();
+        CheckKeyboardEditor();
         Console.WriteLine("M1 action validation, time units, v1 migration, JSON round trips, input ownership and watchdog renewal passed.");
+    }
+
+    private static void CheckKeyboardEditor()
+    {
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        var dialogType = typeof(MacroStepDialog);
+        var examples = new[]
+        {
+            (Keys.ControlKey, 0x001D0000, Keys.LControlKey), (Keys.ControlKey, 0x011D0000, Keys.RControlKey),
+            (Keys.ShiftKey, 0x002A0000, Keys.LShiftKey), (Keys.ShiftKey, 0x00360000, Keys.RShiftKey),
+            (Keys.Menu, 0x01380000, Keys.RMenu), (Keys.Capital, 0x003A0000, Keys.Capital),
+            (Keys.Tab, 0x000F0000, Keys.Tab), (Keys.Escape, 0x00010000, Keys.Escape),
+            (Keys.Enter, 0x001C0000, Keys.Enter), (Keys.Enter, 0x011C0000, MacroKeys.NumPadEnter),
+            (Keys.End, 0x004F0000, Keys.NumPad1), (Keys.End, 0x014F0000, Keys.End),
+        };
+        foreach (var (messageKey, flags, expected) in examples)
+        {
+            using var dialog = new MacroStepDialog(null, ActionKind.Keys, "ms");
+            dialogType.GetMethod("SetKeyCapture", instance)!.Invoke(dialog, [true]);
+            int message = messageKey == Keys.Menu ? 0x0104 : 0x0100;
+            var down = Message.Create(dialog.Handle, message, (IntPtr)messageKey, (IntPtr)flags);
+            var up = Message.Create(dialog.Handle, message + 1, (IntPtr)messageKey, (IntPtr)(flags | unchecked((int)0xC0000000)));
+            Check(dialog.PreFilterMessage(ref down) && dialog.PreFilterMessage(ref up) && !dialog.PreFilterMessage(ref down),
+                $"Recording {expected} did not consume just the pressed and released events.");
+            dialogType.GetMethod("ConfirmStep", instance)!.Invoke(dialog, null);
+            Check(dialog.Result is { Modifiers: 0 } result && result.Key == expected && Copy(result).Key == expected,
+                $"Single-key capture or JSON round-trip changed {expected}.");
+        }
+
+        var existing = new MacroStep { Kind = ActionKind.KeyDown, Modifiers = Modifiers.Ctrl | Modifiers.Shift, Key = Keys.Tab };
+        using (var dialog = new MacroStepDialog(existing, existing.Kind, "ms"))
+        {
+            var picker = (MacroKeyPicker)dialogType.GetField("keys", instance)!.GetValue(dialog)!;
+            Check(picker.IsCombination, "A saved combination opened in single-key mode.");
+            dialogType.GetMethod("ConfirmStep", instance)!.Invoke(dialog, null);
+            Check(dialog.Result?.Key == existing.Key && dialog.Result.Modifiers == existing.Modifiers,
+                "Editing a saved combination changed its keys.");
+        }
+
+        foreach (var (input, expectedScan, extended) in new[]
+        {
+            (MacroKeys.NumPadEnter, 0x1C, true), (Keys.Enter, 0x1C, false),
+            (Keys.RControlKey, 0x1D, true), (Keys.RShiftKey, 0x36, false),
+            (Keys.RMenu, 0x38, true), (Keys.Capital, 0x3A, false), (Keys.Tab, 0x0F, false),
+        })
+        {
+            var native = WindowsInput.KeyInput(input, false).Data.Keyboard;
+            Check(native.VirtualKey == 0 && native.Scan == expectedScan && native.Flags == (extended ? 11u : 10u),
+                $"Wrong Windows key-up encoding for {input}.");
+        }
+        var keypad = new MacroStep { Kind = ActionKind.KeyUp, Key = MacroKeys.NumPadEnter };
+        var serializer = new DataContractJsonSerializer(typeof(MacroStep));
+        using var stored = new MemoryStream();
+        serializer.WriteObject(stored, keypad);
+        stored.Position = 0;
+        Check(((MacroStep)serializer.ReadObject(stored)!).Key == keypad.Key, "Library storage lost the keypad Enter identity.");
+        Check(!new MacroStep { Kind = ActionKind.Keys, Key = Keys.LButton }.IsValid(), "Mouse buttons were accepted as keys.");
+        foreach (var (button, mouseData) in new[] { (ClickButton.XButton1, 1u), (ClickButton.XButton2, 2u) })
+        {
+            var click = new MacroStep { Kind = ActionKind.Click, Button = button, Coordinate = ClickCoordinate.CurrentPosition };
+            var copy = Copy(click);
+            Check(copy.Button == button && copy.UsesCurrentPointer, "A side button at the current position did not round-trip.");
+            var down = WindowsInput.ButtonInput(button, true).Data.Mouse;
+            var up = WindowsInput.ButtonInput(button, false).Data.Mouse;
+            Check(down.Flags == 0x0080 && up.Flags == 0x0100 && down.MouseData == mouseData && up.MouseData == mouseData,
+                "Side-button native packets lost their button identity or edge.");
+        }
+        Console.WriteLine("Standalone keyboard capture, key locations, stored chords and Windows input encoding passed.");
     }
 
     private static MacroStep Copy(MacroStep step) => MacroCode.ReadMacro(MacroCode.Write(
@@ -139,5 +208,13 @@ internal static class MacroInputChecks
             "Renewing one owner also renewed another or released the shared key.");
         broker.ReleaseOwner(a);
         Check(!broker.HoldsKey(Keys.W), "Expired owner still held its share of the key.");
+
+        events.Clear();
+        Check(broker.SetChord(a, 0, Keys.ControlKey, true) && broker.HoldsKey(Keys.LControlKey) &&
+            broker.SetChord(a, 0, Keys.LControlKey, false) && !broker.HoldsKey(Keys.ControlKey) &&
+            events.SequenceEqual(new[] { "LControlKey:True", "LControlKey:False" }),
+            "Generic and left Ctrl were treated as different held keys.");
+        Check(WindowsInput.Chord(Modifiers.Ctrl, Keys.LControlKey).SequenceEqual(new[] { Keys.LControlKey }),
+            "A chord sent the same physical modifier twice.");
     }
 }

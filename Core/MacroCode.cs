@@ -65,6 +65,9 @@ internal static class MacroCode
         string.IsNullOrEmpty(value) ? fallback : Enum.TryParse(value, true, out T result) ? result :
             throw new FormatException($"无法识别 {typeof(T).Name} 值 {value}。");
 
+    private static Keys ParseKey(string? value) => string.Equals(value, nameof(MacroKeys.NumPadEnter), StringComparison.OrdinalIgnoreCase)
+        ? MacroKeys.NumPadEnter : Parse(value, Keys.None);
+
     [DataContract]
     private sealed class Document
     {
@@ -103,7 +106,7 @@ internal static class MacroCode
             Trigger = macro.Trigger is MacroTrigger trigger ? new TriggerData
             {
                 Type = trigger.Kind.ToString(), Modifiers = trigger.Modifiers == 0 ? null : trigger.Modifiers.ToString(),
-                Key = trigger.Key == Keys.None ? null : trigger.Key.ToString(), Seconds = trigger.Seconds,
+                Key = trigger.Key == Keys.None ? null : MacroKeys.CodeName(trigger.Key), Seconds = trigger.Seconds,
                 MinuteOfDay = trigger.MinuteOfDay, Target = trigger.TargetExe,
                 Mode = trigger.Mode == TriggerMode.Press ? null : trigger.Mode.ToString(),
                 Button = trigger.Kind == TriggerKind.MouseButton ? trigger.Button.ToString() : null,
@@ -125,9 +128,9 @@ internal static class MacroCode
                 Trigger = Trigger is TriggerData trigger ? new MacroTrigger
                 {
                     Kind = Parse(trigger.Type, TriggerKind.Manual), Modifiers = Parse<Modifiers>(trigger.Modifiers, 0),
-                    Key = Parse(trigger.Key, Keys.None), Seconds = trigger.Seconds ?? 60,
+                    Key = ParseKey(trigger.Key), Seconds = trigger.Seconds ?? 60,
                     MinuteOfDay = trigger.MinuteOfDay ?? 540, TargetExe = trigger.Target,
-                    Mode = Parse(trigger.Mode, TriggerMode.Press), Button = Parse(trigger.Button, ClickButton.Left),
+                    Mode = Parse(trigger.Mode, TriggerMode.Press), Button = Parse(trigger.Button, TriggerButton.Left),
                 } : null,
                 Steps = Steps?.Select((step, i) => BuildStep(step, $"第 {i + 1} 步", version)).ToList() ?? [],
                 Favorite = Favorite, LockTarget = version == 1 || LockTarget, Enabled = Enabled ?? true,
@@ -204,7 +207,7 @@ internal static class MacroCode
         {
             Type = step.Kind.ToString(), Text = string.IsNullOrEmpty(step.Text) ? null : step.Text,
             Variable = step.Variable, Model = step.Model, Prompt = step.Prompt,
-            Key = step.IsChord ? step.Key.ToString() : null,
+            Key = step.IsKeyAction ? MacroKeys.CodeName(step.Key) : null,
             Modifiers = step.Modifiers == 0 ? null : step.Modifiers.ToString(),
             Button = step.IsPointer ? step.Button.ToString() : null,
             Coordinate = step.IsPointer ? step.Coordinate.ToString() : null,
@@ -245,7 +248,8 @@ internal static class MacroCode
             return new MacroStep
             {
                 Kind = kind, Text = Text ?? "", Variable = Variable, Lanes = lanes,
-                Model = Model, Prompt = Prompt, Key = Parse(Key, Keys.None),
+                Model = Model, Prompt = Prompt,
+                Key = ParseKey(Key),
                 Modifiers = Parse<Modifiers>(Modifiers, 0), Button = Parse(Button, ClickButton.Left),
                 Coordinate = Parse(Coordinate, ClickCoordinate.Screen),
                 X = X ?? 0, Y = Y ?? 0, Milliseconds = Duration ?? 0, Units = Units ?? 0,

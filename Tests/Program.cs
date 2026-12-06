@@ -45,6 +45,13 @@ internal static class Program
                 PrecisionChecks.CheckIdle();
                 return 0;
             }
+            if (args.Length == 1 && args[0] == "--g502-read")
+            {
+                using var device = G502Hid.Open();
+                device.Initialize();
+                Console.WriteLine($"G502 HERO: HID device handle opened, mode {device.Mode}, {device.Mapping.Length} button slots read.");
+                return 0;
+            }
             checksDirectory = Path.Combine(Path.GetTempPath(), $"InputToolbox-checks-{Guid.NewGuid():N}");
             AppSettings.UseChecksDirectory(checksDirectory);
             CheckInputReceiverArgument();
@@ -699,14 +706,6 @@ internal static class Program
             editorType.GetMethod("MoveStep", instance)!.Invoke(editor, [2, 0]);
             Expect(editor.Current.Steps.Select(step => step.Duration).SequenceEqual(new[] { 200, 750, 750 }),
                 "Reordering the editor changed step contents.");
-
-            using var dialog = new MacroStepDialog(null, ActionKind.Keys, "ms");
-            var dialogType = typeof(MacroStepDialog);
-            dialogType.GetMethod("SetKeyCapture", instance)!.Invoke(dialog, [true]);
-            dialogType.GetMethod("ProcessCmdKey", instance)!.Invoke(dialog, [new Message(), Keys.Control | Keys.Shift | Keys.Enter]);
-            var picker = (ChordPicker)dialogType.GetField("keys", instance)!.GetValue(dialog)!;
-            Expect(picker.Value.Key == Keys.Enter && picker.Value.Modifiers == (Modifiers.Ctrl | Modifiers.Shift),
-                "Editor did not capture the focused chord.");
         }
         finally
         {

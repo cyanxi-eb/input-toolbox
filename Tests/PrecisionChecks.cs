@@ -300,9 +300,11 @@ internal static class PrecisionChecks
         Check(states.Contains((a.Id, "failed")) && states.Contains((b.Id, "failed")) &&
             runtime.RunningMacroIds.SequenceEqual(new[] { unrelated.Id }), "Partial send stopped the wrong runs.");
         Check(!broker.HoldsKey(Keys.W) && !broker.HoldsKey(Keys.E), "Partial send left ownership behind.");
-        Check(calls.Skip(1).Select(batch => batch.Length).SequenceEqual(new[] { 2, 1 }) &&
-            calls.Last()[0].Data.Keyboard.VirtualKey == (ushort)Keys.W &&
-            (calls.Last()[0].Data.Keyboard.Flags & 2) != 0, "Partial send did not release its accepted key prefix.");
+        Check(calls.Skip(1).Select(batch => batch.Length).SequenceEqual(new[] { 2, 1 }), "Unexpected input recovery batches.");
+        var down = calls[1][0].Data.Keyboard;
+        var released = calls[2][0].Data.Keyboard;
+        Check((down.Flags & 8) != 0 && released.Scan == down.Scan && released.Flags == (down.Flags | 2),
+            "Partial send did not release its accepted scan-code prefix.");
     }
 
     private static void CheckWatchdogDuringBatch()

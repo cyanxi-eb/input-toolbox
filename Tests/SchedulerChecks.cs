@@ -23,6 +23,7 @@ internal static class SchedulerChecks
 
     internal static void Run()
     {
+        CheckOverlappingKeysAndSideButton();
         var desktop = new Desktop();
         var keyEvents = new List<(Keys Key, bool Down)>();
         bool rejectB = false;
@@ -41,7 +42,7 @@ internal static class SchedulerChecks
             keyEvents.Add((key, down));
             return true;
         }, milliseconds: () => now);
-        using var runtime = new MacroRuntimeManager(broker, autoStart: false, desktop);
+        using var runtime = new MacroRuntimeManager(broker, autoStart: false, desktop, milliseconds: () => now);
         var outcomes = new Dictionary<Guid, (string State, string Message)>();
         runtime.Completed += (id, state, message) => outcomes[id] = (state, message);
 
@@ -100,6 +101,21 @@ internal static class SchedulerChecks
         runtime.TickAll();
         desktop.Escape = false;
         Check(!runtime.IsRunning && !broker.HoldsKey(Keys.LControlKey) && !broker.HoldsKey(Keys.V), "Esc did not clean up all runs.");
+
+        keyEvents.Clear();
+        var heldEsc = Recipe("Macro Esc", Down(Keys.Escape), Wait(100), new MacroStep { Kind = ActionKind.KeyUp, Key = Keys.Escape });
+        Started(heldEsc);
+        runtime.TickAll();
+        desktop.Escape = true;
+        runtime.TickAll();
+        Check(runtime.IsRunning && broker.HoldsKey(Keys.Escape), "Macro-generated Esc stopped its own hold.");
+        now += 100;
+        runtime.TickAll();
+        desktop.Escape = false;
+        Check(outcomes[heldEsc.Id].State == "succeeded" && keyEvents.SequenceEqual(new[]
+        {
+            (Keys.Escape, true), (Keys.Escape, false),
+        }), "Macro-generated Esc did not run through its release step.");
 
         keyEvents.Clear();
         var rejected = Recipe("Rejected", Down(Keys.B));
@@ -184,6 +200,47 @@ internal static class SchedulerChecks
         Check(PowerGuard.Count == 0 && PowerGuard.LastThreadId == PowerGuard.WorkerThreadId,
             "StopAll did not release the power guard on its worker thread.");
         Console.WriteLine("M2-1 scheduler capacity, ordering, shared input, individual stop, fault isolation and global stops passed.");
+    }
+
+    private static void CheckOverlappingKeysAndSideButton()
+    {
+        var desktop = new Desktop();
+        var events = new List<(long Time, WindowsInput.Input Packet)>();
+        long now = 0;
+        using var broker = new InputBroker(sendBatch: inputs =>
+        {
+            events.AddRange(inputs.Select(input => (now, input)));
+            return inputs.Length;
+        }, milliseconds: () => now);
+        using var runtime = new MacroRuntimeManager(broker, autoStart: false, desktop, milliseconds: () => now);
+        static MacroStep Up(Keys key) => new() { Kind = ActionKind.KeyUp, Key = key };
+        var macro = Recipe("Overlapping keys", Down(Keys.E), Down(Keys.F), Wait(50), Down(Keys.O), Wait(50),
+            Up(Keys.O), new MacroStep { Kind = ActionKind.Click, Button = ClickButton.XButton2,
+                Coordinate = ClickCoordinate.CurrentPosition, Hold = 50 }, Up(Keys.E), Up(Keys.F));
+        macro.Timing = new ClockSettings { Kind = ClockKind.Frames, Rate = 60 };
+        string? result = null;
+        runtime.Completed += (_, state, _) => result = state;
+        Check(runtime.Start(desktop.TargetFromWindow(desktop.Foreground), IntPtr.Zero, Keys.None, macro, pinFocus: false) == null,
+            "Could not start overlap fixture.");
+        for (now = 0; now <= 1000 && runtime.IsRunning; now++)
+            runtime.TickAll();
+
+        Check(result == "succeeded" && events.Count == 8, $"Replay finished as {result ?? "still running"} with {events.Count} input packets.");
+        var keys = events.Where(entry => entry.Packet.Type == 1).ToArray();
+        var mouse = events.Where(entry => entry.Packet.Type == 0).ToArray();
+        Check(keys.Length == 6 && mouse.Length == 2, "The current-position side button emitted a cursor move.");
+        foreach (var (down, up) in new[] { (0, 4), (1, 5), (2, 3) })
+        {
+            var pressed = keys[down].Packet.Data.Keyboard;
+            var released = keys[up].Packet.Data.Keyboard;
+            Check(pressed.Scan != 0 && pressed.Flags == 8 && released.Scan == pressed.Scan && released.Flags == 10,
+                "Replay did not keep the same scan code for the key-down and key-up.");
+        }
+        Check(keys[0].Time == keys[1].Time && keys[2].Time >= keys[1].Time + 50 &&
+            keys[3].Time >= keys[2].Time + 49 && keys[4].Time >= mouse[1].Time && keys[5].Time == keys[4].Time &&
+            mouse[0].Packet.Data.Mouse.Flags == 0x0080 && mouse[1].Packet.Data.Mouse.Flags == 0x0100 &&
+            mouse.All(entry => entry.Packet.Data.Mouse.MouseData == 2) && mouse[1].Time >= mouse[0].Time + 50,
+            "Replay did not hold E/F through O and the side-button sequence.");
     }
 
     private static void FromUiThread(Action action)

@@ -244,8 +244,8 @@ internal sealed class MacroRuntimeManager : IDisposable
     private static bool NeedsInput(ActionKind kind) => kind is ActionKind.Text or ActionKind.Keys
         or ActionKind.KeyDown or ActionKind.KeyUp or ActionKind.Click or ActionKind.Move or ActionKind.MouseDown
         or ActionKind.MouseUp or ActionKind.Wheel or ActionKind.Drag;
-    private static bool NeedsTarget(MacroStep step) => step.IsChord || step.Kind == ActionKind.Text ||
-        step.IsPointer && step.Coordinate == ClickCoordinate.TargetWindow;
+    private static bool NeedsTarget(MacroStep step) => step.IsKeyAction || step.Kind == ActionKind.Text ||
+        step.IsPointer && step.Coordinate != ClickCoordinate.Screen;
 
     internal void TickAll()
     {
@@ -256,7 +256,8 @@ internal sealed class MacroRuntimeManager : IDisposable
             ticking = true;
             try
             {
-                if (desktop.IsDown(Keys.Escape))
+                // A macro can hold Esc itself. Ctrl+Alt+Q still stops it during that hold.
+                if (desktop.IsDown(Keys.Escape) && !broker.HoldsKey(Keys.Escape))
                 {
                     StopAll();
                     return;
@@ -495,6 +496,15 @@ internal sealed class MacroRuntimeManager : IDisposable
             case var input when NeedsInput(input):
                 if (!Send(current, lane, step, now))
                     return;
+                // Adjacent plain key-downs (or key-ups) with no intervening wait
+                // represent one gesture. Keep their order in the same input batch.
+                if (step.Modifiers == 0 && step.Kind is ActionKind.KeyDown or ActionKind.KeyUp)
+                    for (int grouped = 1; grouped < 32 && lane.Cursor.Next is { Modifiers: 0 } next && next.Kind == step.Kind; grouped++)
+                    {
+                        lane.Cursor.Advance();
+                        if (!Send(current, lane, next, now))
+                            return;
+                    }
                 AdvanceSendAt(lane, now, current.StepInterval);
                 break;
         }
@@ -600,7 +610,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         if (lane.Position(step, current.Elapsed()) < lane.GestureDue)
             return false;
         Point point = default;
-        if (step.IsPointer && !TryPoint(current, step, step.X, step.Y, out point))
+        if (step.IsPointer && !step.UsesCurrentPointer && !TryPoint(current, step, step.X, step.Y, out point))
             return false;
 
         var owner = lane.Owner;
@@ -610,9 +620,9 @@ internal sealed class MacroRuntimeManager : IDisposable
             case ActionKind.KeyUp:
                 return broker.SetChord(owner, step.Modifiers, step.Key, step.Kind == ActionKind.KeyDown);
             case ActionKind.MouseDown:
-                return broker.MoveTo(point) && (broker.PressButton(owner, step.Button) || broker.HoldsButton(step.Button));
+                return (step.UsesCurrentPointer || broker.MoveTo(point)) && (broker.PressButton(owner, step.Button) || broker.HoldsButton(step.Button));
             case ActionKind.MouseUp:
-                return broker.MoveTo(point) && broker.ReleaseButton(owner, step.Button);
+                return (step.UsesCurrentPointer || broker.MoveTo(point)) && broker.ReleaseButton(owner, step.Button);
             case ActionKind.Wheel:
                 return broker.MoveTo(point) && broker.Wheel(step.Delta);
             case ActionKind.Drag:
@@ -620,7 +630,7 @@ internal sealed class MacroRuntimeManager : IDisposable
                 return MovePointer(current, lane, step, point, now);
             case ActionKind.Keys:
             case ActionKind.Click:
-                return TapOrHold(current, lane, step, point);
+                return TapOrHold(current, lane, step, step.UsesCurrentPointer ? null : point);
             default:
                 Stop(current, "无法执行此输入动作。");
                 return false;
@@ -663,7 +673,7 @@ internal sealed class MacroRuntimeManager : IDisposable
         return broker.HoldsKey(step.Key) ? Hotkey.KeyName(step.Key) : null;
     }
 
-    private bool TapOrHold(MacroRun current, MacroLane lane, MacroStep step, Point point)
+    private bool TapOrHold(MacroRun current, MacroLane lane, MacroStep step, Point? point)
     {
         double position = lane.Position(step, current.Elapsed());
         double period = lane.Delay(step, step.Interval) + lane.Delay(step, step.Hold);
@@ -701,8 +711,8 @@ internal sealed class MacroRuntimeManager : IDisposable
         }
         else if (step.Hold > 0)
         {
-            bool pressed = step.IsChord ? broker.SetChord(lane.GestureOwner, step.Modifiers, step.Key, true) :
-                broker.MoveTo(point) && broker.PressButton(lane.GestureOwner, step.Button);
+            bool pressed = step.IsKeyAction ? broker.SetChord(lane.GestureOwner, step.Modifiers, step.Key, true) :
+                (point is not Point positionToMove || broker.MoveTo(positionToMove)) && broker.PressButton(lane.GestureOwner, step.Button);
             if (pressed)
             {
                 lane.PendingRelease = true;
@@ -710,12 +720,13 @@ internal sealed class MacroRuntimeManager : IDisposable
             }
             return false;
         }
-        else if (!(step.IsChord ? broker.TapKeys(lane.GestureOwner, step.Modifiers, step.Key) : broker.TapButton(point, step.Button)))
+        else if (!(step.IsKeyAction ? broker.TapKeys(lane.GestureOwner, step.Modifiers, step.Key)
+            : broker.TapButton(lane.GestureOwner, point, step.Button)))
             return false;
 
-        if (step.Kind == ActionKind.Click && !current.Locked)
+        if (step.Kind == ActionKind.Click && !current.Locked && point is Point positionClicked)
         {
-            current.Target = WindowsInput.TargetFromPoint(point);
+            current.Target = WindowsInput.TargetFromPoint(positionClicked);
             current.Locked = current.Target.Window != IntPtr.Zero && !desktop.IsDesktopSwitcher(current.Target.Window);
         }
         if (++lane.ScheduleIndex >= step.Repeat)

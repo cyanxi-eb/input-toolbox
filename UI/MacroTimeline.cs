@@ -9,7 +9,7 @@ namespace KeyboardTyper;
 internal sealed class MacroTimeline : UserControl
 {
     private const int Gutter = 105;
-    private const int Lane = 44;
+    private const int Lane = 56;
     private const int Header = 28;
     private const int MinBlock = 72;
     private const int ResizeHandle = 6;
@@ -19,8 +19,13 @@ internal sealed class MacroTimeline : UserControl
     private static readonly string[] LaneNames = ["键盘", "鼠标", "应用", "AI", "控制"];
     private static readonly Color[] TrackColors =
     [
-        Color.FromArgb(225, 237, 255), Color.FromArgb(223, 246, 241), Color.FromArgb(250, 234, 213),
-        Color.FromArgb(239, 230, 253), Color.FromArgb(230, 235, 244),
+        Color.FromArgb(226, 238, 255), Color.FromArgb(221, 245, 240), Color.FromArgb(252, 236, 214),
+        Color.FromArgb(240, 232, 254), Color.FromArgb(232, 237, 246),
+    ];
+    private static readonly Color[] TrackAccents =
+    [
+        Color.FromArgb(37, 99, 235), Color.FromArgb(15, 118, 110), Color.FromArgb(180, 83, 9),
+        Color.FromArgb(124, 58, 237), Color.FromArgb(71, 85, 105),
     ];
     private static readonly long[] TickSteps = [100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000,
         30000, 60000, 120000, 300000, 600000, 1800000];
@@ -38,8 +43,10 @@ internal sealed class MacroTimeline : UserControl
     private int contentPx;
     private int zoomPercent = 100;
     private readonly HScrollBar scroll = new() { Dock = DockStyle.Bottom, SmallChange = 24, AccessibleName = "滚动时间轴" };
+    private readonly ToolTip tip = new() { AutoPopDelay = 6000, InitialDelay = 400, ReshowDelay = 150 };
     private Point? dragOrigin;
     private int selected = -1;
+    private int hovered = -1;
     private int playing = -1;
     private int insert = -1;
     private long lastDragScroll;
@@ -67,6 +74,7 @@ internal sealed class MacroTimeline : UserControl
     internal event Action<ActionKind, int>? AddRequested;
     internal event Action<int, int>? MoveRequested;
     internal event Action<int, long>? ResizeRequested;
+    internal event Action? ZoomChanged;
 
     internal double PixelsPerMs => basePixelsPerMs * zoomPercent / 100.0;
 
@@ -82,6 +90,7 @@ internal sealed class MacroTimeline : UserControl
             Rebuild();
             UpdateScroll();
             Invalidate();
+            ZoomChanged?.Invoke();
         }
     }
 
@@ -262,24 +271,30 @@ internal sealed class MacroTimeline : UserControl
     {
         base.OnPaint(e);
         var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
         using var lines = new Pen(Theme.Border);
         using var marker = new Pen(Theme.Accent, 2);
-        using var active = new Pen(Color.FromArgb(20, 113, 92), 2);
+        using var hoverPen = new Pen(Color.FromArgb(147, 182, 245), 1.5f);
+        using var active = new Pen(Theme.Success, 2);
+        using var labelFont = new Font(Font.FontFamily, Math.Max(8f, Font.SizeInPoints - 0.8f), FontStyle.Bold);
         using var bold = new Font(Font, FontStyle.Bold);
         using var compactNumber = new Font(Font.FontFamily, 9, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var grip = new Pen(Color.FromArgb(80, 0, 0, 0));
-        TextRenderer.DrawText(g, "时间 →", Font, new Point(10, 7), Theme.Muted);
+        using var grip = new Pen(Color.FromArgb(90, 0, 0, 0));
+        TextRenderer.DrawText(g, "时间 →", Font, new Point(12, 6), Theme.Muted);
         for (int i = 0; i < LaneNames.Length; i++)
         {
             int top = Header + i * Lane;
             using var fill = new SolidBrush(i % 2 == 0 ? Color.White : Theme.Background);
             g.FillRectangle(fill, 0, top, Width, Lane);
-            TextRenderer.DrawText(g, LaneNames[i], bold, new Point(13, top + 12), Theme.Muted);
+            using var accentDot = new SolidBrush(TrackAccents[i]);
+            g.FillEllipse(accentDot, 12, top + Lane / 2 - 4, 8, 8);
+            TextRenderer.DrawText(g, LaneNames[i], bold, new Point(26, top + Lane / 2 - 9), Theme.Text);
             g.DrawLine(lines, 0, top, Width, top);
         }
+        g.DrawLine(lines, 0, Header + LaneNames.Length * Lane, Width, Header + LaneNames.Length * Lane);
         DrawTicks(g, lines);
-        string caption = (hasUnknownDuration ? "? = 时长未知（等待窗口或 AI）  ·  " : "") + $"缩放 {zoomPercent}% · Ctrl+滚轮";
-        int captionWidth = Math.Min(Math.Max(0, Width - Gutter), TextRenderer.MeasureText(g, caption, Font).Width + 10);
+        string caption = (hasUnknownDuration ? "? = 时长未知（等待窗口或 AI）  ·  " : "") + $"缩放 {zoomPercent}%";
+        int captionWidth = Math.Min(Math.Max(0, Width - Gutter), TextRenderer.MeasureText(g, caption, Font).Width + 12);
         var captionBounds = new Rectangle(Width - captionWidth, 0, captionWidth, Header);
         using var headerFill = new SolidBrush(BackColor);
         g.FillRectangle(headerFill, captionBounds);
@@ -291,19 +306,24 @@ internal sealed class MacroTimeline : UserControl
             if (bounds.IsEmpty)
                 continue;
             var step = steps[i];
-            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Color.Gainsboro : TrackColors[Track(step.Kind)]);
-            g.FillRectangle(fill, bounds);
+            int track = Track(step.Kind);
+            using var path = Theme.RoundedRect(bounds, 4);
+            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Color.FromArgb(228, 232, 240) : TrackColors[track]);
+            g.FillPath(fill, path);
+            using var stripe = new SolidBrush(step.Kind == ActionKind.Parallel ? Theme.Muted : TrackAccents[track]);
+            g.FillRectangle(stripe, bounds.Left + 1, bounds.Top + 2, 3, Math.Max(2, bounds.Height - 4));
             if (Resizable(step))
-                g.DrawLine(grip, bounds.Right - 2, bounds.Top + 4, bounds.Right - 2, bounds.Bottom - 4);
+                g.DrawLine(grip, bounds.Right - 3, bounds.Top + 4, bounds.Right - 3, bounds.Bottom - 4);
             if (i == selected)
-                g.DrawRectangle(marker, bounds);
+                g.DrawPath(marker, path);
+            else if (i == hovered)
+                g.DrawPath(hoverPen, path);
             if (i == playing)
-                g.DrawLine(active, bounds.Left, bounds.Bottom - 3, bounds.Right, bounds.Bottom - 3);
+                g.DrawLine(active, bounds.Left + 2, bounds.Bottom - 2, bounds.Right - 2, bounds.Bottom - 2);
             if (bounds.Height >= 15)
             {
-                Rectangle text = bounds;
-                text.Inflate(-6, 0);
-                TextRenderer.DrawText(g, BlockLabel(i), bold, text, Theme.Text,
+                Rectangle text = new(bounds.Left + 6, bounds.Top, Math.Max(0, bounds.Width - 11), bounds.Height);
+                TextRenderer.DrawText(g, BlockLabel(i), labelFont, text, Theme.Text,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
             }
             else
@@ -369,15 +389,33 @@ internal sealed class MacroTimeline : UserControl
     private string BlockLabel(int index)
     {
         var step = steps[index];
+        int n = index + 1;
         long estimate = step.EstimateMs(settings);
         string timing = estimate < 0 || step.DurationUncertain ? "?" : FormatDuration(lengths[index]);
-        return step.Kind == ActionKind.Parallel
-            ? $"{index + 1}. {step.TypeName} · {step.Description}"
-            : $"{index + 1}. {step.TypeName} · {timing}";
+        return step.Kind switch
+        {
+            ActionKind.Wait => $"{n}. {timing}",
+            ActionKind.Keys => $"{n}. {new Hotkey(step.Modifiers, step.Key)}",
+            ActionKind.KeyDown => $"{n}. ↓{Hotkey.KeyName(step.Key)}",
+            ActionKind.KeyUp => $"{n}. ↑{Hotkey.KeyName(step.Key)}",
+            ActionKind.Text => $"{n}. {(string.IsNullOrEmpty(step.Variable) ? "文字" : "$" + step.Variable)}",
+            ActionKind.Click => $"{n}. {MacroStep.ButtonName(step.Button)}",
+            ActionKind.MouseDown => $"{n}. ↓{MacroStep.ButtonName(step.Button)}",
+            ActionKind.MouseUp => $"{n}. ↑{MacroStep.ButtonName(step.Button)}",
+            ActionKind.Move => $"{n}. 移({step.X},{step.Y})",
+            ActionKind.Drag => $"{n}. 拖拽 {timing}",
+            ActionKind.Wheel => $"{n}. 滚轮 {step.Delta / 120:+#;-#}",
+            ActionKind.Launch => $"{n}. {System.IO.Path.GetFileName(step.Executable)}",
+            ActionKind.Ai => $"{n}. AI→{step.Variable}",
+            ActionKind.LoopStart => $"{n}. 循环×{step.Repetitions}",
+            ActionKind.LoopEnd => $"{n}. 循环结束",
+            ActionKind.Parallel => $"{n}. 并行 {step.Lanes?.Count ?? 0}轨",
+            _ => $"{n}. {step.TypeName} · {timing}",
+        };
     }
 
     private static string FormatDuration(long milliseconds) => milliseconds <= 0 ? "0" :
-        milliseconds < 1000 ? $"{milliseconds} ms" : $"{milliseconds / 1000.0:0.##} s";
+        milliseconds < 1000 ? $"{milliseconds}ms" : $"{milliseconds / 1000.0:0.##}s";
 
     private static string FormatTime(long milliseconds) => milliseconds == 0 ? "0" :
         milliseconds % 1000 == 0 ? $"{milliseconds / 1000}s" :
@@ -387,6 +425,12 @@ internal sealed class MacroTimeline : UserControl
     {
         base.OnMouseDown(e);
         int index = At(e.Location);
+        if (e.Button == MouseButtons.Right)
+        {
+            Focus();
+            Selected?.Invoke(index);
+            return;
+        }
         if (index < 0 || e.Button != MouseButtons.Left)
             return;
         Focus();
@@ -419,14 +463,77 @@ internal sealed class MacroTimeline : UserControl
             return;
         }
         int hover = At(e.Location);
-        Cursor = hover >= 0 && Resizable(steps[hover]) && e.X >= StepBounds(hover).Right - ResizeHandle
-            ? Cursors.SizeWE : Cursors.Default;
+        bool onResize = hover >= 0 && Resizable(steps[hover]) && e.X >= StepBounds(hover).Right - ResizeHandle;
+        Cursor = onResize ? Cursors.SizeWE : hover >= 0 ? Cursors.Hand : Cursors.Default;
+        if (hover != hovered)
+        {
+            hovered = hover;
+            if (hovered >= 0 && hovered < steps.Count)
+            {
+                var step = steps[hovered];
+                var (start, end) = StepRange(hovered);
+                string durText = step.EstimateMs(settings) < 0 || step.DurationUncertain
+                    ? "时长未知"
+                    : $"{FormatTime(start)} → {FormatTime(end)} ({FormatDuration(lengths[hovered])})";
+                tip.SetToolTip(this, $"第 {hovered + 1} 步 · {step.TypeName}\n{step.Description}\n{durText}");
+            }
+            else
+                tip.SetToolTip(this, null);
+            Invalidate();
+        }
         if (dragOrigin is Point origin && e.Button == MouseButtons.Left &&
             Math.Abs(e.X - origin.X) + Math.Abs(e.Y - origin.Y) >= 8 && selected >= 0)
         {
             dragOrigin = null;
             DoDragDrop(selected, DragDropEffects.Move);
         }
+    }
+
+    protected override void OnMouseLeave(EventArgs e)
+    {
+        if (hovered != -1)
+        {
+            hovered = -1;
+            Cursor = Cursors.Default;
+            Invalidate();
+        }
+        base.OnMouseLeave(e);
+    }
+
+    protected override bool IsInputKey(Keys keyData) => (keyData & Keys.KeyCode) is
+        Keys.Left or Keys.Right or Keys.Home or Keys.End or Keys.Enter || base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (!e.Alt && !e.Control && steps.Count > 0)
+        {
+            int next = e.KeyCode switch
+            {
+                Keys.Left => selected <= 0 ? 0 : selected - 1,
+                Keys.Right => selected < 0 ? 0 : Math.Min(steps.Count - 1, selected + 1),
+                Keys.Home => 0,
+                Keys.End => steps.Count - 1,
+                _ => int.MinValue,
+            };
+            if (next != int.MinValue)
+            {
+                Selected?.Invoke(next);
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Enter && selected >= 0)
+            {
+                EditRequested?.Invoke(selected);
+                e.SuppressKeyPress = true;
+            }
+        }
+        base.OnKeyDown(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+            tip.Dispose();
+        base.Dispose(disposing);
     }
 
     protected override void OnMouseUp(MouseEventArgs e)
@@ -450,7 +557,10 @@ internal sealed class MacroTimeline : UserControl
         base.OnMouseWheel(e);
         if ((ModifierKeys & Keys.Control) != 0)
         {
-            ZoomPercent = zoomPercent switch { 50 => 100, 100 => 200, _ => 50 };
+            if (e.Delta > 0)
+                ZoomPercent = zoomPercent < 100 ? 100 : 200;
+            else if (e.Delta < 0)
+                ZoomPercent = zoomPercent > 100 ? 100 : 50;
             return;
         }
         scroll.Value = Math.Min(MaxScroll, Math.Max(0, scroll.Value - Math.Sign(e.Delta) * 60));

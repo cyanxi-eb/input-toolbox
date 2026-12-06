@@ -1,9 +1,6 @@
 using System;
-using System.IO;
 using System.Linq;
-using System.Security;
 using System.Windows.Forms;
-using Microsoft.Win32;
 
 namespace KeyboardTyper;
 
@@ -18,19 +15,11 @@ internal enum Modifiers : uint
 
 internal readonly struct Hotkey
 {
-    private const string SettingsPath = @"Software\KeyboardTyper";
     internal static readonly Hotkey Default = new(Modifiers.Ctrl | Modifiers.Alt, Keys.F8);
     internal static readonly Hotkey MacroDefault = new(Modifiers.Ctrl | Modifiers.Alt, Keys.F9);
 
-    internal static readonly Keys[] AvailableKeys = Enumerable.Range((int)Keys.A, 26)
-        .Concat(Enumerable.Range((int)Keys.D0, 10))
-        .Concat(Enumerable.Range((int)Keys.F1, 24))
-        .Select(value => (Keys)value)
-        .ToArray();
-
     internal readonly Modifiers Modifiers;
     internal readonly Keys Key;
-    private int SettingValue => ((int)Modifiers << 16) | (int)Key;
 
     internal Hotkey(Modifiers modifiers, Keys key)
     {
@@ -43,9 +32,43 @@ internal readonly struct Hotkey
         : key switch
         {
             Keys.Enter => "Enter",
+            MacroKeys.NumPadEnter => "小键盘 Enter",
             Keys.Back => "Backspace",
             Keys.PageUp => "Page Up",
             Keys.PageDown => "Page Down",
+            Keys.Escape => "Esc",
+            Keys.ControlKey or Keys.LControlKey => "左 Ctrl",
+            Keys.RControlKey => "右 Ctrl",
+            Keys.ShiftKey or Keys.LShiftKey => "左 Shift",
+            Keys.RShiftKey => "右 Shift",
+            Keys.Menu or Keys.LMenu => "左 Alt",
+            Keys.RMenu => "右 Alt",
+            Keys.LWin => "左 Win",
+            Keys.RWin => "右 Win",
+            Keys.Capital => "Caps Lock",
+            Keys.NumLock => "Num Lock",
+            Keys.Scroll => "Scroll Lock",
+            Keys.PrintScreen => "Print Screen",
+            Keys.Apps => "菜单键",
+            >= Keys.NumPad0 and <= Keys.NumPad9 => $"小键盘 {key - Keys.NumPad0}",
+            Keys.Decimal => "小键盘 .",
+            Keys.Add => "小键盘 +",
+            Keys.Subtract => "小键盘 -",
+            Keys.Multiply => "小键盘 *",
+            Keys.Divide => "小键盘 /",
+            Keys.Separator => "小键盘分隔符",
+            Keys.Oem3 => "` ~ (OEM 3)",
+            Keys.OemMinus => "- _ (OEM Minus)",
+            Keys.Oemplus => "= + (OEM Plus)",
+            Keys.OemOpenBrackets => "[ { (OEM 4)",
+            Keys.OemCloseBrackets => "] } (OEM 6)",
+            Keys.Oem5 => "\\ | (OEM 5)",
+            Keys.Oem1 => "; : (OEM 1)",
+            Keys.Oem7 => "' \" (OEM 7)",
+            Keys.Oemcomma => ", < (OEM Comma)",
+            Keys.OemPeriod => ". > (OEM Period)",
+            Keys.OemQuestion => "/ ? (OEM 2)",
+            Keys.OemBackslash => "ISO 标点键 (OEM 102)",
             _ => key.ToString(),
         };
 
@@ -57,40 +80,4 @@ internal readonly struct Hotkey
             .Select(modifier => modifier.ToString()).Concat(new[] { KeyName(Key) }));
     }
 
-    internal bool Matches(Hotkey other) => SettingValue == other.SettingValue;
-
-    internal static Hotkey Load(string settingName, Hotkey fallback)
-    {
-        try
-        {
-            using var settings = Registry.CurrentUser.OpenSubKey(SettingsPath);
-            if (settings?.GetValue(settingName) is int value)
-            {
-                var modifiers = (Modifiers)(value >> 16);
-                var key = (Keys)(value & 0xFFFF);
-                if (modifiers != 0 && ((uint)modifiers & ~0xFu) == 0 && AvailableKeys.Contains(key))
-                    return new Hotkey(modifiers, key);
-            }
-        }
-        catch (Exception ex) when (IsSettingsError(ex)) { }
-
-        return fallback;
-    }
-
-    internal bool TrySave(string settingName)
-    {
-        try
-        {
-            using var settings = Registry.CurrentUser.CreateSubKey(SettingsPath);
-            settings.SetValue(settingName, SettingValue, RegistryValueKind.DWord);
-            return true;
-        }
-        catch (Exception ex) when (IsSettingsError(ex))
-        {
-            return false;
-        }
-    }
-
-    private static bool IsSettingsError(Exception ex) =>
-        ex is IOException or UnauthorizedAccessException or SecurityException;
 }

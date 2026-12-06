@@ -11,15 +11,30 @@ internal sealed class CommandPage : UserControl
     private readonly CommandLibrary storage;
     private readonly ServerLibrary serverStorage;
     private readonly List<ServerProfile> serverList;
-    private readonly ListBox list = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "命令库" };
+    private readonly ListBox list = new()
+    {
+        Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None,
+        BackColor = Theme.Surface, AccessibleName = "命令库",
+    };
     private readonly ComboBox servers = new() { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList,
         AccessibleName = "服务器方案" };
     private readonly TextBox filter = new() { Dock = DockStyle.Fill, AccessibleName = "搜索命令" };
-    private readonly TextBox name = new() { Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "命令名称" };
-    private readonly ComboBox driver = new() { Width = 145, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "执行方式" };
-    private readonly TextBox target = new() { Width = 240, MaxLength = 1024, AccessibleName = "执行目标" };
+    private readonly Button clearFilter = new()
+    {
+        Text = "×", Width = 24, Height = 24, FlatStyle = FlatStyle.Flat, Visible = false,
+        BackColor = Theme.SurfaceSubtle, ForeColor = Theme.Muted, Cursor = Cursors.Hand,
+        Margin = new Padding(4, 0, 0, 0), AccessibleName = "清空搜索", TabStop = false,
+    };
+    private readonly TextBox name = new()
+    {
+        Dock = DockStyle.Fill, MaxLength = 100, AccessibleName = "命令名称",
+        Font = Theme.UiFont(10.5f, bold: true),
+    };
+    private readonly Label stateBadge = Theme.Label("", 8.5f, bold: true);
+    private readonly ComboBox driver = new() { Width = 138, DropDownStyle = ComboBoxStyle.DropDownList, AccessibleName = "执行方式" };
+    private readonly TextBox target = new() { Width = 220, MaxLength = 1024, AccessibleName = "执行目标" };
     private readonly Label targetLabel = Theme.Label("目标");
-    private readonly NumericUpDown timeout = new() { Minimum = 1, Maximum = 600, Value = 30, Width = 60,
+    private readonly NumericUpDown timeout = new() { Minimum = 1, Maximum = 600, Value = 30, Width = 64,
         AccessibleName = "超时秒数" };
     private readonly CheckBox allow = new() { Text = "允许本机程序预览和运行此命令", AutoSize = true };
     private readonly CheckBox favorite = new() { Text = "收藏", AutoSize = true };
@@ -28,17 +43,19 @@ internal sealed class CommandPage : UserControl
     private readonly Timer liveTimer = new() { Interval = 120 };
     private readonly TextBox script = Editor("命令内容");
     private readonly TextBox output = Editor("运行输出");
-    private readonly Button execute = Theme.Button("直接执行", primary: true);
-    private readonly Button cancelRun = Theme.Button("取消执行");
-    private readonly Label hint = Theme.Label("");
-    private readonly Label interfaceTarget = Theme.Label("宏窗口未绑定");
-    private readonly Label runStatus = Theme.Label("运行输出");
-    private readonly CheckBox server = new() { Text = "启用本机 CLI / MCP", AutoSize = true };
+    private readonly Button execute = Theme.Button("▶ 直接执行", primary: true);
+    private readonly Button cancelRun = Theme.Button("取消执行", danger: true);
+    private readonly Label hint = Theme.Label("", 8.8f);
+    private readonly Label interfaceTarget = Theme.Label("宏窗口未绑定", 8.8f);
+    private readonly Label runStatus = Theme.Label("运行输出", 9f, bold: true);
+    private readonly CheckBox server = new() { Text = "启用本机 CLI / MCP", AutoSize = true, Cursor = Cursors.Hand };
+    private readonly ToolTip tips = new() { AutoPopDelay = 6000, InitialDelay = 450, ReshowDelay = 200 };
     private readonly List<CommandEntry> entries;
     private CommandEntry draft = new();
     private bool loading;
     private bool selectingServer;
     private bool dirty;
+    private int hoveredItem = -1;
     private int liveShown;
     private bool liveNote;
     private string pendingCarriageReturn = "";
@@ -72,55 +89,202 @@ internal sealed class CommandPage : UserControl
                 _ => type.ToString(),
             });
         output.ReadOnly = true;
-        output.BackColor = Color.White;
+        output.BackColor = Theme.SurfaceSubtle;
         output.MaxLength = 200000;
-        live.Margin = new Padding(18, 4, 0, 0);
-        pretty.Margin = new Padding(18, 4, 0, 0);
+        live.Margin = new Padding(14, 4, 0, 0);
+        pretty.Margin = new Padding(14, 4, 0, 0);
         liveTimer.Tick += (_, _) => PumpLive();
         hint.ForeColor = interfaceTarget.ForeColor = Theme.Muted;
         targetLabel.Margin = new Padding(6, 5, 5, 0);
         target.Margin = new Padding(0, 2, 6, 0);
-        var newCommand = Theme.Button("＋ 新建片段");
+        var newCommand = Theme.Button("＋ 新建片段", subtle: true);
+        newCommand.ForeColor = Theme.Accent;
+        newCommand.FlatAppearance.BorderColor = Color.FromArgb(186, 209, 250);
+        newCommand.Dock = DockStyle.Top;
+        newCommand.Margin = new Padding(0, 8, 0, 0);
         var save = Theme.Button("保存");
-        var remove = Theme.Button("删除");
+        var remove = Theme.Button("删除", danger: true);
         var preview = Theme.Button("预览");
         var fill = Theme.Button("填入窗口");
-        var bind = Theme.Button("绑定上一个窗口");
-        var manage = Theme.Button("管理服务器");
-        interfaceTarget.Margin = new Padding(2, 6, 0, 0);
+        var bind = Theme.Button("绑定上一个窗口", subtle: true);
+        var manage = Theme.Button("管理服务器", subtle: true);
+        manage.MinimumSize = new Size(78, 28);
+        manage.Margin = Padding.Empty;
+        var copyOutput = Theme.Button("复制输出", subtle: true);
+        copyOutput.MinimumSize = new Size(68, 24);
+        copyOutput.Font = Theme.UiFont(8.5f);
+        copyOutput.Padding = new Padding(6, 0, 6, 0);
+        var clearOutput = Theme.Button("清空", subtle: true);
+        clearOutput.MinimumSize = new Size(48, 24);
+        clearOutput.Font = Theme.UiFont(8.5f);
+        clearOutput.Padding = new Padding(6, 0, 6, 0);
+        clearOutput.Margin = Padding.Empty;
+        copyOutput.Click += (_, _) =>
+        {
+            if (output.TextLength > 0)
+            {
+                try { Clipboard.SetText(output.Text); Report?.Invoke("运行输出已复制到剪贴板。"); }
+                catch (System.Runtime.InteropServices.ExternalException) { Report?.Invoke("剪贴板暂时不可用。"); }
+            }
+        };
+        clearOutput.Click += (_, _) => output.Clear();
+
+        interfaceTarget.Margin = new Padding(4, 6, 0, 0);
         cancelRun.Enabled = false;
         RefreshServers();
 
-        var libraryColumn = Theme.Stack(new Padding(12),
-            (Theme.Label("命令库", 12, true), SizeType.AutoSize, 0),
-            (Theme.Label("服务器方案"), SizeType.AutoSize, 0),
-            (servers, SizeType.AutoSize, 0),
-            (Theme.Row(manage), SizeType.AutoSize, 0),
-            (Theme.Label("按名称、目标或内容搜索"), SizeType.AutoSize, 0),
-            (filter, SizeType.AutoSize, 0), (list, SizeType.Percent, 100),
-            (Theme.Row(newCommand), SizeType.AutoSize, 0));
-        libraryColumn.BackColor = Color.White;
-        var interfaceRow = Theme.Row(server, bind, interfaceTarget);
-        server.Margin = new Padding(0, 7, 8, 0);
-        var editor = Theme.Stack(new Padding(15, 0, 0, 10),
-            (Theme.Label("名称", 10, true), SizeType.AutoSize, 0),
-            (name, SizeType.AutoSize, 0),
-            (Theme.Row(driver, targetLabel, target, Theme.Label("超时（秒）"), timeout), SizeType.AutoSize, 0),
+        // Sidebar: server scope + search + owner-drawn command list
+        Theme.SetCueBanner(filter, "搜索名称、目标或内容...");
+        Theme.SetCueBanner(name, "输入命令名称...");
+        clearFilter.FlatAppearance.BorderColor = Theme.Border;
+        clearFilter.Click += (_, _) => { filter.Clear(); filter.Focus(); };
+        var searchRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 6),
+        };
+        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        searchRow.Controls.Add(filter, 0, 0);
+        searchRow.Controls.Add(clearFilter, 1, 0);
+
+        list.DrawMode = DrawMode.OwnerDrawFixed;
+        list.ItemHeight = 42;
+        list.DrawItem += DrawCommandItem;
+        list.MouseMove += (_, e) =>
+        {
+            int idx = list.IndexFromPoint(e.Location);
+            if (idx != hoveredItem)
+            {
+                hoveredItem = idx;
+                list.Invalidate();
+            }
+        };
+        list.MouseLeave += (_, _) =>
+        {
+            if (hoveredItem != -1) { hoveredItem = -1; list.Invalidate(); }
+        };
+
+        var serverLabel = Theme.Label("服务器方案", 9f, bold: true);
+        serverLabel.ForeColor = Theme.Muted;
+        var serverRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 8),
+        };
+        serverRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        serverRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        servers.Margin = new Padding(0, 1, 6, 0);
+        serverRow.Controls.Add(servers, 0, 0);
+        serverRow.Controls.Add(manage, 1, 0);
+
+        var cmdHeader = Theme.Label("命令库", 9f, bold: true);
+        cmdHeader.ForeColor = Theme.Muted;
+        var libraryInner = Theme.Stack(new Padding(12),
+            (serverLabel, SizeType.AutoSize, 0),
+            (serverRow, SizeType.AutoSize, 0),
+            (cmdHeader, SizeType.AutoSize, 0),
+            (searchRow, SizeType.AutoSize, 0),
+            (list, SizeType.Percent, 100),
+            (newCommand, SizeType.AutoSize, 0));
+        var libraryColumn = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Surface, Margin = Padding.Empty };
+        libraryColumn.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawRectangle(pen, 0, 0, libraryColumn.Width - 1, libraryColumn.Height - 1);
+        };
+        libraryColumn.Controls.Add(libraryInner);
+
+        // Top row of command editor: Name + state badge + primary action buttons
+        stateBadge.Padding = new Padding(7, 2, 7, 2);
+        stateBadge.Margin = new Padding(8, 5, 4, 0);
+        favorite.Margin = new Padding(4, 6, 8, 0);
+        cancelRun.Margin = Padding.Empty;
+        var topActions = Theme.Row(stateBadge, favorite, save, execute, cancelRun);
+        var nameRow = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 6),
+        };
+        nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        nameRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        nameRow.Controls.Add(name, 0, 0);
+        nameRow.Controls.Add(topActions, 1, 0);
+
+        var timeoutLabel = Theme.Label("超时(秒)");
+        timeoutLabel.Margin = new Padding(6, 5, 4, 0);
+        var secondaryRow = Theme.Row(driver, targetLabel, target, timeoutLabel, timeout, preview, fill, remove);
+        secondaryRow.Margin = new Padding(0, 0, 0, 4);
+        var flagsRow = Theme.Row(allow, live, pretty);
+        flagsRow.Margin = new Padding(0, 0, 0, 4);
+
+        // Draggable splitter between command script and output
+        var split = new SplitContainer
+        {
+            Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, SplitterWidth = 6,
+            BackColor = Theme.Background, Margin = new Padding(0, 2, 0, 4),
+            Panel1MinSize = 90, Panel2MinSize = 80,
+        };
+        split.Panel1.Controls.Add(script);
+        var outputHeader = new TableLayoutPanel
+        {
+            Dock = DockStyle.Top, Height = 28, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty,
+        };
+        outputHeader.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        outputHeader.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        runStatus.AutoSize = false;
+        runStatus.Dock = DockStyle.Fill;
+        runStatus.AutoEllipsis = true;
+        runStatus.TextAlign = ContentAlignment.MiddleLeft;
+        outputHeader.Controls.Add(runStatus, 0, 0);
+        outputHeader.Controls.Add(Theme.Row(copyOutput, clearOutput), 1, 0);
+        split.Panel2.Controls.Add(output);
+        split.Panel2.Controls.Add(outputHeader);
+        bool splitPositioned = false;
+        split.SizeChanged += (_, _) =>
+        {
+            if (!splitPositioned && split.Height > 200)
+            {
+                splitPositioned = true;
+                split.SplitterDistance = Math.Max(split.Panel1MinSize, (int)(split.Height * 0.52));
+            }
+        };
+
+        var interfaceBar = new Panel
+        {
+            Dock = DockStyle.Fill, BackColor = Theme.Surface, Padding = new Padding(10, 5, 10, 4), Margin = Padding.Empty,
+        };
+        interfaceBar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawRectangle(pen, 0, 0, interfaceBar.Width - 1, interfaceBar.Height - 1);
+        };
+        server.Margin = new Padding(0, 6, 10, 0);
+        interfaceBar.Controls.Add(Theme.Row(server, bind, interfaceTarget));
+
+        var editor = Theme.Stack(new Padding(14, 0, 0, 0),
+            (nameRow, SizeType.AutoSize, 0),
+            (secondaryRow, SizeType.AutoSize, 0),
             (hint, SizeType.AutoSize, 0),
-            (Theme.Row(allow, favorite, live, pretty), SizeType.AutoSize, 0),
-            (script, SizeType.Percent, 55),
-            (Theme.Row(save, remove, preview, fill, execute, cancelRun), SizeType.AutoSize, 0),
-            (runStatus, SizeType.AutoSize, 0),
-            (output, SizeType.Percent, 45),
-            (interfaceRow, SizeType.Absolute, 40));
+            (flagsRow, SizeType.AutoSize, 0),
+            (split, SizeType.Percent, 100),
+            (interfaceBar, SizeType.Absolute, 42));
         var columns = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = 2, RowCount = 1 };
-        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 254));
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         columns.Controls.Add(libraryColumn, 0, 0);
         columns.Controls.Add(editor, 1, 0);
         Controls.Add(columns);
 
-        filter.TextChanged += (_, _) => RefreshList();
+        tips.SetToolTip(save, "保存当前命令 (Ctrl+S)");
+        tips.SetToolTip(execute, "直接运行当前命令 (Ctrl+Enter / F5)");
+        tips.SetToolTip(cancelRun, "取消正在执行的命令");
+        tips.SetToolTip(preview, "填充模板变量并预览最终命令");
+        tips.SetToolTip(fill, "将命令填入上一个目标窗口（不会自动按回车）");
+        tips.SetToolTip(bind, "将最近一次前台窗口绑定为本机接口宏的目标窗口");
+
+        filter.TextChanged += (_, _) =>
+        {
+            clearFilter.Visible = filter.TextLength > 0;
+            RefreshList();
+        };
         servers.SelectedIndexChanged += (_, _) =>
         {
             if (selectingServer)
@@ -195,8 +359,85 @@ internal sealed class CommandPage : UserControl
     protected override void Dispose(bool disposing)
     {
         if (disposing)
+        {
             liveTimer.Dispose();
+            tips.Dispose();
+        }
         base.Dispose(disposing);
+    }
+
+    internal bool HandleEditorKey(Keys keys)
+    {
+        if (keys == (Keys.Control | Keys.S))
+        {
+            Save();
+            return true;
+        }
+        if ((keys == (Keys.Control | Keys.Enter) || keys == Keys.F5) && execute.Enabled)
+        {
+            RunRequested?.Invoke(CaptureEntry());
+            return true;
+        }
+        return false;
+    }
+
+    private void DrawCommandItem(object? sender, DrawItemEventArgs e)
+    {
+        if (e.Index < 0 || e.Index >= list.Items.Count || list.Items[e.Index] is not CommandEntry item)
+            return;
+        bool isSelected = (e.State & DrawItemState.Selected) != 0;
+        bool isHovered = !isSelected && e.Index == hoveredItem;
+        using var bg = new SolidBrush(isSelected ? Theme.AccentLight : isHovered ? Theme.SurfaceSubtle : Theme.Surface);
+        e.Graphics.FillRectangle(bg, e.Bounds);
+        if (isSelected)
+        {
+            using var bar = new SolidBrush(Theme.Accent);
+            e.Graphics.FillRectangle(bar, e.Bounds.Left, e.Bounds.Top + 6, 3, e.Bounds.Height - 12);
+        }
+        var topRect = new Rectangle(e.Bounds.Left + 10, e.Bounds.Top + 3, e.Bounds.Width - 18, 19);
+        var subRect = new Rectangle(e.Bounds.Left + 10, e.Bounds.Top + 22, e.Bounds.Width - 18, 16);
+        string title = (item.Favorite ? "★ " : "") + item.Name;
+        string sub = item.Driver switch
+        {
+            CommandDriver.FillOnly => "仅填入",
+            CommandDriver.PowerShell7 => "PowerShell 7",
+            CommandDriver.Cmd => "CMD",
+            CommandDriver.Wsl => string.IsNullOrEmpty(item.Destination) ? "WSL" : $"WSL · {item.Destination}",
+            CommandDriver.Ssh => string.IsNullOrEmpty(item.Destination) ? "SSH" : $"SSH · {item.Destination}",
+            CommandDriver.SqlServer => string.IsNullOrEmpty(item.Destination) ? "SQL Server" : $"SQL · {item.Destination}",
+            _ => string.IsNullOrEmpty(item.Destination) ? item.Driver.ToString() : $"{item.Driver} · {item.Destination}",
+        };
+        using var nameFont = Theme.UiFont(9.2f, bold: isSelected);
+        using var subFont = Theme.UiFont(8f);
+        TextRenderer.DrawText(e.Graphics, title, nameFont, topRect, isSelected ? Theme.Accent : Theme.Text,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        TextRenderer.DrawText(e.Graphics, sub, subFont, subRect, Theme.Muted,
+            TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
+        using var sep = new Pen(Color.FromArgb(240, 243, 248));
+        e.Graphics.DrawLine(sep, e.Bounds.Left + 8, e.Bounds.Bottom - 1, e.Bounds.Right - 8, e.Bounds.Bottom - 1);
+    }
+
+    private void UpdateStateBadge()
+    {
+        bool saved = entries.Any(e => e.Id == draft.Id);
+        if (dirty)
+        {
+            stateBadge.Text = "未保存";
+            stateBadge.ForeColor = Theme.Warning;
+            stateBadge.BackColor = Theme.WarningLight;
+        }
+        else if (saved)
+        {
+            stateBadge.Text = "已保存";
+            stateBadge.ForeColor = Theme.Success;
+            stateBadge.BackColor = Theme.SuccessLight;
+        }
+        else
+        {
+            stateBadge.Text = "新建片段";
+            stateBadge.ForeColor = Theme.Muted;
+            stateBadge.BackColor = Theme.SurfaceSubtle;
+        }
     }
 
     private static TextBox Editor(string title) => new()
@@ -361,7 +602,10 @@ internal sealed class CommandPage : UserControl
     private void MarkDirty()
     {
         if (!loading)
+        {
             dirty = true;
+            UpdateStateBadge();
+        }
     }
 
     private void LoadEntry(CommandEntry entry)
@@ -383,6 +627,7 @@ internal sealed class CommandPage : UserControl
         DescribeDriver();
         loading = false;
         dirty = false;
+        UpdateStateBadge();
         RefreshList();
         if (storage.ReadFailed)
             hint.Text = "命令库读取失败，已保留磁盘上的文件。";

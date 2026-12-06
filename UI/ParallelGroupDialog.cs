@@ -65,8 +65,8 @@ internal sealed class ParallelGroupDialog : Form
         ShowInTaskbar = false;
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(760, 540);
-        BackColor = Color.White;
-        Font = new Font("Segoe UI", 10F);
+        BackColor = Theme.Surface;
+        Font = Theme.UiFont(9.5f);
 
         var body = new TableLayoutPanel
         {
@@ -105,6 +105,11 @@ internal sealed class ParallelGroupDialog : Form
         up.Click += (_, _) => MoveStep(-1);
         down.Click += (_, _) => MoveStep(1);
         stepList.DoubleClick += (_, _) => EditStep();
+        stepList.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Delete) { RemoveStep(); e.Handled = true; }
+            else if (e.KeyCode == Keys.Enter) { EditStep(); e.Handled = true; }
+        };
         stepList.SelectedIndexChanged += (_, _) =>
         {
             if (!syncing)

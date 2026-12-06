@@ -12,12 +12,12 @@ internal sealed class SettingsPage : UserControl
     private readonly NumericUpDown stall = Number(10, 600);
     private readonly NumericUpDown maxRuns = Number(1, 16);
     private readonly NumericUpDown history = Number(20, 1000);
-    private readonly CheckBox preventSleep = new() { AutoSize = true, Text = "防止系统休眠" };
-    private readonly CheckBox screenOn = new() { AutoSize = true, Text = "保持屏幕常亮" };
-    private readonly CheckBox autoArm = new() { AutoSize = true, Text = "启动时自动启用触发器" };
+    private readonly CheckBox preventSleep = new() { AutoSize = true, Text = "防止系统休眠（仅在有宏运行时生效）" };
+    private readonly CheckBox screenOn = new() { AutoSize = true, Text = "保持屏幕常亮（需启用防止系统休眠）" };
+    private readonly CheckBox autoArm = new() { AutoSize = true, Text = "启动时自动启用触发器（下次启动时应用）" };
     private readonly CheckBox actionLog = new() { AutoSize = true, Text = "写入动作级事件日志" };
-    private readonly Label watchdog = Theme.Label("");
-    private readonly Label dataLimits = Theme.Label("");
+    private readonly Label watchdog = Theme.Label("", 8.8f);
+    private readonly Label dataLimits = Theme.Label("", 8.8f);
     private readonly TextBox about = ReadOnlyText("关于");
     private readonly TextBox recent = ReadOnlyText("最近事件");
     private readonly Action changed;
@@ -28,30 +28,124 @@ internal sealed class SettingsPage : UserControl
         this.changed = changed;
         this.report = report;
         Dock = DockStyle.Fill;
-        BackColor = Color.White;
-        var categories = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "设置分类" };
-        categories.Items.AddRange(["运行", "长跑", "输入", "触发", "数据", "关于"]);
+        BackColor = Theme.Background;
+
+        var categories = new ListBox
+        {
+            Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None,
+            DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = 36, BackColor = Theme.Surface,
+            AccessibleName = "设置分类",
+        };
+        categories.Items.AddRange(["常规与运行", "日志与历史", "关于"]);
+        categories.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0 || e.Index >= categories.Items.Count)
+                return;
+            bool sel = (e.State & DrawItemState.Selected) != 0;
+            using var bg = new SolidBrush(sel ? Theme.AccentLight : Theme.Surface);
+            e.Graphics.FillRectangle(bg, e.Bounds);
+            if (sel)
+            {
+                using var bar = new SolidBrush(Theme.Accent);
+                e.Graphics.FillRectangle(bar, e.Bounds.Left, e.Bounds.Top + 6, 3, e.Bounds.Height - 12);
+            }
+            using var font = Theme.UiFont(9.5f, bold: sel);
+            var rect = new Rectangle(e.Bounds.Left + 14, e.Bounds.Top, e.Bounds.Width - 20, e.Bounds.Height);
+            TextRenderer.DrawText(e.Graphics, categories.Items[e.Index].ToString(), font, rect,
+                sel ? Theme.Accent : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
+        };
+
+        var sidebarPanel = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Surface, Padding = new Padding(0, 8, 0, 8), Margin = Padding.Empty };
+        sidebarPanel.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border);
+            e.Graphics.DrawRectangle(pen, 0, 0, sidebarPanel.Width - 1, sidebarPanel.Height - 1);
+        };
+        sidebarPanel.Controls.Add(categories);
+
+        watchdog.ForeColor = Theme.Muted;
+        dataLimits.ForeColor = Theme.Muted;
+        var fastGuardNote = Theme.Label("调度线程另有固定 2 秒无心跳保护 · 全局急停固定为 Ctrl+Alt+Q", 8.8f);
+        fastGuardNote.ForeColor = Theme.Muted;
+
+        Panel SectionCard(string heading, params Control[] rows)
+        {
+            var stack = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top, AutoSize = true, ColumnCount = 1, RowCount = rows.Length + 1,
+                Margin = Padding.Empty, Padding = Padding.Empty,
+            };
+            stack.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var title = Theme.Label(heading, 10f, bold: true);
+            title.Margin = new Padding(0, 0, 0, 8);
+            stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            stack.Controls.Add(title, 0, 0);
+            for (int i = 0; i < rows.Length; i++)
+            {
+                stack.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                rows[i].Margin = new Padding(0, 0, 0, 6);
+                stack.Controls.Add(rows[i], 0, i + 1);
+            }
+            var card = new Panel
+            {
+                Dock = DockStyle.Top, AutoSize = true, BackColor = Theme.Surface,
+                Padding = new Padding(16, 14, 16, 10), Margin = new Padding(0, 0, 0, 12),
+            };
+            card.Paint += (_, e) =>
+            {
+                using var pen = new Pen(Theme.Border);
+                e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+            };
+            card.Controls.Add(stack);
+            return card;
+        }
+
+        // Page 0: General & Runtime (all core controls visible on one clean scrollable page!)
+        var generalScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(14, 0, 4, 0) };
+        var cardWatchdog = SectionCard("输入安全与看门狗",
+            Theme.Row(Theme.Label("输入引擎无响应判定（秒）"), stall),
+            watchdog,
+            fastGuardNote);
+        var cardPower = SectionCard("长跑电源保护",
+            preventSleep,
+            screenOn);
+        var cardRun = SectionCard("运行与触发",
+            Theme.Row(Theme.Label("同时运行宏上限"), maxRuns),
+            autoArm);
+        // Add in reverse order for DockStyle.Top stacking
+        generalScroll.Controls.AddRange([cardWatchdog, cardPower, cardRun]);
+
+        // Page 1: Logs & History
+        var refreshBtn = Theme.Button("刷新日志", subtle: true);
+        refreshBtn.MinimumSize = new Size(76, 26);
+        refreshBtn.Click += (_, _) => RefreshRecent();
+        var copyLogBtn = Theme.Button("复制日志", subtle: true);
+        copyLogBtn.MinimumSize = new Size(76, 26);
+        copyLogBtn.Click += (_, _) =>
+        {
+            if (recent.TextLength > 0)
+            {
+                try { Clipboard.SetText(recent.Text); report("最近事件日志已复制。"); }
+                catch (System.Runtime.InteropServices.ExternalException) { }
+            }
+        };
+        var logCard = Theme.Card(Theme.Stack(Padding.Empty,
+            (Theme.Label("日志与历史记录", 10f, bold: true), SizeType.AutoSize, 0),
+            (Theme.Row(Theme.Label("运行历史上限"), history, actionLog), SizeType.AutoSize, 0),
+            (Theme.Row(dataLimits, refreshBtn, copyLogBtn), SizeType.AutoSize, 0),
+            (recent, SizeType.Percent, 100)));
+        var logPage = new Panel { Dock = DockStyle.Fill, Padding = new Padding(14, 0, 0, 0) };
+        logPage.Controls.Add(logCard);
+
+        // Page 2: About
+        var aboutCard = Theme.Card(Theme.Stack(Padding.Empty,
+            (Theme.Label("关于输入工具箱", 10f, bold: true), SizeType.AutoSize, 0),
+            (about, SizeType.Percent, 100)));
+        var aboutPage = new Panel { Dock = DockStyle.Fill, Padding = new Padding(14, 0, 0, 0) };
+        aboutPage.Controls.Add(aboutCard);
+
         var body = new Panel { Dock = DockStyle.Fill };
-        Control[] pages =
-        [
-            Theme.Stack(new Padding(12), (Theme.Row(Theme.Label("同时运行上限"), maxRuns), SizeType.AutoSize, 0)),
-            Theme.Stack(new Padding(12),
-                (Theme.Row(preventSleep, screenOn), SizeType.AutoSize, 0),
-                (Theme.Label("电源请求只在有宏运行时生效。屏幕常亮需要启用防止系统休眠。"), SizeType.AutoSize, 0)),
-            Theme.Stack(new Padding(12),
-                (Theme.Row(Theme.Label("输入引擎无响应判定（秒）"), stall), SizeType.AutoSize, 0),
-                (watchdog, SizeType.AutoSize, 0),
-                (Theme.Label("调度线程另有固定的 2 秒无心跳保护。"), SizeType.AutoSize, 0),
-                (Theme.Label("全局急停  Ctrl+Alt+Q"), SizeType.AutoSize, 0)),
-            Theme.Stack(new Padding(12),
-                (autoArm, SizeType.AutoSize, 0),
-                (Theme.Label("下次启动时应用。"), SizeType.AutoSize, 0)),
-            Theme.Stack(new Padding(12),
-                (Theme.Row(Theme.Label("运行历史上限"), history, actionLog), SizeType.AutoSize, 0),
-                (dataLimits, SizeType.AutoSize, 0),
-                (recent, SizeType.Percent, 100)),
-            Theme.Stack(new Padding(12), (about, SizeType.Percent, 100)),
-        ];
+        Control[] pages = [generalScroll, logPage, aboutPage];
         foreach (var page in pages)
             page.Visible = false;
         body.Controls.AddRange(pages);
@@ -59,20 +153,21 @@ internal sealed class SettingsPage : UserControl
         {
             for (int i = 0; i < pages.Length; i++)
                 pages[i].Visible = categories.SelectedIndex == i;
-            if (categories.SelectedIndex == 4)
+            if (categories.SelectedIndex == 1)
                 RefreshRecent();
         };
         categories.SelectedIndex = 0;
-        var columns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 140));
+
+        var columns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
+        columns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 168));
         columns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         columns.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        columns.Controls.Add(categories, 0, 0);
+        columns.Controls.Add(sidebarPanel, 0, 0);
         columns.Controls.Add(body, 1, 0);
 
-        var save = Theme.Button("保存", true);
+        var save = Theme.Button("保存设置", primary: true);
         var defaults = Theme.Button("恢复默认");
-        var folder = Theme.Button("打开设置目录");
+        var folder = Theme.Button("打开设置目录", subtle: true);
         preventSleep.CheckedChanged += (_, _) => screenOn.Enabled = preventSleep.Checked;
         stall.ValueChanged += (_, _) => UpdateWatchdog();
         defaults.Click += (_, _) => RestoreDefaults();
@@ -95,8 +190,11 @@ internal sealed class SettingsPage : UserControl
             PreventSleep = preventSleep.Checked, KeepScreenOn = screenOn.Checked,
             AutoArmTriggers = autoArm.Checked, ActionLog = actionLog.Checked,
         });
-        Controls.Add(Theme.Stack(new Padding(12), (columns, SizeType.Percent, 100),
-            (Theme.Row(defaults, folder, save), SizeType.AutoSize, 0)));
+        var actionsRow = Theme.Row(save, defaults, folder);
+        actionsRow.Margin = new Padding(0, 10, 0, 0);
+        Controls.Add(Theme.Stack(Padding.Empty,
+            (columns, SizeType.Percent, 100),
+            (actionsRow, SizeType.AutoSize, 0)));
         LoadValues(AppSettings.Current);
     }
 
@@ -135,7 +233,7 @@ internal sealed class SettingsPage : UserControl
         UpdateWatchdog();
     }
 
-    private void UpdateWatchdog() => watchdog.Text = $"持续无心跳 {(int)stall.Value + 5} 秒时，看门狗会释放引擎持有的输入。";
+    private void UpdateWatchdog() => watchdog.Text = $"持续无心跳 {(int)stall.Value + 5} 秒时，看门狗会自动释放引擎持有的输入。";
     internal void RefreshRecent() => recent.Text = string.Join(Environment.NewLine, RunLog.RecentLines.Reverse());
     internal void SetAbout(string dataDirectory, string quickHotkey)
     {
@@ -151,6 +249,6 @@ internal sealed class SettingsPage : UserControl
     private static TextBox ReadOnlyText(string label) => new()
     {
         Multiline = true, ReadOnly = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical,
-        Font = new Font("Consolas", 9F), AccessibleName = label,
+        BackColor = Theme.SurfaceSubtle, Font = Theme.MonoFont(9.5f), AccessibleName = label,
     };
 }

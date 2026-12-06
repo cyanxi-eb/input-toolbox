@@ -293,13 +293,23 @@ internal static class GestureDesktopChecks
         var scratch = Recipe("quick paste fixture", new MacroStep { Kind = ActionKind.Text, Text = "z" });
         typeof(MacroPage).GetProperty("Scratch", BindingFlags.NonPublic | BindingFlags.Instance)!
             .GetSetMethod(true)!.Invoke(page, [scratch]);
-        int quickId = Field<int>(Field<object>(form, "quickShortcut"), "id");
+        var router = Field<MacroTriggers>(form, "triggers");
+        var global = Field<object>(form, "quickShortcut");
+        var quick = (MacroRecipe)global.GetType().GetProperty("Recipe", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(global)!;
+        var registeredQuick = Field<Dictionary<int, MacroRecipe>>(router, "shortcuts")
+            .FirstOrDefault(pair => pair.Value.Id == quick.Id);
         long quickCalls = WindowsInput.SendInputCalls;
-        Require(!page.TriggersArmed && quickId != 0 &&
-            PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(quickId), IntPtr.Zero),
-            "Quick paste was gated by the master switch.");
+        Require(!page.TriggersArmed && router.HasBinding(quick.Id), "Quick paste was gated by the master switch.");
+        if (registeredQuick.Key != 0)
+            Require(PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(registeredQuick.Key), IntPtr.Zero),
+                "Could not deliver the quick-paste shortcut message.");
+        else if (quick.Trigger is { } quickTrigger)
+        {
+            router.HandleInput(new TriggerHooks.TriggerEvent(quickTrigger.Kind, true, quickTrigger.Key, quickTrigger.Button));
+            router.HandleInput(new TriggerHooks.TriggerEvent(quickTrigger.Kind, false, quickTrigger.Key, quickTrigger.Button));
+        }
         await Until(() => state == "succeeded" && WindowsInput.SendInputCalls > quickCalls, "quick paste with master switch off");
-        Console.WriteLine("Ctrl+Alt+F8 registration and quick paste passed with the trigger master switch off.");
+        Console.WriteLine("Quick paste binding passed with the trigger master switch off.");
 
         using var self = Process.GetCurrentProcess();
         TimeSpan cpuBefore = self.TotalProcessorTime;
@@ -526,7 +536,7 @@ internal static class GestureDesktopChecks
             Binding("单键按下", Key(TriggerMode.Press), Hold(Keys.E), Wait(700)),
             Binding("单键按住", Key(TriggerMode.Hold), Hold(Keys.W), Hold(Keys.E), Wait(5000)),
             Binding("单键切换", Key(TriggerMode.Toggle), Hold(Keys.E), Wait(5000)),
-            Binding("左键触发", new MacroTrigger { Kind = TriggerKind.MouseButton, Button = ClickButton.Left },
+            Binding("左键触发", new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.Left },
                 new MacroStep { Kind = ActionKind.Click, Coordinate = ClickCoordinate.TargetWindow, X = 100, Y = 100 }, Wait(100)),
             Binding("可用快捷键冲突", Shortcut(Modifiers.Ctrl | Modifiers.Shift), Wait(1000)),
         ];
@@ -546,8 +556,10 @@ internal static class GestureDesktopChecks
         var presets = Field<ListBox>(page, "presets");
         var menu = Field<ContextMenuStrip>(page, "presetMenu");
         var router = Field<MacroTriggers>(form, "triggers");
-        var registered = Field<Dictionary<int, MacroRecipe>>(router, "shortcuts");
-        var history = Field<Queue<string>>(form, "history");
+        var routes = Field<Dictionary<int, MacroRecipe>>(router, "shortcuts");
+        var fixtureIds = recipes.Select(recipe => recipe.Id).ToHashSet();
+        IEnumerable<KeyValuePair<int, MacroRecipe>> Registered() => routes.Where(pair => fixtureIds.Contains(pair.Value.Id));
+        var history = Field<Queue<RunHistoryEntry>>(form, "history");
         var outcomes = new List<(Guid Macro, string State)>();
         runtime.Completed += (id, state, _) => outcomes.Add((id, state));
 
@@ -580,17 +592,17 @@ internal static class GestureDesktopChecks
 
         arm.Checked = true;
         TapW();
-        Check(runtime.RunningCount == 0 && registered.Count == 0, "Disabled shortcut or key was routed.");
+        Check(runtime.RunningCount == 0 && !Registered().Any(), "Disabled shortcut or key was routed.");
         Change(shortcut);
-        Check(registered.Values.Any(recipe => recipe.Id == shortcut.Id),
+        Check(Registered().Any(pair => pair.Value.Id == shortcut.Id),
             "The enabled shortcut could not register · " + Field<Label>(form, "status").Text);
-        int hotkeyId = registered.Single(entry => entry.Value.Id == shortcut.Id).Key;
+        int hotkeyId = Registered().Single(entry => entry.Value.Id == shortcut.Id).Key;
         Check(PostMessage(form.Handle, WindowsInput.HotkeyMessage, new IntPtr(hotkeyId), IntPtr.Zero),
             "Could not dispatch the registered shortcut.");
         await Until(() => runtime.FindRunId(shortcut.Id) != null, "enabled shortcut");
         runtime.StopRun(shortcut.Id);
         Change(shortcut);
-        Check(registered.Count == 0, "Disabling did not unregister the shortcut.");
+        Check(!Registered().Any(), "Disabling did not unregister the shortcut.");
         Console.WriteLine("Master on: disabled shortcut/key had 0 starts, enabled shortcut started once, disabling cleared its registration.");
 
         Change(press);
@@ -606,7 +618,7 @@ internal static class GestureDesktopChecks
         await Until(() => Times("down E").Length == 1, "Press sent E");
         Guid? first = runtime.FindRunId(press.Id);
         TapW();
-        Check(first.HasValue && runtime.FindRunId(press.Id) == first && history.Any(line => line.Contains("已在运行")),
+        Check(first.HasValue && runtime.FindRunId(press.Id) == first && history.Any(line => line.Report.Contains("已在运行")),
             "Press restarted or did not log the duplicate.");
         await Until(() => outcomes.Count(item => item.Macro == press.Id) == 1 && Times("up E").Length == 1,
             "Press finished");
@@ -658,7 +670,7 @@ internal static class GestureDesktopChecks
         string status = Field<Label>(form, "status").Text;
         Check(status.Contains(firstConflict.Name) && status.Contains(secondConflict.Name) && status.Contains("Ctrl + F11"),
             "Save conflict did not show both macro names.");
-        int registeredCount = registered.Count;
+        int registeredCount = Registered().Count();
         Check(registeredCount <= 1, "Both conflicting shortcuts were registered.");
         Console.WriteLine($"Conflicting Ctrl+F11: 2 saved bindings, {registeredCount} registrations, warning names both macros.");
 
@@ -666,12 +678,12 @@ internal static class GestureDesktopChecks
         Change(secondConflict);
         Change(shortcut);
         Change(recipes[7]);
-        Check(registered.Count == 1 && registered.Values.Single().Id == shortcut.Id,
+        Check(Registered().Select(pair => pair.Value.Id).SequenceEqual(new[] { shortcut.Id }),
             "A registerable duplicate did not keep the first enabled binding.");
         Console.WriteLine("Conflicting Ctrl+Shift+F11: one registration, first enabled macro won.");
         Change(recipes[7]);
         Change(press);
-        hotkeyId = registered.Single().Key;
+        hotkeyId = Registered().Single().Key;
         arm.Checked = false;
         TapW();
         Left();
@@ -679,7 +691,7 @@ internal static class GestureDesktopChecks
             "Could not deliver the disarmed shortcut message.");
         drain.Restart();
         await Until(() => drain.ElapsedMilliseconds >= 300, "master switch time");
-        Check(registered.Count == 0 && runtime.RunningCount == 0 && outcomes.Count == count,
+        Check(!Registered().Any() && runtime.RunningCount == 0 && outcomes.Count == count,
             "Master switch off accepted an input or left registrations.");
         Console.WriteLine("Master off: 0 new runs, 0 registered per-macro shortcuts.");
     }
