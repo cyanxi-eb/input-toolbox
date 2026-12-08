@@ -8,12 +8,7 @@ namespace KeyboardTyper;
 
 internal sealed class MacroSequence : UserControl
 {
-    private static readonly Color[] Accents =
-    [
-        Color.FromArgb(53, 93, 175), Color.FromArgb(53, 93, 175), Color.FromArgb(16, 113, 105),
-        Color.FromArgb(143, 91, 27), Color.FromArgb(34, 100, 127), Color.FromArgb(113, 73, 162),
-        Color.FromArgb(113, 73, 162), Color.FromArgb(113, 73, 162),
-    ];
+    private static Color[] Accents => Theme.Current.ActionAccents;
     private const TextFormatFlags TextStyle = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine |
         TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter;
 
@@ -143,8 +138,8 @@ internal sealed class MacroSequence : UserControl
                 var step = steps[i];
                 var accent = step.Kind switch
                 {
-                    ActionKind.KeyDown => Color.FromArgb(15, 118, 110),
-                    ActionKind.KeyUp => Color.FromArgb(113, 73, 162),
+                    ActionKind.KeyDown => Theme.Current.KeyDownAccent,
+                    ActionKind.KeyUp => Theme.Current.KeyUpAccent,
                     ActionKind.Parallel => Theme.Muted,
                     _ when step.IsPointer => Accents[(int)ActionKind.Click],
                     _ => Accents[(int)step.Kind],
@@ -170,7 +165,7 @@ internal sealed class MacroSequence : UserControl
                 if (i < loopDepths.Length && loopDepths[i] > 0)
                 {
                     string loopBadge = loopDepths[i] == 1 ? "↻" : $"↻{loopDepths[i]}";
-                    TextRenderer.DrawText(graphics, loopBadge, caption, title, Color.FromArgb(124, 58, 237),
+                    TextRenderer.DrawText(graphics, loopBadge, caption, title, Theme.Current.LoopBadge,
                         TextStyle | TextFormatFlags.Right);
                 }
                 var description = new Rectangle(bounds.Left + Px(12), bounds.Top + Px(30), bounds.Width - Px(24), Px(27));
@@ -182,7 +177,7 @@ internal sealed class MacroSequence : UserControl
                     value = new Hotkey(step.Modifiers, step.Key).ToString();
                     description.Width = Math.Min(description.Width, TextRenderer.MeasureText(graphics, value, keyFont,
                         new Size(int.MaxValue, int.MaxValue), TextStyle).Width + Px(16));
-                    using var keyFill = new SolidBrush(Color.FromArgb(24, accent));
+                    using var keyFill = new SolidBrush(Color.FromArgb(Theme.IsDark ? 40 : 24, accent));
                     using var keyShape = Rounded(description);
                     graphics.FillPath(keyFill, keyShape);
                     description.Inflate(-Px(6), 0);
@@ -226,12 +221,12 @@ internal sealed class MacroSequence : UserControl
         bool isHovered = index == hovered && !isSelected;
         bool inLoop = index < loopDepths.Length && loopDepths[index] > 0;
         Color cardBack = isSelected ? Theme.AccentLight
-            : isHovered ? Color.FromArgb(248, 250, 255)
-            : inLoop ? Color.FromArgb(251, 249, 255)
-            : Color.White;
+            : isHovered ? Theme.Current.CardHover
+            : inLoop ? Theme.Current.CardLoop
+            : Theme.Surface;
         Color borderColor = isSelected ? Theme.Accent
             : index == playing ? Theme.Success
-            : isHovered ? Color.FromArgb(147, 182, 245)
+            : isHovered ? Theme.Current.CardHoverBorder
             : Theme.Border;
         using var path = Rounded(bounds);
         using var fill = new SolidBrush(cardBack);

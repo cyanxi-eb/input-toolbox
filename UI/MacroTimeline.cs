@@ -17,16 +17,8 @@ internal sealed class MacroTimeline : UserControl
     private const int MaxAxisPixels = int.MaxValue / 4;
     private const double BasePixelsPerMs = 0.25;
     private static readonly string[] LaneNames = ["键盘", "鼠标", "应用", "AI", "控制"];
-    private static readonly Color[] TrackColors =
-    [
-        Color.FromArgb(226, 238, 255), Color.FromArgb(221, 245, 240), Color.FromArgb(252, 236, 214),
-        Color.FromArgb(240, 232, 254), Color.FromArgb(232, 237, 246),
-    ];
-    private static readonly Color[] TrackAccents =
-    [
-        Color.FromArgb(37, 99, 235), Color.FromArgb(15, 118, 110), Color.FromArgb(180, 83, 9),
-        Color.FromArgb(124, 58, 237), Color.FromArgb(71, 85, 105),
-    ];
+    private static Color[] TrackColors => Theme.Current.TrackFills;
+    private static Color[] TrackAccents => Theme.Current.TrackAccents;
     private static readonly long[] TickSteps = [100, 200, 250, 500, 1000, 2000, 5000, 10000, 20000,
         30000, 60000, 120000, 300000, 600000, 1800000];
 
@@ -274,17 +266,17 @@ internal sealed class MacroTimeline : UserControl
         g.SmoothingMode = SmoothingMode.AntiAlias;
         using var lines = new Pen(Theme.Border);
         using var marker = new Pen(Theme.Accent, 2);
-        using var hoverPen = new Pen(Color.FromArgb(147, 182, 245), 1.5f);
+        using var hoverPen = new Pen(Theme.Current.CardHoverBorder, 1.5f);
         using var active = new Pen(Theme.Success, 2);
         using var labelFont = new Font(Font.FontFamily, Math.Max(8f, Font.SizeInPoints - 0.8f), FontStyle.Bold);
         using var bold = new Font(Font, FontStyle.Bold);
         using var compactNumber = new Font(Font.FontFamily, 9, FontStyle.Bold, GraphicsUnit.Pixel);
-        using var grip = new Pen(Color.FromArgb(90, 0, 0, 0));
+        using var grip = new Pen(Theme.IsDark ? Color.FromArgb(110, 255, 255, 255) : Color.FromArgb(90, 0, 0, 0));
         TextRenderer.DrawText(g, "时间 →", Font, new Point(12, 6), Theme.Muted);
         for (int i = 0; i < LaneNames.Length; i++)
         {
             int top = Header + i * Lane;
-            using var fill = new SolidBrush(i % 2 == 0 ? Color.White : Theme.Background);
+            using var fill = new SolidBrush(i % 2 == 0 ? Theme.Current.TimelineStripe : Theme.Background);
             g.FillRectangle(fill, 0, top, Width, Lane);
             using var accentDot = new SolidBrush(TrackAccents[i]);
             g.FillEllipse(accentDot, 12, top + Lane / 2 - 4, 8, 8);
@@ -308,7 +300,7 @@ internal sealed class MacroTimeline : UserControl
             var step = steps[i];
             int track = Track(step.Kind);
             using var path = Theme.RoundedRect(bounds, 4);
-            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Color.FromArgb(228, 232, 240) : TrackColors[track]);
+            using var fill = new SolidBrush(step.Kind == ActionKind.Parallel ? Theme.Current.ParallelFill : TrackColors[track]);
             g.FillPath(fill, path);
             using var stripe = new SolidBrush(step.Kind == ActionKind.Parallel ? Theme.Muted : TrackAccents[track]);
             g.FillRectangle(stripe, bounds.Left + 1, bounds.Top + 2, 3, Math.Max(2, bounds.Height - 4));

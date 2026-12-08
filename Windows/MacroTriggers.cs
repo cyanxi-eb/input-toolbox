@@ -26,20 +26,25 @@ internal sealed class MacroTriggers : IDisposable
     private readonly object gate = new();
     private sealed class Bindings
     {
-        internal readonly Dictionary<Keys, MacroRecipe> Keys = new();
-        internal readonly Dictionary<TriggerButton, MacroRecipe> Buttons = new();
+        internal readonly Dictionary<(Keys Key, bool GShift), MacroRecipe> Keys = new();
+        internal readonly Dictionary<(TriggerButton Button, bool GShift), MacroRecipe> Buttons = new();
         internal readonly Dictionary<(Modifiers, Keys), MacroRecipe> Shortcuts = new();
+        internal MacroTrigger? GShiftTrigger;
+        internal TriggerBinding? GShiftBinding;
     }
     private volatile Bindings bindings = new();
-    private readonly HashSet<Keys> downKeys = [];
-    private readonly HashSet<TriggerButton> downButtons = [];
+    private readonly Dictionary<Keys, MacroRecipe> downKeys = new();
+    private readonly Dictionary<TriggerButton, MacroRecipe> downButtons = new();
     private readonly Dictionary<Guid, Guid> heldRuns = new();
     private G502ButtonSession? g502;
     private string? g502Error;
     private long lastDeviceScopeCheck;
     private volatile bool armed;
+    private volatile bool gShiftActive;
     internal bool HooksFailed { get; private set; }
+    internal bool IsGShiftActive => gShiftActive;
     internal event Action<string>? DeviceWarning;
+    internal event Action<bool>? GShiftChanged;
 
     internal MacroTriggers(IntPtr owner, Func<bool> canRun, Action<MacroRecipe, Keys> run, Action<string> record,
         Func<Guid, Guid?>? currentRun = null, Func<Guid, Guid, bool>? stopRun = null,
@@ -87,18 +92,32 @@ internal sealed class MacroTriggers : IDisposable
     private long lastPulse;
     private DateTime lastWall;
     private int nextId = 100;
+
     internal bool IsBound(TriggerHooks.TriggerEvent input)
     {
-        return FindBinding(input) is not null;
+        return IsGShiftInput(input) || FindBinding(input) is not null;
+    }
+
+    private bool IsGShiftInput(TriggerHooks.TriggerEvent input)
+    {
+        if (bindings.GShiftBinding is not TriggerBinding shift)
+            return false;
+        return input.Kind switch
+        {
+            TriggerKind.Key => shift.Kind == TriggerKind.Key && shift.Key == MacroKeys.Normalize(input.Key),
+            TriggerKind.MouseButton => shift.Kind == TriggerKind.MouseButton && shift.Button == input.Button,
+            _ => false,
+        };
     }
 
     private MacroRecipe? FindBinding(TriggerHooks.TriggerEvent input)
     {
         var snapshot = bindings;
+        bool shift = gShiftActive;
         return input.Kind switch
         {
-            TriggerKind.Key when snapshot.Keys.TryGetValue(MacroKeys.Normalize(input.Key), out var key) => key,
-            TriggerKind.MouseButton when snapshot.Buttons.TryGetValue(input.Button, out var mouse) => mouse,
+            TriggerKind.Key when snapshot.Keys.TryGetValue((MacroKeys.Normalize(input.Key), shift), out var key) => key,
+            TriggerKind.MouseButton when snapshot.Buttons.TryGetValue((input.Button, shift), out var mouse) => mouse,
             TriggerKind.Shortcut when snapshot.Shortcuts.TryGetValue((input.Modifiers, input.Key), out var combo) => combo,
             _ => null,
         };
@@ -106,11 +125,15 @@ internal sealed class MacroTriggers : IDisposable
 
     private bool CanIntercept(TriggerHooks.TriggerEvent input, Point? point)
     {
-        if (!canRun() || FindBinding(input)?.Trigger is not { } trigger)
+        if (!canRun())
             return false;
         uint toolbox = WindowsInput.GetCurrentProcessId();
         var foreground = WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow());
         if (foreground.Process == toolbox || (point is { } position && WindowsInput.TargetFromPoint(position).Process == toolbox))
+            return false;
+        if (IsGShiftInput(input))
+            return true;
+        if (FindBinding(input)?.Trigger is not { } trigger)
             return false;
         return MatchesTarget(trigger);
     }
@@ -125,30 +148,39 @@ internal sealed class MacroTriggers : IDisposable
         int mask = 0;
         if (armed && canRun() && WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow()).Process != WindowsInput.GetCurrentProcessId())
         {
-            foreach (var item in bindings.Buttons)
-                if (TriggerInput.IsG502(item.Key) && MatchesTarget(item.Value.Trigger!))
-                    mask |= 1 << TriggerInput.G502Slot(item.Key);
+            var snapshot = bindings;
+            if (snapshot.GShiftTrigger is { Kind: TriggerKind.MouseButton } shift && TriggerInput.IsG502(shift.Button))
+                mask |= 1 << TriggerInput.G502Slot(shift.Button);
+            foreach (var item in snapshot.Buttons)
+                if (TriggerInput.IsG502(item.Key.Button) && MatchesTarget(item.Value.Trigger!))
+                    mask |= 1 << TriggerInput.G502Slot(item.Key.Button);
         }
         device.Mask = mask;
     }
 
-    internal int Configure(IEnumerable<MacroRecipe> recipes, bool enabled)
+    internal int Configure(IEnumerable<MacroRecipe> recipes, bool enabled, MacroTrigger? gShiftTrigger = null)
     {
         lock (gate)
-            return ConfigureCore(recipes, enabled);
+            return ConfigureCore(recipes, enabled, gShiftTrigger);
     }
 
     internal bool HasBinding(Guid recipeId) => shortcuts.Values.Any(recipe => recipe.Id == recipeId) ||
         (!HooksFailed && bindings.Keys.Values.Any(recipe => recipe.Id == recipeId)) ||
-        bindings.Buttons.Any(entry => entry.Value.Id == recipeId && (!HooksFailed || TriggerInput.IsG502(entry.Key)));
+        bindings.Buttons.Any(entry => entry.Value.Id == recipeId && (!HooksFailed || TriggerInput.IsG502(entry.Key.Button)));
 
-    private int ConfigureCore(IEnumerable<MacroRecipe> recipes, bool enabled)
+    private int ConfigureCore(IEnumerable<MacroRecipe> recipes, bool enabled, MacroTrigger? gShiftTrigger)
     {
         Reset();
         if (!enabled)
             return 0;
 
         var snapshot = new Bindings();
+        if (gShiftTrigger is not null && gShiftTrigger.IsValidGShiftKey())
+        {
+            snapshot.GShiftTrigger = gShiftTrigger;
+            snapshot.GShiftBinding = TriggerBinding.From(gShiftTrigger);
+        }
+
         int failures = 0;
         lastPulse = clock.ElapsedMilliseconds;
         lastWall = DateTime.Now;
@@ -173,11 +205,23 @@ internal sealed class MacroTriggers : IDisposable
             }
             else if (trigger.Kind == TriggerKind.Key)
             {
-                AddBinding(snapshot.Keys, MacroKeys.Normalize(trigger.Key), recipe, $"键 {Hotkey.KeyName(trigger.Key)}");
+                if (snapshot.GShiftBinding is TriggerBinding shift && shift.Matches(TriggerBinding.From(trigger)))
+                {
+                    record($"「{recipe.Name}」的触发键与 G-Shift 切换键冲突，已跳过。");
+                    continue;
+                }
+                string layer = trigger.GShift ? "G-Shift 层键 " : "键 ";
+                AddBinding(snapshot.Keys, (MacroKeys.Normalize(trigger.Key), trigger.GShift), recipe, $"{layer}{Hotkey.KeyName(trigger.Key)}");
             }
             else if (trigger.Kind == TriggerKind.MouseButton)
             {
-                AddBinding(snapshot.Buttons, trigger.Button, recipe, TriggerInput.NameOf(trigger.Button));
+                if (snapshot.GShiftBinding is TriggerBinding shift && shift.Matches(TriggerBinding.From(trigger)))
+                {
+                    record($"「{recipe.Name}」的触发键与 G-Shift 切换键冲突，已跳过。");
+                    continue;
+                }
+                string layer = trigger.GShift ? "G-Shift 层 " : "";
+                AddBinding(snapshot.Buttons, (trigger.Button, trigger.GShift), recipe, $"{layer}{TriggerInput.NameOf(trigger.Button)}");
             }
             else
             {
@@ -186,9 +230,12 @@ internal sealed class MacroTriggers : IDisposable
         }
         bindings = snapshot;
         armed = true;
-        bool hasG502 = false, hasStandard = snapshot.Keys.Count != 0;
-        foreach (var button in snapshot.Buttons.Keys)
-            if (TriggerInput.IsG502(button))
+        bool hasG502 = snapshot.GShiftTrigger is { Kind: TriggerKind.MouseButton } gs && TriggerInput.IsG502(gs.Button);
+        bool hasStandard = snapshot.Keys.Count != 0 ||
+            (snapshot.GShiftTrigger is { Kind: TriggerKind.Key }) ||
+            (snapshot.GShiftTrigger is { Kind: TriggerKind.MouseButton } gsMouse && !TriggerInput.IsG502(gsMouse.Button));
+        foreach (var entry in snapshot.Buttons.Keys)
+            if (TriggerInput.IsG502(entry.Button))
                 hasG502 = true;
             else
                 hasStandard = true;
@@ -238,41 +285,81 @@ internal sealed class MacroTriggers : IDisposable
         bool device = input.Kind == TriggerKind.MouseButton && TriggerInput.IsG502(input.Button);
         if (!armed || (HooksFailed && !device))
             return;
-        if (FindBinding(input) is not { } macro)
+
+        if (IsGShiftInput(input))
+        {
+            if (input.Down)
+            {
+                if (input.Modified)
+                    return;
+                if (device && installHooks && WindowsInput.TargetFromWindow(WindowsInput.GetForegroundWindow()).Process == WindowsInput.GetCurrentProcessId())
+                    return;
+                if (!gShiftActive)
+                {
+                    gShiftActive = true;
+                    GShiftChanged?.Invoke(true);
+                }
+            }
+            else if (gShiftActive)
+            {
+                gShiftActive = false;
+                GShiftChanged?.Invoke(false);
+            }
             return;
+        }
+
         if (input.Kind == TriggerKind.Shortcut)
         {
-            if (canRun() && input.Down)
-                run(macro, input.Key);
+            if (FindBinding(input) is { } shortcutMacro && canRun() && input.Down)
+                run(shortcutMacro, input.Key);
             return;
-        }
-        if (input.IsPulse)
-        {
-            if (!input.Down)
-                return;
-        }
-        else if (input.Kind == TriggerKind.Key)
-        {
-            var key = MacroKeys.Normalize(input.Key);
-            if (!(input.Down ? downKeys.Add(key) : downKeys.Remove(key)))
-                return;
-        }
-        else
-        {
-            if (!(input.Down ? downButtons.Add(input.Button) : downButtons.Remove(input.Button)))
-                return;
         }
 
         if (!input.Down)
         {
-            // Release the captured run even if focus has moved since the original press.
-            if (heldRuns.TryGetValue(macro.Id, out Guid held))
+            MacroRecipe? releasedMacro = null;
+            if (input.Kind == TriggerKind.Key)
             {
-                heldRuns.Remove(macro.Id);
-                stopRun(macro.Id, held);
+                var key = MacroKeys.Normalize(input.Key);
+                if (!downKeys.TryGetValue(key, out releasedMacro))
+                    return;
+                downKeys.Remove(key);
+            }
+            else if (input.Kind == TriggerKind.MouseButton)
+            {
+                if (!downButtons.TryGetValue(input.Button, out releasedMacro))
+                    return;
+                downButtons.Remove(input.Button);
+            }
+            // Release the captured run even if G-Shift or window focus changed since the original press.
+            if (releasedMacro is not null && heldRuns.TryGetValue(releasedMacro.Id, out Guid held))
+            {
+                heldRuns.Remove(releasedMacro.Id);
+                stopRun(releasedMacro.Id, held);
             }
             return;
         }
+
+        if (FindBinding(input) is not { } macro)
+            return;
+
+        if (!input.IsPulse)
+        {
+            if (input.Kind == TriggerKind.Key)
+            {
+                var key = MacroKeys.Normalize(input.Key);
+                if (downKeys.ContainsKey(key))
+                    return;
+                downKeys[key] = macro;
+            }
+            else
+            {
+                if (downButtons.ContainsKey(input.Button))
+                    return;
+                downButtons[input.Button] = macro;
+            }
+        }
+
         if (input.Modified)
             return;
 
@@ -377,11 +464,21 @@ internal sealed class MacroTriggers : IDisposable
         heldRuns.Clear();
         downKeys.Clear();
         downButtons.Clear();
+        if (gShiftActive)
+        {
+            gShiftActive = false;
+            GShiftChanged?.Invoke(false);
+        }
     }
 
     private void Reset()
     {
         armed = false;
+        if (gShiftActive)
+        {
+            gShiftActive = false;
+            GShiftChanged?.Invoke(false);
+        }
         timer.Stop();
         hooks.Clear();
         HooksFailed = false;

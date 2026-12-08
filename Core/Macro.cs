@@ -338,11 +338,12 @@ internal sealed class MacroTrigger
     [DataMember] internal string? TargetExe { get; set; }
     [DataMember(EmitDefaultValue = false)] internal TriggerButton Button { get; set; }
     [DataMember(EmitDefaultValue = false)] internal TriggerMode Mode { get; set; }
+    [DataMember(EmitDefaultValue = false)] internal bool GShift { get; set; }
 
     internal bool IsInputBinding => Kind is TriggerKind.Key or TriggerKind.MouseButton;
     internal bool UsesBinding => IsInputBinding || Kind == TriggerKind.Shortcut;
 
-    internal bool IsValid() => Kind switch
+    internal bool IsValid() => (!GShift || IsInputBinding) && Kind switch
     {
         TriggerKind.Manual => true,
         TriggerKind.Shortcut => Modifiers != 0 && ((uint)Modifiers & ~0xFu) == 0 &&
@@ -355,20 +356,35 @@ internal sealed class MacroTrigger
         _ => false,
     };
 
+    internal bool IsValidGShiftKey() => IsInputBinding && !GShift && !TriggerInput.IsPulse(Kind, Key, Button) && IsValid();
+
     private bool ValidRawTrigger() => Modifiers == 0 && Enum.IsDefined(typeof(TriggerMode), Mode) &&
         (!TriggerInput.IsPulse(Kind, Key, Button) || Mode == TriggerMode.Press) &&
         (string.IsNullOrEmpty(TargetExe) || IsExeName(TargetExe));
 
-    internal static string? ValidateTriggers(IEnumerable<MacroRecipe> macros)
+    internal static string? ValidateTriggers(IEnumerable<MacroRecipe> macros, MacroTrigger? gShiftTrigger = null)
     {
-        foreach (var (first, duplicate) in TriggerConflicts(macros))
+        var list = macros as IReadOnlyList<MacroRecipe> ?? macros.ToList();
+        if (gShiftTrigger is { IsInputBinding: true } shift)
+        {
+            var shiftBinding = TriggerBinding.From(shift);
+            foreach (var macro in list)
+            {
+                if (!macro.Enabled || macro.Trigger is not { IsInputBinding: true } trig)
+                    continue;
+                if (TriggerBinding.From(trig).Matches(shiftBinding))
+                    return $"「{macro.Name}」的触发键与 G-Shift 切换键（{shiftBinding}）冲突。";
+            }
+        }
+        foreach (var (first, duplicate) in TriggerConflicts(list))
         {
             var trigger = duplicate.Trigger!;
+            string layer = trigger.GShift ? "G-Shift 层 " : "";
             string name = trigger.Kind switch
             {
                 TriggerKind.Shortcut => $"快捷键 {new Hotkey(trigger.Modifiers, trigger.Key)}",
-                TriggerKind.Key => $"键 {Hotkey.KeyName(trigger.Key)}",
-                _ => TriggerInput.NameOf(trigger.Button),
+                TriggerKind.Key => $"{layer}键 {Hotkey.KeyName(trigger.Key)}",
+                _ => $"{layer}{TriggerInput.NameOf(trigger.Button)}",
             };
             return $"「{first.Name}」和「{duplicate.Name}」绑定了同一个{name}。";
         }
@@ -377,7 +393,7 @@ internal sealed class MacroTrigger
 
     internal static IEnumerable<(MacroRecipe First, MacroRecipe Duplicate)> TriggerConflicts(IEnumerable<MacroRecipe> macros)
     {
-        var seen = new Dictionary<(TriggerKind Kind, Modifiers Modifiers, int Code), MacroRecipe>();
+        var seen = new Dictionary<(TriggerKind Kind, Modifiers Modifiers, int Code, bool GShift), MacroRecipe>();
         foreach (var macro in macros)
         {
             if (!macro.Enabled || macro.Trigger is not { } trigger)
@@ -386,7 +402,8 @@ internal sealed class MacroTrigger
             if (kind is not (TriggerKind.Shortcut or TriggerKind.Key or TriggerKind.MouseButton))
                 continue;
             var binding = (kind, kind == TriggerKind.Shortcut ? trigger.Modifiers : 0,
-                kind == TriggerKind.MouseButton ? (int)trigger.Button : (int)MacroKeys.Normalize(trigger.Key));
+                kind == TriggerKind.MouseButton ? (int)trigger.Button : (int)MacroKeys.Normalize(trigger.Key),
+                trigger.IsInputBinding && trigger.GShift);
             if (!seen.TryGetValue(binding, out var first))
             {
                 seen.Add(binding, macro);
@@ -407,11 +424,13 @@ internal sealed class MacroScheme
     [DataMember] internal Guid Id { get; set; } = Guid.NewGuid();
     [DataMember] internal string Name { get; set; } = "默认方案";
     [DataMember] internal List<MacroRecipe> Macros { get; set; } = [];
+    [DataMember(EmitDefaultValue = false)] internal MacroTrigger? GShiftTrigger { get; set; }
     public override string ToString() => Name;
 
     internal bool IsValid() => Id != Guid.Empty && !string.IsNullOrWhiteSpace(Name) && Name.Length <= 100 &&
         Macros is { Count: <= 1000 } && Macros.All(macro => macro is not null && macro.Validate() is null) &&
-        Macros.Select(macro => macro.Id).Distinct().Count() == Macros.Count;
+        Macros.Select(macro => macro.Id).Distinct().Count() == Macros.Count &&
+        (GShiftTrigger is null || GShiftTrigger.IsValidGShiftKey());
 }
 
 [DataContract]

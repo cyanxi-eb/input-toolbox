@@ -310,7 +310,7 @@ internal sealed class ParallelGroupDialog : Form
 
     private void ShowError(string message)
     {
-        hint.ForeColor = Color.Firebrick;
+        hint.ForeColor = Theme.Danger;
         hint.Text = message;
     }
 

@@ -14,20 +14,22 @@ internal sealed class G502Hid : IDisposable
     private const int ReplyTimeout = 400;
     private const byte LongReport = 0x11, DirectDevice = 0xFF;
     private readonly FileStream reader, writer;
+    private readonly byte deviceIndex;
     private readonly byte[] readBuffer = new byte[ReportSize];
     private Task<int>? pendingRead;
     private byte requestId, spy, profiles;
 
-    private G502Hid(FileStream reader, FileStream writer) => (this.reader, this.writer) = (reader, writer);
+    private G502Hid(FileStream reader, FileStream writer, byte deviceIndex = DirectDevice) =>
+        (this.reader, this.writer, this.deviceIndex) = (reader, writer, deviceIndex);
 
     internal static G502Hid Open()
     {
-        string path = FindDevice();
+        var (path, devIdx) = FindDevice();
         var reader = OpenStream(path, FileAccess.Read);
         try
         {
             var writer = OpenStream(path, FileAccess.Write);
-            return new G502Hid(reader, writer);
+            return new G502Hid(reader, writer, devIdx);
         }
         catch
         {
@@ -84,7 +86,7 @@ internal sealed class G502Hid : IDisposable
 
     internal int? ReadMask(int timeout)
     {
-        if (Read(timeout) is { } report && report[0] == LongReport && report[1] == DirectDevice &&
+        if (Read(timeout) is { } report && report[0] == LongReport && report[1] == deviceIndex &&
             report[2] == spy && report[3] == 0)
             return (report[4] << 8 | report[5]) & TriggerInput.G502Mask;
         return null;
@@ -95,7 +97,7 @@ internal sealed class G502Hid : IDisposable
         byte tag = (byte)((function << 4) | (requestId++ % 15 + 1));
         var request = new byte[ReportSize];
         request[0] = LongReport;
-        request[1] = DirectDevice;
+        request[1] = deviceIndex;
         request[2] = feature;
         request[3] = tag;
         parameters.CopyTo(request, 4);
@@ -105,7 +107,7 @@ internal sealed class G502Hid : IDisposable
         int remaining;
         while ((remaining = ReplyTimeout - (int)clock.ElapsedMilliseconds) > 0 && Read(remaining) is { } reply)
         {
-            if (reply[0] != LongReport || reply[1] != DirectDevice)
+            if (reply[0] != LongReport || reply[1] != deviceIndex)
                 continue;
             if (reply[2] == feature && reply[3] == tag)
                 return reply;
@@ -143,7 +145,7 @@ internal sealed class G502Hid : IDisposable
         return false;
     }
 
-    private static string FindDevice()
+    private static (string Path, byte DeviceIndex) FindDevice()
     {
         var hid = new Guid("4d1e55b2-f16f-11cf-88cb-001111000030");
         const uint PresentAndDeviceInterface = 0x12;
@@ -177,7 +179,11 @@ internal sealed class G502Hid : IDisposable
             }
         }
         finally { SetupDiDestroyDeviceInfoList(set); }
-        return found ?? throw new IOException("未找到支持直连的有线 G502 HERO（046D:C08B）。");
+        if (found is not null)
+            return (found, DirectDevice);
+        if (LogitechHid.FindSpyDevice() is { } generic)
+            return generic;
+        throw new IOException("未找到支持 HID++ 0x8110 按键直连的罗技鼠标（如 G502 HERO / LIGHTSPEED）。");
     }
 
     public void Dispose()

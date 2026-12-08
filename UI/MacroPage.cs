@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -34,6 +35,7 @@ internal sealed class MacroPage : UserControl
     private readonly CheckBox favorite = new() { Text = "收藏", AutoSize = true, AccessibleName = "收藏宏", Margin = new Padding(6, 7, 8, 0) };
     private readonly MacroSequence sequence = new();
     private readonly MacroTimeline timeline = new();
+    private readonly MacroSlotBoard slotBoard = new() { Visible = false };
     private readonly ListView stepsView = new()
     {
         Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false,
@@ -46,6 +48,8 @@ internal sealed class MacroPage : UserControl
     private readonly Button preflight = Theme.Button("预检", subtle: true);
     private readonly Button stop = Theme.Button("全部停止", danger: true);
     private readonly Button save = Theme.Button("保存");
+    private readonly Button revert = Theme.Button("↺ 还原", subtle: true);
+    private readonly Button record = Theme.Button("⏺ 录制", subtle: true);
     private readonly Button edit = Theme.Button("编辑");
     private readonly Button copy = Theme.Button("复制");
     private readonly Button remove = Theme.Button("移除", danger: true);
@@ -54,6 +58,23 @@ internal sealed class MacroPage : UserControl
     private readonly Button undo = Theme.Button("↶ 撤销", subtle: true);
     private readonly Button redo = Theme.Button("↷ 重做", subtle: true);
     private readonly Button triggerSummary = Theme.Button("触发：手动 · ms ▾", subtle: true);
+    private readonly Panel noticeBanner = new() { Dock = DockStyle.Fill, Visible = false, Margin = new Padding(0, 6, 0, 0), Padding = new Padding(10, 4, 10, 4) };
+    private readonly Label noticeText = Theme.Label("", 8.8f);
+    private readonly Button noticeAction = Theme.Button("", subtle: true);
+    private Action? noticeHandler;
+    private readonly Panel recordBar = new() { Dock = DockStyle.Fill, Visible = false, BackColor = Theme.DangerLight, Margin = new Padding(0, 6, 0, 0), Padding = new Padding(10, 4, 10, 4) };
+    private readonly Label recordStatus = Theme.Label("", 8.8f, bold: true);
+    private readonly CheckBox recordDelays = new() { Text = "真实延迟", Checked = true, AutoSize = true, Margin = new Padding(8, 5, 4, 0), Font = Theme.UiFont(8.5f), ForeColor = Theme.Text };
+    private readonly CheckBox recordMouse = new() { Text = "含鼠标", Checked = true, AutoSize = true, Margin = new Padding(4, 5, 8, 0), Font = Theme.UiFont(8.5f), ForeColor = Theme.Text };
+    private readonly Button stopRecord = Theme.Button("■ 停止并插入", primary: true);
+    private readonly Button cancelRecord = Theme.Button("取消", subtle: true);
+    private readonly Timer recordTimer = new() { Interval = 50 };
+    private readonly Stopwatch recordClock = new();
+    private TriggerHooks? recordHooks;
+    private MacroRecorder? activeRecorder;
+    private bool recording;
+    private bool armedBeforeRecord;
+    private readonly ContextMenuStrip triggerQuickMenu = new();
     private readonly ToolStripMenuItem delete = new("删除当前宏");
     private readonly Label state = Theme.Label("", 8.5f, bold: true);
     private readonly Label detail = Theme.Label("", 9f);
@@ -70,6 +91,7 @@ internal sealed class MacroPage : UserControl
     private readonly RadioButton sequenceView = ViewOption("序列");
     private readonly RadioButton timelineView = ViewOption("时间轴");
     private readonly RadioButton listView = ViewOption("列表");
+    private readonly RadioButton slotBoardView = ViewOption("键位板");
     private readonly CheckBox arm = new()
     {
         Text = "启用全部触发器", AutoSize = false, Dock = DockStyle.Fill,
@@ -127,13 +149,13 @@ internal sealed class MacroPage : UserControl
         schemeOptions.Margin = Padding.Empty;
         var create = Theme.Button("＋ 新建宏", subtle: true);
         create.ForeColor = Theme.Accent;
-        create.FlatAppearance.BorderColor = Color.FromArgb(186, 209, 250);
+        create.FlatAppearance.BorderColor = Theme.AccentBorder;
         var paste = Theme.Button("粘贴临时文字");
         var options = Theme.Button("更多 ▾", subtle: true);
         var add = Theme.Button("＋ 添加动作");
         add.Name = "addAction";
         add.ForeColor = Theme.Accent;
-        add.FlatAppearance.BorderColor = Color.FromArgb(172, 200, 248);
+        add.FlatAppearance.BorderColor = Theme.AccentBorder;
         add.BackColor = Theme.AccentLight;
         var applyInline = Theme.Button("应用");
         applyInline.MinimumSize = new Size(52, 26);
@@ -233,7 +255,7 @@ internal sealed class MacroPage : UserControl
         SyncZoomButtons();
 
         board.BorderStyle = BorderStyle.FixedSingle;
-        board.Controls.AddRange([sequence, timelinePane, stepsView]);
+        board.Controls.AddRange([sequence, timelinePane, stepsView, slotBoard]);
 
         stepsView.Columns.Add("顺序", 56);
         stepsView.Columns.Add("动作", 120);
@@ -316,7 +338,7 @@ internal sealed class MacroPage : UserControl
         armBanner.Controls.Add(arm);
         armBanner.Paint += (_, e) =>
         {
-            using var pen = new Pen(arm.Checked ? Color.FromArgb(116, 198, 188) : Theme.Border);
+            using var pen = new Pen(arm.Checked ? Theme.SuccessBorder : Theme.Border);
             e.Graphics.DrawRectangle(pen, 0, 0, armBanner.Width - 1, armBanner.Height - 1);
         };
         void StyleArmBanner()
@@ -388,11 +410,14 @@ internal sealed class MacroPage : UserControl
         };
         libraryColumn.Controls.Add(libraryInner);
 
-        // Editor Top Header: Row 1 (Name + State + Favorite + Primary Run/Save/Stop)
+        // Editor Top Header: Row 1 (Name + State + Favorite + Primary Revert/Save/Run/Stop)
         name.Margin = new Padding(0, 2, 4, 0);
         Theme.SetCueBanner(name, "输入宏名称...");
+        revert.MinimumSize = new Size(54, 30);
+        revert.Padding = new Padding(7, 1, 7, 1);
+        revert.Visible = false;
         stop.Margin = Padding.Empty;
-        var primaryActions = Theme.Row(state, favorite, save, play, stop);
+        var primaryActions = Theme.Row(state, favorite, revert, save, play, stop);
         primaryActions.Margin = Padding.Empty;
         var headerRow1 = new TableLayoutPanel
         {
@@ -403,13 +428,28 @@ internal sealed class MacroPage : UserControl
         headerRow1.Controls.Add(name, 0, 0);
         headerRow1.Controls.Add(primaryActions, 1, 0);
 
-        // Row 2: View Switcher + Add Action (left) | Trigger & Clock Pill + Preflight + More (right)
-        triggerSummary.MaximumSize = new Size(220, 30);
+        // Row 2: View Switcher + Add Action + Live Record (left) | Quick Trigger Pill + Preflight + More (right)
+        add.Padding = new Padding(7, 1, 7, 1);
+        add.Margin = new Padding(2, 0, 4, 0);
+        record.MinimumSize = new Size(54, 30);
+        record.Padding = new Padding(7, 1, 7, 1);
+        record.ForeColor = Theme.Danger;
+        record.FlatAppearance.BorderColor = Theme.DangerBorder;
+        record.Margin = Padding.Empty;
+        triggerSummary.MinimumSize = new Size(64, 30);
+        triggerSummary.MaximumSize = new Size(200, 30);
+        triggerSummary.Padding = new Padding(7, 1, 7, 1);
+        triggerSummary.Margin = new Padding(0, 0, 4, 0);
         triggerSummary.AutoEllipsis = true;
         triggerSummary.ForeColor = Theme.Accent;
-        triggerSummary.Click += (_, _) => EditSettings();
+        triggerSummary.Click += (_, _) => ShowTriggerQuickMenu();
+        preflight.MinimumSize = new Size(46, 30);
+        preflight.Padding = new Padding(7, 1, 7, 1);
+        preflight.Margin = new Padding(0, 0, 4, 0);
+        options.MinimumSize = new Size(50, 30);
+        options.Padding = new Padding(7, 1, 7, 1);
         options.Margin = Padding.Empty;
-        var viewLeft = Theme.Row(sequenceView, timelineView, listView, add);
+        var viewLeft = Theme.Row(sequenceView, timelineView, listView, slotBoardView, add, record);
         var viewRight = Theme.Row(triggerSummary, preflight, options);
         var toolbarRow = new TableLayoutPanel
         {
@@ -419,6 +459,80 @@ internal sealed class MacroPage : UserControl
         toolbarRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         toolbarRow.Controls.Add(viewLeft, 0, 0);
         toolbarRow.Controls.Add(viewRight, 1, 0);
+        toolbarRow.ClientSizeChanged += (_, _) =>
+        {
+            bool narrow = toolbarRow.ClientSize.Width < 700;
+            int maxTrig = narrow ? 88 : 200;
+            if (triggerSummary.MaximumSize.Width != maxTrig)
+                triggerSummary.MaximumSize = new Size(maxTrig, 30);
+            string addLabel = narrow ? "＋ 动作" : "＋ 添加动作";
+            if (add.Text != addLabel)
+                add.Text = addLabel;
+            if (!recording)
+            {
+                string recLabel = narrow ? "⏺ 录" : "⏺ 录制";
+                if (record.Text != recLabel)
+                    record.Text = recLabel;
+            }
+        };
+
+        // Contextual Notification Banner (OMM-style inline warning with one-click fix action)
+        noticeText.AutoSize = false;
+        noticeText.Dock = DockStyle.Fill;
+        noticeText.AutoEllipsis = true;
+        noticeText.UseMnemonic = false;
+        noticeText.TextAlign = ContentAlignment.MiddleLeft;
+        noticeText.Margin = new Padding(0, 0, 8, 0);
+        noticeAction.MinimumSize = new Size(68, 24);
+        noticeAction.Font = Theme.UiFont(8.5f, bold: true);
+        noticeAction.Padding = new Padding(8, 0, 8, 0);
+        noticeAction.Margin = Padding.Empty;
+        noticeAction.Click += (_, _) => noticeHandler?.Invoke();
+        var noticeLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent,
+        };
+        noticeLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        noticeLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        noticeLayout.Controls.Add(noticeText, 0, 0);
+        noticeLayout.Controls.Add(noticeAction, 1, 0);
+        noticeBanner.Controls.Add(noticeLayout);
+        noticeBanner.Paint += (_, e) =>
+        {
+            Color border = noticeBanner.BackColor == Theme.DangerLight
+                ? Theme.DangerBorder : Theme.WarningBorder;
+            using var pen = new Pen(border);
+            e.Graphics.DrawRectangle(pen, 0, 0, noticeBanner.Width - 1, noticeBanner.Height - 1);
+        };
+
+        // Inline Live Action Recorder Bar (OMM-style inline capture extended to multi-step macro recording)
+        recordStatus.AutoSize = false;
+        recordStatus.Dock = DockStyle.Fill;
+        recordStatus.AutoEllipsis = true;
+        recordStatus.ForeColor = Theme.Danger;
+        recordStatus.TextAlign = ContentAlignment.MiddleLeft;
+        recordStatus.Margin = Padding.Empty;
+        stopRecord.MinimumSize = new Size(92, 26);
+        stopRecord.Font = Theme.UiFont(8.5f, bold: true);
+        cancelRecord.MinimumSize = new Size(52, 26);
+        cancelRecord.Font = Theme.UiFont(8.5f);
+        cancelRecord.Margin = Padding.Empty;
+        var recordControls = Theme.Row(recordDelays, recordMouse, stopRecord, cancelRecord);
+        recordControls.BackColor = Color.Transparent;
+        var recordLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent,
+        };
+        recordLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        recordLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        recordLayout.Controls.Add(recordStatus, 0, 0);
+        recordLayout.Controls.Add(recordControls, 1, 0);
+        recordBar.Controls.Add(recordLayout);
+        recordBar.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.DangerBorder);
+            e.Graphics.DrawRectangle(pen, 0, 0, recordBar.Width - 1, recordBar.Height - 1);
+        };
 
         // Bottom step actions bar + summary
         totalSummary.ForeColor = Theme.Muted;
@@ -440,11 +554,22 @@ internal sealed class MacroPage : UserControl
         var editorColumn = Theme.Stack(new Padding(14, 0, 0, 0),
             (headerRow1, SizeType.AutoSize, 0),
             (toolbarRow, SizeType.AutoSize, 0),
+            (noticeBanner, SizeType.Absolute, 0),
+            (recordBar, SizeType.Absolute, 0),
             (paletteArea, SizeType.Absolute, 0),
             (board, SizeType.Percent, 100),
             (inlineRow, SizeType.AutoSize, 0),
             (bottomBar, SizeType.AutoSize, 0));
-        var paletteRow = editorColumn.RowStyles[2];
+        var noticeRow = editorColumn.RowStyles[2];
+        var recordRow = editorColumn.RowStyles[3];
+        var paletteRow = editorColumn.RowStyles[4];
+        void SyncAuxBars()
+        {
+            noticeRow.Height = noticeBanner.Visible ? 38 : 0;
+            recordRow.Height = recordBar.Visible ? 42 : 0;
+        }
+        noticeBanner.VisibleChanged += (_, _) => SyncAuxBars();
+        recordBar.VisibleChanged += (_, _) => SyncAuxBars();
         void FitPalette()
         {
             int width = editorColumn.ClientSize.Width - editorColumn.Padding.Horizontal -
@@ -474,10 +599,12 @@ internal sealed class MacroPage : UserControl
 
         // Tooltips for keyboard shortcuts & clarity
         tips.SetToolTip(save, "保存当前宏 (Ctrl+S)");
+        tips.SetToolTip(revert, "还原到上次已保存状态，放弃当前未保存修改");
+        tips.SetToolTip(record, "实时录制键盘按键与鼠标点击并自动折叠为动作步骤 (按 Esc 结束)");
         tips.SetToolTip(play, "向目标窗口运行当前宏");
         tips.SetToolTip(stop, "停止所有正在运行的宏 (急停 Ctrl+Alt+Q)");
         tips.SetToolTip(preflight, "检查目标窗口、路径、变量和坐标是否就绪");
-        tips.SetToolTip(triggerSummary, "点击设置此宏的触发方式、快捷键与运行时钟");
+        tips.SetToolTip(triggerSummary, "点击快速录入触发键、切换触发模式，或打开完整时钟与触发设置");
         tips.SetToolTip(add, "展开或收起动作面板，点击插入或直接拖放到步骤间");
         tips.SetToolTip(paste, "从剪贴板创建仅保存在内存的临时文字宏 (Ctrl+V)");
         tips.SetToolTip(edit, "编辑选中步骤 (Enter / 双击)");
@@ -503,8 +630,10 @@ internal sealed class MacroPage : UserControl
         schemeOptions.Click += (_, _) => schemeMenu.Show(schemeOptions, new Point(0, schemeOptions.Height));
         menus.Items.Add("时钟与触发…", null, (_, _) => EditSettings());
         menus.Items.Add("全局快捷键…", null, (_, _) => ShortcutSettingsRequested?.Invoke());
-        menus.Items.Add("触发器总览…", null, (_, _) => ShowTriggerOverview());
+        menus.Items.Add("触发器总览与按键识别…", null, (_, _) => ShowTriggerOverview());
         menus.Items.Add(new ToolStripSeparator());
+        menus.Items.Add("复制宏分享码 (一键)", null, (_, _) => CopyShareCode());
+        menus.Items.Add("从分享码导入宏…", null, (_, _) => ImportShareCode());
         menus.Items.Add("宏代码 (JSON)…", null, (_, _) => EditMacroCode());
         menus.Items.Add("运行记录…", null, (_, _) => LogRequested?.Invoke());
         var stopCurrent = menus.Items.Add("停止当前宏", null, (_, _) => StopCurrentRequested?.Invoke(draftId));
@@ -575,10 +704,22 @@ internal sealed class MacroPage : UserControl
         arm.CheckedChanged += (_, _) =>
         {
             StyleArmBanner();
+            UpdateNoticeBanner();
             WorkspaceChanged?.Invoke();
         };
         paste.Click += (_, _) => PasteClipboard();
         save.Click += (_, _) => Save();
+        revert.Click += (_, _) => RevertDraft();
+        record.Click += (_, _) =>
+        {
+            if (recording)
+                StopRecording(commit: true);
+            else
+                StartRecording();
+        };
+        stopRecord.Click += (_, _) => StopRecording(commit: true);
+        cancelRecord.Click += (_, _) => StopRecording(commit: false);
+        recordTimer.Tick += (_, _) => TickRecording();
         delete.Click += (_, _) => Delete();
         create.Click += (_, _) =>
         {
@@ -626,7 +767,15 @@ internal sealed class MacroPage : UserControl
         sequenceView.CheckedChanged += (_, _) => ChangeView();
         timelineView.CheckedChanged += (_, _) => ChangeView();
         listView.CheckedChanged += (_, _) => ChangeView();
+        slotBoardView.CheckedChanged += (_, _) => ChangeView();
         sequenceView.Checked = true;
+        slotBoard.SelectMacroRequested += SelectMacroById;
+        slotBoard.BindCurrentToButtonRequested += BindCurrentToButton;
+        slotBoard.BindCurrentToBindingRequested += BindCurrentToBinding;
+        slotBoard.UnbindMacroRequested += UnbindMacroById;
+        slotBoard.ToggleMacroEnabledRequested += ToggleMacroEnabledById;
+        slotBoard.GShiftTriggerChanged += next => SetGShiftTrigger(next);
+        slotBoard.StatusChanged += msg => StatusChanged?.Invoke(msg);
         sequence.Selected += Select;
         sequence.EditRequested += EditSelectedStep;
         sequence.PaletteRequested += ShowPalette;
@@ -731,7 +880,7 @@ internal sealed class MacroPage : UserControl
         TextRenderer.DrawText(e.Graphics, subtitle, subFont, subRect, Theme.Muted,
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
 
-        using var sep = new Pen(Color.FromArgb(240, 243, 248));
+        using var sep = new Pen(Theme.Separator);
         e.Graphics.DrawLine(sep, e.Bounds.Left + 8, e.Bounds.Bottom - 1, e.Bounds.Right - 8, e.Bounds.Bottom - 1);
         if ((e.State & DrawItemState.Focus) != 0 && presets.Focused)
             e.DrawFocusRectangle();
@@ -741,11 +890,11 @@ internal sealed class MacroPage : UserControl
     {
         null or TriggerKind.Manual => "手动",
         TriggerKind.Shortcut => $"⌨ {TriggerBinding.From(t)}",
-        TriggerKind.Key => $"⌨ {TriggerBinding.From(t)} ({ModeShort(t.Mode)})",
-        TriggerKind.MouseButton => $"🖱 {TriggerBinding.From(t)} ({ModeShort(t.Mode)})",
+        TriggerKind.Key => $"{(t.GShift ? "[G] " : "")}⌨ {TriggerBinding.From(t)} ({ModeShort(t.Mode)})",
+        TriggerKind.MouseButton => $"{(t.GShift ? "[G] " : "")}◈ {TriggerBinding.From(t)} ({ModeShort(t.Mode)})",
         TriggerKind.Interval => $"⏱ 每 {t.Seconds}s",
-        TriggerKind.Daily => $"🕒 {t.MinuteOfDay / 60:00}:{t.MinuteOfDay % 60:00}",
-        TriggerKind.Foreground => $"🪟 {t.TargetExe}",
+        TriggerKind.Daily => $"◷ {t.MinuteOfDay / 60:00}:{t.MinuteOfDay % 60:00}",
+        TriggerKind.Foreground => $"▣ {t.TargetExe}",
         _ => "手动",
     };
 
@@ -763,7 +912,8 @@ internal sealed class MacroPage : UserControl
     internal IReadOnlyDictionary<Guid, string> RunProgress => progresses;
     internal string DetailText => detail.Text;
     internal IReadOnlyList<MacroRecipe> ArmedRecipes => ActiveScheme.Macros.Where(macro => macro.Enabled).ToArray();
-    internal string? TriggerConflict => MacroTrigger.ValidateTriggers(ActiveScheme.Macros);
+    internal MacroTrigger? ActiveGShiftTrigger => ActiveScheme.GShiftTrigger;
+    internal string? TriggerConflict => MacroTrigger.ValidateTriggers(ActiveScheme.Macros, ActiveScheme.GShiftTrigger);
     internal IReadOnlyList<MacroScheme> SavedSchemes => workspace.Schemes;
     internal MacroWorkspace SavedWorkspace => workspace;
     internal bool LoadFailed => storage.ReadFailed;
@@ -805,7 +955,10 @@ internal sealed class MacroPage : UserControl
             sequence.SetPlaying(-1);
         }
         if (membershipChanged)
+        {
             presets.Invalidate();
+            RefreshSlotBoard();
+        }
         RefreshButtons();
     }
 
@@ -920,8 +1073,8 @@ internal sealed class MacroPage : UserControl
         var option = new RadioButton
         {
             Appearance = Appearance.Button, AutoSize = true, Text = title, TextAlign = ContentAlignment.MiddleCenter,
-            MinimumSize = new Size(54, 30), Margin = new Padding(0, 0, 4, 0), FlatStyle = FlatStyle.Flat,
-            Font = Theme.UiFont(9.2f),
+            MinimumSize = new Size(40, 30), Padding = new Padding(3, 0, 3, 0), Margin = new Padding(0, 0, 2, 0), FlatStyle = FlatStyle.Flat,
+            Font = Theme.UiFont(8.9f),
             BackColor = Theme.Surface, ForeColor = Theme.Muted, Cursor = Cursors.Hand, UseVisualStyleBackColor = false,
         };
         option.FlatAppearance.BorderColor = Theme.Border;
@@ -929,7 +1082,7 @@ internal sealed class MacroPage : UserControl
         option.CheckedChanged += (_, _) =>
         {
             option.ForeColor = option.Checked ? Theme.Accent : Theme.Muted;
-            option.FlatAppearance.BorderColor = option.Checked ? Color.FromArgb(164, 196, 250) : Theme.Border;
+            option.FlatAppearance.BorderColor = option.Checked ? Theme.AccentBorder : Theme.Border;
         };
         return option;
     }
@@ -939,8 +1092,119 @@ internal sealed class MacroPage : UserControl
         sequence.Visible = sequenceView.Checked;
         timelinePane.Visible = timelineView.Checked;
         stepsView.Visible = listView.Checked;
+        slotBoard.Visible = slotBoardView.Checked;
+        if (slotBoard.Visible)
+            RefreshSlotBoard();
         if (stepsView.Visible && selected >= 0)
             stepsView.Items[selected].EnsureVisible();
+    }
+
+    private void RefreshSlotBoard()
+    {
+        slotBoard.UpdateState(ActiveScheme.Macros, ActiveScheme.GShiftTrigger, activeId, runningIds);
+    }
+
+    internal bool SetGShiftTrigger(MacroTrigger? next)
+    {
+        if (next is not null && !next.IsValidGShiftKey())
+        {
+            StatusChanged?.Invoke("无效的 G-Shift 切换键（请选择单键、鼠标键或 G502 按钮，不能使用组合键或滚轮）。");
+            return false;
+        }
+        var current = ActiveScheme;
+        var updatedScheme = new MacroScheme
+        {
+            Id = current.Id,
+            Name = current.Name,
+            Macros = current.Macros,
+            GShiftTrigger = next,
+        };
+        var updated = new MacroWorkspace
+        {
+            ActiveScheme = updatedScheme.Id,
+            Schemes = workspace.Schemes.Select(s => s.Id == updatedScheme.Id ? updatedScheme : s).ToList(),
+        };
+        if (!Store(updated))
+            return false;
+        RefreshSlotBoard();
+        UpdateNoticeBanner();
+        if (next is null)
+            StatusChanged?.Invoke("已清除当前方案的 G-Shift 切换键。");
+        else
+            StatusChanged?.Invoke(TriggerConflict ?? $"已将当前方案的 G-Shift 切换键设为「{TriggerBinding.From(next)}」。");
+        return true;
+    }
+
+    private void SelectMacroById(Guid id)
+    {
+        if (ActiveScheme.Macros.Find(macro => macro.Id == id) is not MacroRecipe recipe ||
+            (activeId == id && !temporary) || !ConfirmDiscard())
+            return;
+        if (!MatchesFilter(recipe, filter.Text.Trim()))
+            filter.Clear();
+        LoadDraft(recipe);
+    }
+
+    private void BindCurrentToButton(TriggerButton button, bool gShiftLayer)
+    {
+        BindCurrentToBinding(new TriggerBinding(Keys.None, button: button), gShiftLayer);
+    }
+
+    private void BindCurrentToBinding(TriggerBinding binding, bool gShiftLayer)
+    {
+        var next = binding.ToTrigger();
+        if (next.IsInputBinding)
+        {
+            if (trigger is { IsInputBinding: true })
+            {
+                next.Mode = binding.IsPulse ? TriggerMode.Press : trigger.Mode;
+                next.TargetExe = trigger.TargetExe;
+            }
+            next.GShift = gShiftLayer;
+        }
+        trigger = next;
+        triggerEnabled = true;
+        MarkDirty();
+        if (activeId.HasValue && steps.Count > 0 && !string.IsNullOrWhiteSpace(name.Text))
+            Save();
+        else
+            StatusChanged?.Invoke($"已绑定当前宏到「{binding}」{(next.GShift ? "（G-Shift 层）" : "")}，点击保存生效。");
+    }
+
+    private void UnbindMacroById(Guid id)
+    {
+        var macros = ActiveScheme.Macros.ToList();
+        int idx = macros.FindIndex(m => m.Id == id);
+        if (idx < 0)
+            return;
+        macros[idx].Trigger = new MacroTrigger { Kind = TriggerKind.Manual };
+        if (!SaveMacros(macros))
+            return;
+        if (activeId == id)
+        {
+            savedTrigger = trigger = macros[idx].Trigger;
+            UpdateState();
+        }
+        RefreshSlotBoard();
+        StatusChanged?.Invoke($"已解除「{macros[idx].Name}」的触发绑定。");
+    }
+
+    private void ToggleMacroEnabledById(Guid id)
+    {
+        var macros = ActiveScheme.Macros.ToList();
+        int idx = macros.FindIndex(m => m.Id == id);
+        if (idx < 0)
+            return;
+        macros[idx].Enabled = !macros[idx].Enabled;
+        if (!SaveMacros(macros))
+            return;
+        if (activeId == id)
+        {
+            savedTriggerEnabled = triggerEnabled = macros[idx].Enabled;
+            UpdateState();
+        }
+        RefreshSlotBoard();
+        StatusChanged?.Invoke(TriggerConflict ?? (macros[idx].Enabled ? $"已启用「{macros[idx].Name}」触发器。" : $"已停用「{macros[idx].Name}」触发器。"));
     }
 
     private void ClearScratch()
@@ -1010,11 +1274,14 @@ internal sealed class MacroPage : UserControl
             state.BackColor = Theme.SurfaceSubtle;
         }
         UpdateTriggerSummary();
+        UpdateNoticeBanner();
     }
 
     private void UpdateTriggerSummary()
     {
         string trig = TriggerTag(trigger);
+        if (trigger is { Kind: not TriggerKind.Manual } && !triggerEnabled)
+            trig += " (已停用)";
         string clk = clock?.Kind switch
         {
             ClockKind.Frames => $"{clock.Rate:0.##} FPS",
@@ -1024,6 +1291,376 @@ internal sealed class MacroPage : UserControl
         };
         string lockText = lockTarget ? " · 锁窗" : "";
         triggerSummary.Text = $"{trig} · {clk}{lockText} ▾";
+    }
+
+    private void UpdateNoticeBanner()
+    {
+        if (recording)
+        {
+            noticeBanner.Visible = false;
+            return;
+        }
+        if (TriggerConflict is string conflict)
+        {
+            noticeBanner.BackColor = Theme.DangerLight;
+            noticeText.ForeColor = Theme.Danger;
+            noticeText.Text = $"⚠ {conflict}";
+            noticeAction.Text = "查看冲突";
+            noticeAction.ForeColor = Theme.Danger;
+            noticeAction.BackColor = Theme.Surface;
+            noticeAction.FlatAppearance.BorderColor = Theme.DangerBorder;
+            noticeHandler = ShowTriggerOverview;
+            noticeBanner.Visible = true;
+            noticeBanner.Invalidate();
+            return;
+        }
+        if (trigger is { IsInputBinding: true, GShift: true } && triggerEnabled && ActiveScheme.GShiftTrigger is null)
+        {
+            noticeBanner.BackColor = Theme.WarningLight;
+            noticeText.ForeColor = Theme.Warning;
+            noticeText.Text = "此宏位于 G-Shift 层，但当前方案尚未设置 G-Shift 切换键。";
+            noticeAction.Text = "设置 G-Shift 键";
+            noticeAction.ForeColor = Theme.Warning;
+            noticeAction.BackColor = Theme.Surface;
+            noticeAction.FlatAppearance.BorderColor = Theme.WarningBorder;
+            noticeHandler = () => slotBoard.CaptureGShiftKey();
+            noticeBanner.Visible = true;
+            noticeBanner.Invalidate();
+            return;
+        }
+        if (trigger is { Kind: not TriggerKind.Manual } && triggerEnabled && !arm.Checked)
+        {
+            noticeBanner.BackColor = Theme.WarningLight;
+            noticeText.ForeColor = Theme.Warning;
+            noticeText.Text = "此宏已配置触发器，但左侧「启用全部触发器」总开关未开启。";
+            noticeAction.Text = "立即启用";
+            noticeAction.ForeColor = Theme.Warning;
+            noticeAction.BackColor = Theme.Surface;
+            noticeAction.FlatAppearance.BorderColor = Theme.WarningBorder;
+            noticeHandler = () => arm.Checked = true;
+            noticeBanner.Visible = true;
+            noticeBanner.Invalidate();
+            return;
+        }
+        noticeBanner.Visible = false;
+    }
+
+    private void ShowTriggerQuickMenu()
+    {
+        triggerQuickMenu.Items.Clear();
+        triggerQuickMenu.Items.Add("⏺ 直接录入触发键…", null, (_, _) => QuickCaptureTrigger());
+
+        if (trigger is { IsInputBinding: true } rawTrig)
+        {
+            bool pulse = TriggerBinding.From(rawTrig).IsPulse;
+            var modeMenu = new ToolStripMenuItem("触发模式");
+            foreach (var (label, m) in new[]
+            {
+                ("按下启动 (Press)", TriggerMode.Press),
+                ("按住运行 (Hold)", TriggerMode.Hold),
+                ("按下切换 (Toggle)", TriggerMode.Toggle),
+            })
+            {
+                var modeCopy = m;
+                var item = new ToolStripMenuItem(label, null, (_, _) => SetQuickTriggerMode(modeCopy))
+                {
+                    Checked = rawTrig.Mode == m,
+                    Enabled = !pulse || m == TriggerMode.Press,
+                };
+                modeMenu.DropDownItems.Add(item);
+            }
+            triggerQuickMenu.Items.Add(modeMenu);
+            var gShiftToggle = new ToolStripMenuItem("G-Shift 层触发（按住 G-Shift 键生效）", null, (_, _) => ToggleQuickGShift())
+            {
+                Checked = rawTrig.GShift,
+            };
+            triggerQuickMenu.Items.Add(gShiftToggle);
+        }
+
+        if (trigger is { Kind: not TriggerKind.Manual })
+        {
+            triggerQuickMenu.Items.Add(triggerEnabled ? "停用此宏触发器" : "启用此宏触发器", null, (_, _) =>
+            {
+                triggerEnabled = !triggerEnabled;
+                MarkDirty();
+                StatusChanged?.Invoke(triggerEnabled ? "已标记为启用此宏触发器，记得保存。" : "已标记为停用此宏触发器，记得保存。");
+            });
+            triggerQuickMenu.Items.Add("清除触发器（改为手动）", null, (_, _) =>
+            {
+                trigger = new MacroTrigger { Kind = TriggerKind.Manual };
+                MarkDirty();
+                StatusChanged?.Invoke("已切换为手动触发。");
+            });
+        }
+
+        triggerQuickMenu.Items.Add(new ToolStripSeparator());
+        string gShiftLabel = ActiveScheme.GShiftTrigger is { IsInputBinding: true } gs
+            ? $"修改方案 G-Shift 键（当前：{TriggerBinding.From(gs)}）…"
+            : "设置方案 G-Shift 切换键…";
+        triggerQuickMenu.Items.Add(gShiftLabel, null, (_, _) => slotBoard.CaptureGShiftKey());
+        triggerQuickMenu.Items.Add("打开可视化键位板", null, (_, _) => slotBoardView.Checked = true);
+        triggerQuickMenu.Items.Add("◎ 触发器总览与按键识别…", null, (_, _) => ShowTriggerOverview());
+        triggerQuickMenu.Items.Add("时钟与高级触发设置…", null, (_, _) => EditSettings());
+        triggerQuickMenu.Show(triggerSummary, new Point(0, triggerSummary.Height));
+    }
+
+    private void ToggleQuickGShift()
+    {
+        if (trigger is not { IsInputBinding: true })
+            return;
+        var clone = TriggerBinding.From(trigger).ToTrigger();
+        clone.Mode = trigger.Mode;
+        clone.TargetExe = trigger.TargetExe;
+        clone.GShift = !trigger.GShift;
+        trigger = clone;
+        MarkDirty();
+        StatusChanged?.Invoke(clone.GShift ? "已将此宏移至 G-Shift 层触发。" : "已将此宏移回常规层触发。");
+    }
+
+    private void QuickCaptureTrigger()
+    {
+        using var dialog = new TriggerCaptureDialog();
+        if (dialog.ShowDialog(this) != DialogResult.OK || dialog.Result is not TriggerBinding binding)
+            return;
+        var next = binding.ToTrigger();
+        if (next.IsInputBinding && trigger is { IsInputBinding: true })
+        {
+            next.Mode = binding.IsPulse ? TriggerMode.Press : trigger.Mode;
+            next.TargetExe = trigger.TargetExe;
+            next.GShift = trigger.GShift;
+        }
+        trigger = next;
+        triggerEnabled = true;
+        MarkDirty();
+        StatusChanged?.Invoke($"已绑定触发键「{binding}」，按 Ctrl+S 保存生效。");
+    }
+
+    private void SetQuickTriggerMode(TriggerMode mode)
+    {
+        if (trigger is not { IsInputBinding: true })
+            return;
+        var clone = TriggerBinding.From(trigger).ToTrigger();
+        clone.Mode = mode;
+        clone.TargetExe = trigger.TargetExe;
+        clone.GShift = trigger.GShift;
+        trigger = clone;
+        MarkDirty();
+        StatusChanged?.Invoke($"已切换触发模式为「{ModeShort(mode)}」。");
+    }
+
+    internal bool RevertDraft()
+    {
+        if (!dirty || recording)
+            return false;
+        loading = true;
+        name.Text = savedName;
+        steps = savedSteps.ToList();
+        clock = savedClock;
+        trigger = savedTrigger;
+        triggerEnabled = savedTriggerEnabled;
+        allowProgram = savedAllowProgram;
+        favorite.Checked = savedFavorite;
+        lockTarget = savedLockTarget;
+        undoSteps.Clear();
+        redoSteps.Clear();
+        loading = false;
+        dirty = false;
+        UpdateState();
+        RefreshSteps(steps.Count > 0 ? 0 : -1);
+        StatusChanged?.Invoke("已还原到上次保存状态。");
+        return true;
+    }
+
+    private void StartRecording()
+    {
+        if (recording || running)
+            return;
+        armedBeforeRecord = arm.Checked;
+        if (armedBeforeRecord)
+            arm.Checked = false;
+        activeRecorder = new MacroRecorder(new MacroRecordOptions
+        {
+            RecordDelays = recordDelays.Checked,
+            IncludeMouse = recordMouse.Checked,
+        });
+        recordClock.Restart();
+        recordHooks = new TriggerHooks(() => false, (_, _) => { }, capture: OnRecordInput);
+        if (!recordHooks.Install())
+        {
+            recordHooks.Dispose();
+            recordHooks = null;
+            activeRecorder = null;
+            if (armedBeforeRecord)
+                arm.Checked = true;
+            StatusChanged?.Invoke("Windows 未能开启键鼠录制钩子，请检查权限后重试。");
+            return;
+        }
+        recording = true;
+        record.Text = "■ 结束录制";
+        recordStatus.Text = "⬤ 正在录制… 按下键盘或鼠标操作，按 Esc 结束";
+        recordBar.Visible = true;
+        UpdateNoticeBanner();
+        RefreshButtons();
+        recordTimer.Start();
+    }
+
+    private bool OnRecordInput(TriggerHooks.TriggerEvent input, Point? point)
+    {
+        if (!recording || activeRecorder is null)
+            return false;
+        // Ignore mouse clicks on the recorder control bar itself so Stop/Cancel clicks are never recorded.
+        if (input.Kind == TriggerKind.MouseButton && point is Point pt &&
+            recordBar.Visible && recordBar.RectangleToScreen(recordBar.ClientRectangle).Contains(pt))
+            return false;
+        if (input.Kind == TriggerKind.MouseButton && point is Point pt2 &&
+            record.RectangleToScreen(record.ClientRectangle).Contains(pt2))
+            return false;
+        activeRecorder.Record(input, point, recordClock.ElapsedMilliseconds);
+        // Never swallow physical input while recording so the user can interact with target apps naturally,
+        // except swallow the Esc stop key itself so it does not cancel anything in the active window.
+        return activeRecorder.StopRequested;
+    }
+
+    private void TickRecording()
+    {
+        if (!recording || activeRecorder is null)
+            return;
+        if (activeRecorder.StopRequested)
+        {
+            StopRecording(commit: true);
+            return;
+        }
+        recordStatus.Text = $"⬤ 正在录制… 已捕获 {activeRecorder.RawEventCount} 个事件 · 按 Esc 或点「停止并插入」结束";
+    }
+
+    private void StopRecording(bool commit)
+    {
+        if (!recording)
+            return;
+        recording = false;
+        recordTimer.Stop();
+        recordHooks?.Dispose();
+        recordHooks = null;
+        var recorder = activeRecorder;
+        activeRecorder = null;
+        recordBar.Visible = false;
+        record.Text = "⏺ 录制";
+
+        if (commit && recorder is not null)
+        {
+            var recorded = recorder.BuildSteps();
+            if (recorded.Count > 0)
+            {
+                int insertAt = NextInsertion();
+                RememberSteps();
+                steps.InsertRange(insertAt, recorded);
+                FinishEdit(insertAt + recorded.Count - 1);
+                StatusChanged?.Invoke($"已录制并插入 {recorded.Count} 个动作步骤。");
+            }
+            else
+            {
+                StatusChanged?.Invoke("录制已结束，未捕获到有效动作。");
+            }
+        }
+        else
+        {
+            StatusChanged?.Invoke("已取消动作录制。");
+        }
+
+        if (armedBeforeRecord && !arm.Checked)
+            arm.Checked = true;
+        armedBeforeRecord = false;
+        UpdateNoticeBanner();
+        RefreshButtons();
+    }
+
+    private void CopyShareCode()
+    {
+        ApplyInline();
+        var recipe = Current;
+        if (recipe.Steps.Count == 0)
+        {
+            StatusChanged?.Invoke("当前宏没有步骤，无法生成分享码。");
+            return;
+        }
+        try
+        {
+            string code = MacroShareCode.Encode(recipe);
+            Clipboard.SetText(code, TextDataFormat.UnicodeText);
+            StatusChanged?.Invoke($"已复制宏分享码（{code.Length} 字符），可直接粘贴导入。");
+        }
+        catch (Exception error) when (error is ExternalException or FormatException)
+        {
+            StatusChanged?.Invoke($"生成或复制分享码失败：{error.Message}");
+        }
+    }
+
+    private void ImportShareCode()
+    {
+        string initial = "";
+        try
+        {
+            string clip = readClipboard();
+            if (clip.TrimStart().StartsWith(MacroShareCode.Prefix, StringComparison.OrdinalIgnoreCase))
+                initial = clip.Trim();
+        }
+        catch (ExternalException) { }
+
+        using var dialog = new Form
+        {
+            Text = "从分享码导入宏", ClientSize = new Size(520, 156), Font = Font,
+            FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent,
+            MaximizeBox = false, MinimizeBox = false, ShowInTaskbar = false, BackColor = Theme.Surface,
+        };
+        var hint = Theme.Label("粘贴以 ITB1: 开头的宏分享码（或完整单宏 JSON）：", 9f);
+        hint.ForeColor = Theme.Muted;
+        var input = new TextBox { Dock = DockStyle.Fill, Text = initial, AccessibleName = "宏分享码" };
+        Theme.SetCueBanner(input, "ITB1:...");
+        var err = Theme.Label("", 8.8f);
+        err.ForeColor = Theme.Danger;
+        var ok = Theme.Button("导入到编辑器", primary: true);
+        var cancel = Theme.Button("取消");
+        cancel.DialogResult = DialogResult.Cancel;
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        MacroRecipe? parsed = null;
+        ok.Click += (_, _) =>
+        {
+            try
+            {
+                parsed = MacroShareCode.Decode(input.Text);
+                dialog.DialogResult = DialogResult.OK;
+            }
+            catch (FormatException ex)
+            {
+                err.Text = ex.Message;
+            }
+        };
+        var buttons = Theme.Row(ok, cancel);
+        buttons.FlowDirection = FlowDirection.RightToLeft;
+        buttons.Controls.SetChildIndex(cancel, 0);
+        dialog.Controls.Add(Theme.Stack(new Padding(16),
+            (hint, SizeType.AutoSize, 0),
+            (input, SizeType.AutoSize, 0),
+            (err, SizeType.Percent, 100),
+            (buttons, SizeType.AutoSize, 0)));
+        input.SelectAll();
+        if (dialog.ShowDialog(this) != DialogResult.OK || parsed is null)
+            return;
+
+        loading = true;
+        name.Text = parsed.Name;
+        steps = parsed.Steps.ToList();
+        clock = parsed.Timing;
+        lockTarget = parsed.LockTarget;
+        trigger = parsed.Trigger;
+        triggerEnabled = parsed.Enabled;
+        allowProgram = false;
+        undoSteps.Clear();
+        redoSteps.Clear();
+        loading = false;
+        FinishEdit(steps.Count > 0 ? 0 : -1);
+        StatusChanged?.Invoke($"已导入宏「{parsed.Name}」（{parsed.Steps.Count} 步），请确认后保存。");
     }
 
     private void QuickInsertWait(int index)
@@ -1038,10 +1675,13 @@ internal sealed class MacroPage : UserControl
 
     private void RefreshButtons()
     {
-        play.Enabled = !running && steps.Count > 0;
+        play.Enabled = !running && !recording && steps.Count > 0;
         stop.Enabled = runningIds.Count > 0;
         stop.Text = runningIds.Count > 1 ? $"全部停止（{runningIds.Count}）" : "全部停止";
-        save.Enabled = steps.Count > 0 && (dirty || activeId is null);
+        save.Enabled = !recording && steps.Count > 0 && (dirty || activeId is null);
+        revert.Visible = !recording && dirty && !temporary;
+        revert.Enabled = revert.Visible;
+        record.Enabled = !running;
         edit.Enabled = copy.Enabled = remove.Enabled = selected >= 0;
         up.Enabled = selected > 0;
         down.Enabled = selected >= 0 && selected < steps.Count - 1;
@@ -1354,7 +1994,7 @@ internal sealed class MacroPage : UserControl
         if (e.Index < 0 || e.Index >= schemes.Items.Count || schemes.Items[e.Index] is not MacroScheme scheme)
             return;
         bool selectedItem = (e.State & DrawItemState.Selected) != 0;
-        using var fill = new SolidBrush(selectedItem ? Theme.AccentLight : Color.White);
+        using var fill = new SolidBrush(selectedItem ? Theme.AccentLight : Theme.Surface);
         e.Graphics.FillRectangle(fill, e.Bounds);
         var bounds = e.Bounds;
         bounds.Inflate(-3, 0);
@@ -1454,6 +2094,7 @@ internal sealed class MacroPage : UserControl
 
     private void LoadDraft(MacroRecipe? recipe, bool scratch = false, bool keepHistory = false)
     {
+        StopRecording(commit: false);
         int selection = keepHistory ? selected : -1;
         loading = true;
         activeId = scratch ? null : recipe?.Id;
@@ -1486,11 +2127,12 @@ internal sealed class MacroPage : UserControl
         dirty = false;
         UpdateState();
         RefreshSteps(selection);
+        RefreshSlotBoard();
     }
 
     private void EditSettings()
     {
-        using var dialog = new MacroSettingsDialog(clock, trigger, allowProgram, lockTarget);
+        using var dialog = new MacroSettingsDialog(clock, trigger, allowProgram, lockTarget, ActiveScheme.GShiftTrigger);
         if (dialog.ShowDialog(this) != DialogResult.OK)
             return;
         clock = dialog.Clock;
@@ -1573,7 +2215,7 @@ internal sealed class MacroPage : UserControl
     internal bool RenameScheme(string name, bool confirm = true)
     {
         var current = ActiveScheme;
-        var renamed = new MacroScheme { Id = current.Id, Name = name.Trim(), Macros = current.Macros };
+        var renamed = new MacroScheme { Id = current.Id, Name = name.Trim(), Macros = current.Macros, GShiftTrigger = current.GShiftTrigger };
         if (!renamed.IsValid())
         {
             StatusChanged?.Invoke("方案名称无效，或方案包含无效的宏。");
@@ -1767,13 +2409,14 @@ internal sealed class MacroPage : UserControl
 
     private bool SaveMacros(List<MacroRecipe> macros)
     {
-        var scheme = new MacroScheme { Id = ActiveScheme.Id, Name = ActiveScheme.Name, Macros = macros };
+        var scheme = new MacroScheme { Id = ActiveScheme.Id, Name = ActiveScheme.Name, Macros = macros, GShiftTrigger = ActiveScheme.GShiftTrigger };
         var updated = new MacroWorkspace { ActiveScheme = scheme.Id,
             Schemes = workspace.Schemes.Select(item => item.Id == scheme.Id ? scheme : item).ToList() };
         if (!Store(updated))
             return false;
         PopulateSchemes();
         PopulatePresets();
+        RefreshSlotBoard();
         return true;
     }
 
@@ -1796,6 +2439,9 @@ internal sealed class MacroPage : UserControl
     {
         if (disposing)
         {
+            StopRecording(commit: false);
+            recordTimer.Dispose();
+            triggerQuickMenu.Dispose();
             menus.Dispose();
             presetMenu.Dispose();
             schemeMenu.Dispose();

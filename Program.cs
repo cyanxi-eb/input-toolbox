@@ -21,6 +21,7 @@ internal static class Program
             return;
         }
 
+        Theme.Initialize(AppSettings.Current.Appearance);
         using var form = new MainForm();
         _ = Task.Run(RunLog.Cleanup);
         Application.Run(form);

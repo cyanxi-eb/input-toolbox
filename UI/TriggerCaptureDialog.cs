@@ -32,7 +32,7 @@ internal sealed class TriggerCaptureDialog : Form
         pad.ForeColor = Theme.Accent;
         pad.Paint += (_, e) =>
         {
-            using var pen = new Pen(Color.FromArgb(147, 182, 245)) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
+            using var pen = new Pen(Theme.Current.CardHoverBorder) { DashStyle = System.Drawing.Drawing2D.DashStyle.Dash };
             e.Graphics.DrawRectangle(pen, 1, 1, pad.Width - 3, pad.Height - 3);
         };
         status.ForeColor = Theme.Muted;

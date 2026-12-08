@@ -79,9 +79,29 @@ internal sealed class MainForm : Form
         var macroTab = NavTab("宏工作台");
         var commandTab = NavTab("命令工作台");
         var settingsButton = NavTab("设置");
+        settingsButton.Name = "settingsNav";
         var dataButton = Theme.Button("数据 ▾", subtle: true);
         var aboutButton = Theme.Button("关于", subtle: true);
         aboutButton.Margin = Padding.Empty;
+        var appearanceButton = Theme.Button(AppearanceLabel(), subtle: true);
+        appearanceButton.Name = "appearanceButton";
+        var appearanceMenu = new ContextMenuStrip();
+        foreach (var option in new[] { ThemeMode.Dark, ThemeMode.Light, ThemeMode.System })
+        {
+            var chosen = option;
+            var item = new ToolStripMenuItem(Theme.ModeName(option), null, (_, _) => ChangeAppearance(chosen));
+            appearanceMenu.Items.Add(item);
+        }
+        appearanceMenu.Opening += (_, _) =>
+        {
+            foreach (ToolStripMenuItem item in appearanceMenu.Items)
+                item.Checked = item.Text == Theme.ModeName(Theme.Mode);
+        };
+        appearanceButton.Click += (_, _) => appearanceMenu.Show(appearanceButton, new Point(0, appearanceButton.Height));
+        appearanceButton.Disposed += (_, _) => appearanceMenu.Dispose();
+        Action syncAppearance = () => appearanceButton.Text = AppearanceLabel();
+        Theme.Changed += syncAppearance;
+        appearanceButton.Disposed += (_, _) => Theme.Changed -= syncAppearance;
         var dataMenu = new ContextMenuStrip();
         dataMenu.Items.Add("导入数据…", null, (_, _) => ImportData());
         dataMenu.Items.Add("导出数据…", null, (_, _) => ExportData());
@@ -91,7 +111,7 @@ internal sealed class MainForm : Form
 
         var navLeft = Theme.Row(brand, macroTab, commandTab, settingsButton);
         navLeft.Dock = DockStyle.Left;
-        var navRight = Theme.Row(dataButton, aboutButton);
+        var navRight = Theme.Row(appearanceButton, dataButton, aboutButton);
         navRight.Dock = DockStyle.Right;
         var headerBar = new Panel
         {
@@ -118,7 +138,7 @@ internal sealed class MainForm : Form
             tab.BackColor = active ? Theme.AccentLight : Theme.Surface;
             tab.ForeColor = active ? Theme.Accent : Theme.Muted;
             tab.Font = Theme.UiFont(9.5f, bold: active);
-            tab.FlatAppearance.BorderColor = active ? Color.FromArgb(164, 196, 250) : Theme.Surface;
+            tab.FlatAppearance.BorderColor = active ? Theme.AccentBorder : Theme.Surface;
         }
         void ShowPage(string page)
         {
@@ -173,10 +193,26 @@ internal sealed class MainForm : Form
         footer.Controls.Add(status, 1, 0);
         footer.Controls.Add(emergencyBadge, 2, 0);
 
-        Controls.Add(Theme.Stack(Padding.Empty,
+        var shell = Theme.Stack(Padding.Empty,
             (headerBar, SizeType.Absolute, 54),
             (workspace, SizeType.Percent, 100),
-            (footer, SizeType.Absolute, 32)));
+            (footer, SizeType.Absolute, 32));
+        Controls.Add(shell);
+        // Size the header and footer from their real content so nothing is clipped at higher DPI or with symbol fonts.
+        void FitChrome()
+        {
+            int content = Math.Max(navLeft.GetPreferredSize(Size.Empty).Height, navRight.GetPreferredSize(Size.Empty).Height);
+            int header = Math.Max(54 * DeviceDpi / 96, content + headerBar.Padding.Vertical + 2);
+            if ((int)shell.RowStyles[0].Height != header)
+                shell.RowStyles[0].Height = header;
+            int footerHeight = Math.Max(32 * DeviceDpi / 96, TextRenderer.MeasureText("急停", status.Font).Height + 14);
+            if ((int)shell.RowStyles[2].Height != footerHeight)
+                shell.RowStyles[2].Height = footerHeight;
+        }
+        Load += (_, _) => FitChrome();
+        DpiChanged += (_, _) => BeginInvoke((Action)FitChrome);
+        navRight.SizeChanged += (_, _) => FitChrome();
+        navLeft.SizeChanged += (_, _) => FitChrome();
 
         var quickPicker = new ShortcutPicker();
         var macroPicker = new ShortcutPicker();
@@ -223,6 +259,7 @@ internal sealed class MainForm : Form
         commands.BindRequested += BindProgramTarget;
         runs.Changed += ObserveRun;
 
+        Theme.ApplyTo(this);
         foregroundHandler = (_, _, window, _, _, _, _) =>
         {
             RememberWindow(window);
@@ -242,7 +279,7 @@ internal sealed class MainForm : Form
                 if (AppSettings.Current.AutoArmTriggers)
                     macros.SetTriggersArmed(true);
                 ConfigureTriggers();
-                if (macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
+                if (macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros, scheme.GShiftTrigger))
                     .FirstOrDefault(conflict => conflict != null) is string warning)
                     SetStatus(warning);
                 else if (!emergencyRegistered)
@@ -277,6 +314,7 @@ internal sealed class MainForm : Form
 
     private void ApplySettings()
     {
+        Theme.SetMode(AppSettings.Current.Appearance);
         runtime.ConfigureSettings();
         bool needsTrim = history.Count > AppSettings.Current.HistoryLimit;
         while (history.Count > AppSettings.Current.HistoryLimit)
@@ -284,6 +322,22 @@ internal sealed class MainForm : Form
         SetStatus(needsTrim && !historyStore.Save(history)
             ? "设置已保存，运行历史暂未能写入磁盘。"
             : "设置已保存。");
+    }
+
+    private static string AppearanceLabel() => Theme.Mode switch
+    {
+        ThemeMode.Light => "☀ 亮色 ▾",
+        ThemeMode.System => "◐ 跟随系统 ▾",
+        _ => "☾ 暗色 ▾",
+    };
+
+    internal void ChangeAppearance(ThemeMode value)
+    {
+        var updated = AppSettings.Current.Clone();
+        updated.Appearance = value;
+        bool saved = AppSettings.TryApply(updated);
+        Theme.SetMode(value);
+        SetStatus(saved ? $"外观已切换为「{Theme.ModeName(value)}」。" : "外观已切换，但设置未能写入磁盘。");
     }
 
     private WorkspaceData SavedData() => new()
@@ -349,7 +403,7 @@ internal sealed class MainForm : Form
             }
             macros.ApplyImportedData(merged.Data.Macros);
             commands.ApplyImportedData(merged.Data.Commands, merged.Data.Servers);
-            SetStatus(macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros))
+            SetStatus(macros.SavedSchemes.Select(scheme => MacroTrigger.ValidateTriggers(scheme.Macros, scheme.GShiftTrigger))
                 .FirstOrDefault(conflict => conflict != null) ??
                 $"已导入：{merged.Schemes} 个宏方案、{merged.Macros} 个宏、{merged.Commands} 条命令、{merged.Servers} 个服务器方案。");
         }
@@ -401,8 +455,9 @@ internal sealed class MainForm : Form
             recipes.Add(macroShortcut.Recipe);
             recipes.AddRange(macros.ArmedRecipes);
         }
-        triggerShortcutFailures = triggers.Configure(recipes, recipes.Count > 0);
-        if (MacroTrigger.ValidateTriggers(recipes) is string warning)
+        var gShift = armed ? macros.ActiveGShiftTrigger : null;
+        triggerShortcutFailures = triggers.Configure(recipes, recipes.Count > 0 || gShift is not null, gShift);
+        if (MacroTrigger.ValidateTriggers(recipes, gShift) is string warning)
             SetStatus(warning);
         else if (triggerShortcutFailures > 0)
             SetStatus(TriggerShortcutWarning);

@@ -99,7 +99,7 @@ internal sealed class CommandPage : UserControl
         target.Margin = new Padding(0, 2, 6, 0);
         var newCommand = Theme.Button("＋ 新建片段", subtle: true);
         newCommand.ForeColor = Theme.Accent;
-        newCommand.FlatAppearance.BorderColor = Color.FromArgb(186, 209, 250);
+        newCommand.FlatAppearance.BorderColor = Theme.AccentBorder;
         newCommand.Dock = DockStyle.Top;
         newCommand.Margin = new Padding(0, 8, 0, 0);
         var save = Theme.Button("保存");
@@ -413,7 +413,7 @@ internal sealed class CommandPage : UserControl
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
         TextRenderer.DrawText(e.Graphics, sub, subFont, subRect, Theme.Muted,
             TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis | TextFormatFlags.SingleLine);
-        using var sep = new Pen(Color.FromArgb(240, 243, 248));
+        using var sep = new Pen(Theme.Separator);
         e.Graphics.DrawLine(sep, e.Bounds.Left + 8, e.Bounds.Bottom - 1, e.Bounds.Right - 8, e.Bounds.Bottom - 1);
     }
 

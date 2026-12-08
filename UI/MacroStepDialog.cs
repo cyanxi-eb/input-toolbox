@@ -399,7 +399,7 @@ internal sealed class MacroStepDialog : Form, IMessageFilter
         recordedMessageKey = Keys.None;
         captureKeys.Text = listening ? "等待按键… (取消)" : "录入按键";
         captureKeys.BackColor = listening ? Theme.Accent : Theme.Surface;
-        captureKeys.ForeColor = listening ? Color.White : Theme.Text;
+        captureKeys.ForeColor = listening ? Theme.OnAccent : Theme.Text;
         captureKeys.FlatAppearance.BorderColor = listening ? Theme.Accent : Theme.Border;
         accept.Enabled = !listening;
         if (listening)

@@ -16,7 +16,12 @@ internal static class MacroCode
     internal static string Write(MacroRecipe macro) => Write(new Document { Macro = Entry.From(macro) });
     internal static string Write(MacroScheme scheme) => Write(new Document
     {
-        Scheme = new Plan { Name = scheme.Name, Macros = scheme.Macros.Select(Entry.From).ToList() },
+        Scheme = new Plan
+        {
+            Name = scheme.Name,
+            Macros = scheme.Macros.Select(Entry.From).ToList(),
+            GShiftTrigger = scheme.GShiftTrigger is MacroTrigger shift ? TriggerData.From(shift) : null,
+        },
     });
 
     private static string Write(Document document)
@@ -40,9 +45,14 @@ internal static class MacroCode
         var file = Read(source);
         if (file.Scheme is not Plan scheme || file.Macro is not null)
             throw new FormatException("请提供一个宏方案的代码。");
-        var result = new MacroScheme { Name = scheme.Name?.Trim() ?? "", Macros = scheme.Macros?.Select(
-            entry => entry?.Build(file.Version) ?? throw new FormatException("方案中的宏不能为空。")).ToList() ?? [] };
-        return result.IsValid() ? result : throw new FormatException("方案名称或宏列表无效。");
+        var result = new MacroScheme
+        {
+            Name = scheme.Name?.Trim() ?? "",
+            Macros = scheme.Macros?.Select(
+                entry => entry?.Build(file.Version) ?? throw new FormatException("方案中的宏不能为空。")).ToList() ?? [],
+            GShiftTrigger = scheme.GShiftTrigger?.Build(),
+        };
+        return result.IsValid() ? result : throw new FormatException("方案名称、G-Shift 键或宏列表无效。");
     }
 
     private static Document Read(string source)
@@ -82,6 +92,7 @@ internal static class MacroCode
     {
         [DataMember(Name = "name", Order = 0)] public string? Name { get; set; }
         [DataMember(Name = "macros", Order = 1)] public List<Entry>? Macros { get; set; }
+        [DataMember(Name = "gShiftTrigger", Order = 2, EmitDefaultValue = false)] public TriggerData? GShiftTrigger { get; set; }
     }
 
     [DataContract]
@@ -103,14 +114,7 @@ internal static class MacroCode
             {
                 Type = timing.Kind.ToString(), Rate = timing.Rate, CounterFile = timing.CounterPath,
             } : null,
-            Trigger = macro.Trigger is MacroTrigger trigger ? new TriggerData
-            {
-                Type = trigger.Kind.ToString(), Modifiers = trigger.Modifiers == 0 ? null : trigger.Modifiers.ToString(),
-                Key = trigger.Key == Keys.None ? null : MacroKeys.CodeName(trigger.Key), Seconds = trigger.Seconds,
-                MinuteOfDay = trigger.MinuteOfDay, Target = trigger.TargetExe,
-                Mode = trigger.Mode == TriggerMode.Press ? null : trigger.Mode.ToString(),
-                Button = trigger.Kind == TriggerKind.MouseButton ? trigger.Button.ToString() : null,
-            } : null,
+            Trigger = macro.Trigger is MacroTrigger trigger ? TriggerData.From(trigger) : null,
             Steps = macro.Steps.Select(StepData.From).ToList(),
             Favorite = macro.Favorite, LockTarget = macro.LockTarget, Enabled = macro.Enabled ? null : false,
         };
@@ -125,13 +129,7 @@ internal static class MacroCode
                     Kind = Parse(clock.Type, ClockKind.Milliseconds), Rate = clock.Rate ?? 60,
                     CounterPath = clock.CounterFile,
                 } : null,
-                Trigger = Trigger is TriggerData trigger ? new MacroTrigger
-                {
-                    Kind = Parse(trigger.Type, TriggerKind.Manual), Modifiers = Parse<Modifiers>(trigger.Modifiers, 0),
-                    Key = ParseKey(trigger.Key), Seconds = trigger.Seconds ?? 60,
-                    MinuteOfDay = trigger.MinuteOfDay ?? 540, TargetExe = trigger.Target,
-                    Mode = Parse(trigger.Mode, TriggerMode.Press), Button = Parse(trigger.Button, TriggerButton.Left),
-                } : null,
+                Trigger = Trigger?.Build(),
                 Steps = Steps?.Select((step, i) => BuildStep(step, $"第 {i + 1} 步", version)).ToList() ?? [],
                 Favorite = Favorite, LockTarget = version == 1 || LockTarget, Enabled = Enabled ?? true,
             };
@@ -175,6 +173,33 @@ internal static class MacroCode
         [DataMember(Name = "target", EmitDefaultValue = false)] public string? Target { get; set; }
         [DataMember(Name = "mode", EmitDefaultValue = false)] public string? Mode { get; set; }
         [DataMember(Name = "button", EmitDefaultValue = false)] public string? Button { get; set; }
+        [DataMember(Name = "gShift", EmitDefaultValue = false)] public bool GShift { get; set; }
+
+        internal static TriggerData From(MacroTrigger trigger) => new()
+        {
+            Type = trigger.Kind.ToString(),
+            Modifiers = trigger.Modifiers == 0 ? null : trigger.Modifiers.ToString(),
+            Key = trigger.Key == Keys.None ? null : MacroKeys.CodeName(trigger.Key),
+            Seconds = trigger.Seconds,
+            MinuteOfDay = trigger.MinuteOfDay,
+            Target = trigger.TargetExe,
+            Mode = trigger.Mode == TriggerMode.Press ? null : trigger.Mode.ToString(),
+            Button = trigger.Kind == TriggerKind.MouseButton ? trigger.Button.ToString() : null,
+            GShift = trigger.IsInputBinding && trigger.GShift,
+        };
+
+        internal MacroTrigger Build() => new()
+        {
+            Kind = Parse(Type, TriggerKind.Manual),
+            Modifiers = Parse<Modifiers>(Modifiers, 0),
+            Key = ParseKey(Key),
+            Seconds = Seconds ?? 60,
+            MinuteOfDay = MinuteOfDay ?? 540,
+            TargetExe = Target,
+            Mode = Parse(Mode, TriggerMode.Press),
+            Button = Parse(Button, TriggerButton.Left),
+            GShift = GShift,
+        };
     }
 
     [DataContract]

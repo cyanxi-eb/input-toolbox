@@ -34,14 +34,16 @@ internal sealed class MacroSettingsDialog : Form
     private readonly Label bindingNote = Theme.Label("触发时拦截原按键。急停 Ctrl+Alt+Q 会停用全部触发器。", 8.8f);
     private readonly CheckBox program = new() { AutoSize = true, Text = "允许本机程序（CLI / MCP）运行保存后的宏" };
 
+    private readonly CheckBox gShift = new() { AutoSize = true, Text = "G-Shift 层触发（仅在按住方案的 G-Shift 切换键时生效）" };
     private readonly CheckBox lockTarget = new() { AutoSize = true, Text = "锁定目标窗口（切换前台窗口时自动停止）" };
     internal bool LockTarget => lockTarget.Checked;
 
-    internal MacroSettingsDialog(ClockSettings? settings, MacroTrigger? trigger, bool allowProgram, bool locked)
+    internal MacroSettingsDialog(ClockSettings? settings, MacroTrigger? trigger, bool allowProgram, bool locked,
+        MacroTrigger? schemeGShift = null)
     {
         Text = "时钟与触发设置";
         Font = Theme.UiFont(9.5f);
-        ClientSize = new Size(585, 520);
+        ClientSize = new Size(585, 550);
         StartPosition = FormStartPosition.CenterParent;
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = MinimizeBox = false;
@@ -84,6 +86,8 @@ internal sealed class MacroSettingsDialog : Form
         buttons.FlowDirection = FlowDirection.RightToLeft;
         buttons.Controls.SetChildIndex(cancel, 0);
 
+        if (schemeGShift is { IsInputBinding: true })
+            gShift.Text = $"G-Shift 层触发（按住 {TriggerBinding.From(schemeGShift)} 时生效）";
         Controls.Add(Theme.Stack(new Padding(18),
             (Theme.Label("运行时钟", 10.5f, true), SizeType.AutoSize, 0),
             (timing, SizeType.AutoSize, 0),
@@ -95,6 +99,7 @@ internal sealed class MacroSettingsDialog : Form
             (dailyRow, SizeType.AutoSize, 0),
             (binding, SizeType.AutoSize, 0),
             (modeRow, SizeType.AutoSize, 0),
+            (gShift, SizeType.AutoSize, 0),
             (targetRow, SizeType.AutoSize, 0),
             (bindingNote, SizeType.AutoSize, 0),
             (clockHint, SizeType.AutoSize, 0),
@@ -110,6 +115,7 @@ internal sealed class MacroSettingsDialog : Form
         target.Text = trigger?.TargetExe ?? "";
         program.Checked = allowProgram;
         lockTarget.Checked = locked;
+        gShift.Checked = trigger?.IsInputBinding == true && trigger.GShift;
         if (trigger?.UsesBinding == true)
             binding.Value = TriggerBinding.From(trigger);
         mode.SelectedIndex = trigger?.IsInputBinding == true ? (int)trigger.Mode : 0;
@@ -182,6 +188,7 @@ internal sealed class MacroSettingsDialog : Form
         binding.Visible = input;
         bindingNote.Visible = input;
         modeRow.Visible = raw;
+        gShift.Visible = raw;
         targetRow.Visible = raw || trigger is TriggerKind.Interval or TriggerKind.Daily or TriggerKind.Foreground;
         targetLabel.Text = raw ? "进程名（可留空）" : "进程名（例如 notepad.exe）";
         bool pulse = binding.Value?.IsPulse == true;
@@ -205,6 +212,7 @@ internal sealed class MacroSettingsDialog : Form
             CounterPath = timingKind == ClockKind.CounterFile ? counter.Text.Trim() : null };
         var trigger = selected == TriggerKind.Key ? binding.Value!.Value.ToTrigger() : new MacroTrigger { Kind = selected };
         trigger.Mode = trigger.IsInputBinding ? (TriggerMode)mode.SelectedIndex : TriggerMode.Press;
+        trigger.GShift = trigger.IsInputBinding && gShift.Checked;
         trigger.Seconds = (int)seconds.Value;
         trigger.MinuteOfDay = (int)time.Value.TimeOfDay.TotalMinutes;
         trigger.TargetExe = trigger.Kind is TriggerKind.Manual or TriggerKind.Shortcut ? null : target.Text.Trim();

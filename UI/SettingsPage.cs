@@ -102,6 +102,31 @@ internal sealed class SettingsPage : UserControl
 
         // Page 0: General & Runtime (all core controls visible on one clean scrollable page!)
         var generalScroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(14, 0, 4, 0) };
+        var appearanceRow = Theme.Row();
+        foreach (var option in new[] { ThemeMode.Dark, ThemeMode.Light, ThemeMode.System })
+        {
+            var chosen = option;
+            var choice = new RadioButton
+            {
+                Appearance = Appearance.Button, AutoSize = true, TextAlign = ContentAlignment.MiddleCenter,
+                Text = option switch { ThemeMode.Light => "☀  亮色", ThemeMode.System => "◐  跟随系统", _ => "☾  暗色" },
+                MinimumSize = new Size(96, 32), Margin = new Padding(0, 0, 6, 0), FlatStyle = FlatStyle.Flat,
+                Font = Theme.UiFont(9.2f), Cursor = Cursors.Hand, UseVisualStyleBackColor = false, Tag = option,
+                AccessibleName = "外观：" + Theme.ModeName(option),
+            };
+            choice.CheckedChanged += (_, _) =>
+            {
+                StyleAppearanceChoice(choice);
+                if (choice.Checked && !syncingAppearance && Theme.Mode != chosen)
+                    ChangeAppearance(chosen);
+            };
+            appearanceChoices.Add(choice);
+            appearanceRow.Controls.Add(choice);
+        }
+        appearanceHint.ForeColor = Theme.Muted;
+        var cardAppearance = SectionCard("外观", appearanceRow, appearanceHint);
+        Theme.Changed += SyncAppearance;
+        Disposed += (_, _) => Theme.Changed -= SyncAppearance;
         var cardWatchdog = SectionCard("输入安全与看门狗",
             Theme.Row(Theme.Label("输入引擎无响应判定（秒）"), stall),
             watchdog,
@@ -113,7 +138,7 @@ internal sealed class SettingsPage : UserControl
             Theme.Row(Theme.Label("同时运行宏上限"), maxRuns),
             autoArm);
         // Add in reverse order for DockStyle.Top stacking
-        generalScroll.Controls.AddRange([cardWatchdog, cardPower, cardRun]);
+        generalScroll.Controls.AddRange([cardWatchdog, cardPower, cardRun, cardAppearance]);
 
         // Page 1: Logs & History
         var refreshBtn = Theme.Button("刷新日志", subtle: true);
@@ -188,7 +213,7 @@ internal sealed class SettingsPage : UserControl
         {
             StallSeconds = (int)stall.Value, MaxConcurrentRuns = (int)maxRuns.Value, HistoryLimit = (int)history.Value,
             PreventSleep = preventSleep.Checked, KeepScreenOn = screenOn.Checked,
-            AutoArmTriggers = autoArm.Checked, ActionLog = actionLog.Checked,
+            AutoArmTriggers = autoArm.Checked, ActionLog = actionLog.Checked, Appearance = Theme.Mode,
         });
         var actionsRow = Theme.Row(save, defaults, folder);
         actionsRow.Margin = new Padding(0, 10, 0, 0);
@@ -196,6 +221,43 @@ internal sealed class SettingsPage : UserControl
             (columns, SizeType.Percent, 100),
             (actionsRow, SizeType.AutoSize, 0)));
         LoadValues(AppSettings.Current);
+        SyncAppearance();
+    }
+
+    private readonly System.Collections.Generic.List<RadioButton> appearanceChoices = [];
+    private readonly Label appearanceHint = Theme.Label("", 8.8f);
+    private bool syncingAppearance;
+
+    private void SyncAppearance()
+    {
+        syncingAppearance = true;
+        foreach (var choice in appearanceChoices)
+        {
+            choice.Checked = (ThemeMode)choice.Tag! == Theme.Mode;
+            StyleAppearanceChoice(choice);
+        }
+        syncingAppearance = false;
+        appearanceHint.Text = Theme.Mode == ThemeMode.System
+            ? $"跟随 Windows 应用配色，当前为{(Theme.IsDark ? "暗色" : "亮色")}。切换立即生效并自动保存。"
+            : "切换立即生效并自动保存，无需重启。";
+    }
+
+    private static void StyleAppearanceChoice(RadioButton choice)
+    {
+        choice.BackColor = choice.Checked ? Theme.AccentLight : Theme.SurfaceSubtle;
+        choice.ForeColor = choice.Checked ? Theme.Accent : Theme.Text;
+        choice.FlatAppearance.BorderColor = choice.Checked ? Theme.Accent : Theme.Border;
+        choice.FlatAppearance.CheckedBackColor = Theme.AccentLight;
+        choice.FlatAppearance.MouseOverBackColor = Theme.AccentLight;
+    }
+
+    internal void ChangeAppearance(ThemeMode value)
+    {
+        var updated = AppSettings.Current.Clone();
+        updated.Appearance = value;
+        bool saved = AppSettings.TryApply(updated);
+        Theme.SetMode(value);
+        report(saved ? $"外观已切换为「{Theme.ModeName(value)}」。" : "外观已切换，但设置未能写入磁盘。");
     }
 
     internal bool RestoreDefaults(bool confirm = true)

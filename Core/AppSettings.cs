@@ -26,6 +26,9 @@ internal sealed class AppSettings
     [DataMember] internal int HistoryLimit { get; set; } = 200;
     [DataMember] internal bool AutoArmTriggers { get; set; } = true;
     [DataMember] internal bool ActionLog { get; set; } = true;
+    [DataMember] internal ThemeMode Appearance { get; set; } = ThemeMode.Dark;
+
+    internal AppSettings Clone() => (AppSettings)MemberwiseClone();
 
     internal static AppSettings Current
     {
@@ -73,6 +76,8 @@ internal sealed class AppSettings
         MaxConcurrentRuns = Math.Max(1, Math.Min(16, MaxConcurrentRuns));
         HistoryLimit = Math.Max(20, Math.Min(1000, HistoryLimit));
         KeepScreenOn &= PreventSleep;
+        if (!Enum.IsDefined(typeof(ThemeMode), Appearance))
+            Appearance = ThemeMode.Dark;
     }
 
     [OnDeserializing]
@@ -82,6 +87,7 @@ internal sealed class AppSettings
         MaxConcurrentRuns = 8;
         HistoryLimit = 200;
         AutoArmTriggers = ActionLog = true;
+        Appearance = ThemeMode.Dark;
     }
 
     private IEnumerable<string> ChangesFrom(AppSettings before)
@@ -93,6 +99,7 @@ internal sealed class AppSettings
         if (KeepScreenOn != before.KeepScreenOn) yield return $"保持屏幕常亮 · {before.KeepScreenOn} → {KeepScreenOn}";
         if (AutoArmTriggers != before.AutoArmTriggers) yield return $"启动时自动启用触发器 · {before.AutoArmTriggers} → {AutoArmTriggers}";
         if (ActionLog != before.ActionLog) yield return $"动作日志 · {before.ActionLog} → {ActionLog}";
+        if (Appearance != before.Appearance) yield return $"外观 · {Theme.ModeName(before.Appearance)} → {Theme.ModeName(Appearance)}";
     }
 
     internal bool Save(string? directory = null)

@@ -87,6 +87,7 @@ internal static class Program
             SettingsChecks.Run();
             DriftChecks.Run();
             LogChecks.Run();
+            OmmErgonomicsChecks.Run();
             bool skipped = false;
             if (args.Length == 1 && args[0] == "--desktop")
                 skipped = DesktopChecks.Run();
@@ -106,6 +107,10 @@ internal static class Program
                 RenderParallelDialog(args[1]);
             else if (args.Length == 2 && args[0] is "--palette" or "--compact-palette")
                 RenderForm(args[1], compact: args[0] == "--compact-palette", openPalette: true);
+            else if (args.Length == 2 && args[0] == "--settings")
+                RenderForm(args[1], settings: true);
+            else if (args.Length == 2 && args[0] is "--slotboard" or "--slotboard-gshift")
+                RenderForm(args[1], slotBoard: true, gShiftLayer: args[0] == "--slotboard-gshift");
             else if (args.Length is >= 2 and <= 4 && args[0] == "--control")
             {
                 bool desktop = args.Skip(2).Contains("--desktop-precision");
@@ -752,7 +757,7 @@ internal static class Program
         var hintLabel = (Label)typeof(ParallelGroupDialog).GetField("hint", instance)!.GetValue(dialog)!;
         Expect(dialog.DialogResult != DialogResult.OK && dialog.Result is null,
             "Saving a one-lane group must keep the dialog open.");
-        Expect(hintLabel.Text.Contains("2–8 条轨") && hintLabel.ForeColor == Color.Firebrick,
+        Expect(hintLabel.Text.Contains("2–8 条轨") && hintLabel.ForeColor == Theme.Danger,
             "The lane validation error should be shown in red inside the dialog.");
         Console.WriteLine("Parallel editing: saving 1 lane stays open with a red error");
         dialog.AddLane();
@@ -1018,7 +1023,7 @@ internal static class Program
                 (DataGridView)typeof(TriggerOverviewDialog).GetField("grid", instance)!.GetValue(dialog)!;
             string Warning(TriggerOverviewDialog dialog) =>
                 ((Label)typeof(TriggerOverviewDialog).GetField("warning", instance)!.GetValue(dialog)!).Text;
-            Color red = Color.FromArgb(198, 40, 40);
+            Color red = Theme.Danger;
             using (var overview = new TriggerOverviewDialog(macros, _ => { }))
             {
                 var grid = Grid(overview);
@@ -1130,34 +1135,82 @@ internal static class Program
         Console.WriteLine($"Parallel dialog screenshot: {output}");
     }
 
-    private static void RenderForm(string output, bool compact = false, bool openPalette = false, bool timeline = false)
+    private static void RenderForm(string output, bool compact = false, bool openPalette = false, bool timeline = false,
+        bool slotBoard = false, bool gShiftLayer = false, bool settings = false)
     {
         string folder = Path.Combine(Path.GetTempPath(), "KeyboardTyper-preview-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         try
         {
-            var fixtures = MacroWorkspace.Create([new MacroRecipe
+            var recipes = new List<MacroRecipe>
             {
-                Name = "整理窗口并录入", Steps = [
-                    new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" },
-                    Delay(250),
-                    new MacroStep { Kind = ActionKind.Click, X = 720, Y = 530 }, Delay(120),
-                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.A, Modifiers = Modifiers.Ctrl },
-                    new MacroStep { Kind = ActionKind.Ai, Model = "local", Prompt = "Example", Variable = "answer" },
-                    new MacroStep { Kind = ActionKind.Text, Variable = "answer" },
-                    Delay(900), StartLoop(3),
-                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.Space },
-                    Delay(500),
-                    new MacroStep { Kind = ActionKind.Keys, Key = Keys.Enter },
-                    EndLoop()
-                ],
-            },
-            new MacroRecipe { Name = "常用文字", Steps = [new MacroStep { Kind = ActionKind.Text, Text = "示例" }] },
-            new MacroRecipe { Name = "间隔键盘输入", Steps = [Delay(700), new MacroStep { Kind = ActionKind.Keys, Key = Keys.Tab }] }]);
+                new MacroRecipe
+                {
+                    Name = "整理窗口并录入",
+                    Trigger = slotBoard ? new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.XButton2, Mode = TriggerMode.Press } : null,
+                    Steps = [
+                        new MacroStep { Kind = ActionKind.Launch, Executable = @"C:\Windows\notepad.exe" },
+                        Delay(250),
+                        new MacroStep { Kind = ActionKind.Click, X = 720, Y = 530 }, Delay(120),
+                        new MacroStep { Kind = ActionKind.Keys, Key = Keys.A, Modifiers = Modifiers.Ctrl },
+                        new MacroStep { Kind = ActionKind.Ai, Model = "local", Prompt = "Example", Variable = "answer" },
+                        new MacroStep { Kind = ActionKind.Text, Variable = "answer" },
+                        Delay(900), StartLoop(3),
+                        new MacroStep { Kind = ActionKind.Keys, Key = Keys.Space },
+                        Delay(500),
+                        new MacroStep { Kind = ActionKind.Keys, Key = Keys.Enter },
+                        EndLoop()
+                    ],
+                },
+                new MacroRecipe
+                {
+                    Name = "常用文字",
+                    Trigger = slotBoard ? new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.XButton1, Mode = TriggerMode.Press } : null,
+                    Steps = [new MacroStep { Kind = ActionKind.Text, Text = "示例" }],
+                },
+                new MacroRecipe
+                {
+                    Name = "间隔键盘输入",
+                    Trigger = slotBoard ? new MacroTrigger { Kind = TriggerKind.Shortcut, Modifiers = Modifiers.Ctrl | Modifiers.Shift, Key = Keys.K } : null,
+                    Steps = [Delay(700), new MacroStep { Kind = ActionKind.Keys, Key = Keys.Tab }],
+                },
+            };
+            if (slotBoard)
+            {
+                recipes.Add(new MacroRecipe
+                {
+                    Name = "连点冲刺",
+                    Trigger = new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.G502G7, Mode = TriggerMode.Hold },
+                    Steps = [new MacroStep { Kind = ActionKind.Click, Button = ClickButton.Left, Coordinate = ClickCoordinate.CurrentPosition }],
+                });
+                recipes.Add(new MacroRecipe
+                {
+                    Name = "G层快速切窗",
+                    Trigger = new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.XButton2, Mode = TriggerMode.Press, GShift = true },
+                    Steps = [new MacroStep { Kind = ActionKind.Keys, Modifiers = Modifiers.Alt, Key = Keys.Tab }],
+                });
+                recipes.Add(new MacroRecipe
+                {
+                    Name = "G层一键静音",
+                    Trigger = new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.G502G8, Mode = TriggerMode.Press, GShift = true },
+                    Steps = [new MacroStep { Kind = ActionKind.Keys, Key = Keys.VolumeMute }],
+                });
+                recipes.Add(new MacroRecipe
+                {
+                    Name = "G层代码格式化",
+                    Trigger = new MacroTrigger { Kind = TriggerKind.Key, Key = Keys.F8, Mode = TriggerMode.Press, GShift = true },
+                    Steps = [new MacroStep { Kind = ActionKind.Keys, Modifiers = Modifiers.Shift | Modifiers.Alt, Key = Keys.F }],
+                });
+            }
+            var fixtures = MacroWorkspace.Create(recipes);
             fixtures.Schemes[0].Name = "示例方案";
+            if (slotBoard)
+                fixtures.Schemes[0].GShiftTrigger = new MacroTrigger { Kind = TriggerKind.MouseButton, Button = TriggerButton.G502G6 };
             var store = new MacroLibrary(folder);
             Expect(store.TrySave(fixtures), "Failed to seed the preview library.");
             Application.EnableVisualStyles();
+            if (Environment.GetEnvironmentVariable("INPUTTOOLBOX_THEME") is string themeName && Enum.TryParse(themeName, true, out ThemeMode themeMode))
+                Theme.Initialize(themeMode);
             using var window = new MainForm(watchDesktop: false, library: store)
             {
                 ShowInTaskbar = false, StartPosition = FormStartPosition.Manual, Location = new Point(-20000, -20000),
@@ -1176,6 +1229,25 @@ internal static class Program
             {
                 var view = (RadioButton)typeof(MacroPage).GetField("timelineView", instance)!.GetValue(editor)!;
                 view.Checked = true;
+                Application.DoEvents();
+            }
+            if (slotBoard)
+            {
+                editor.SetTriggersArmed(true);
+                var view = (RadioButton)typeof(MacroPage).GetField("slotBoardView", instance)!.GetValue(editor)!;
+                view.Checked = true;
+                if (gShiftLayer)
+                {
+                    var boardCtrl = (MacroSlotBoard)typeof(MacroPage).GetField("slotBoard", instance)!.GetValue(editor)!;
+                    boardCtrl.ViewingGShift = true;
+                }
+                Application.DoEvents();
+                Thread.Sleep(250);
+                Application.DoEvents();
+            }
+            if (settings)
+            {
+                window.Controls.Find("settingsNav", true).OfType<Button>().Single().PerformClick();
                 Application.DoEvents();
             }
             if (openPalette)
